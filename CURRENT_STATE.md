@@ -1,3 +1,31 @@
+# AIPC 2.0 Milestone D stabilization — attempt 01
+
+Status: AWAITING_REVIEW
+Phase Gate: PENDING
+
+- Current phase: Milestone D stabilization. D-S0 acceptance and scope are recorded in
+  `docs/plans/2026-11-28-milestone-d-stabilization.md`.
+- Branch: `codex/milestone-d-stabilization`, in the isolated development worktree. This commit
+  is the first stabilization checkpoint. Its parent is the frozen development baseline
+  `104b4e024b189c252cc5dddb8e0f27685f8207e0`. Remote master and last qualified Stable remain
+  `6671f87c8068f0ff8c937ce1ecab1d2b91ddcbf6`.
+- Completed work: D-S0 traceability and final acceptance scope, plus the offline D-S5 preflight
+  slice. It uses existing runtime eligibility and excludes all known contributor families after
+  adding a proposed Worker. The execution path does not call it yet.
+- Verification: Ruff lint and format passed. Windows and read-only, network-disabled Linux Docker
+  each passed 106 targeted role and contract tests. Stabilization exact-SHA CI remains pending.
+- Review and remaining work: historical mixed-provider scopes still lack an eligible independent
+  reviewer. The 37 invalidated locks remain ineligible. An approved independent review route and
+  signed stabilization execution limits are required before live work on affected scopes. D-S1
+  through D-S4, execution integration of D-S5, and D-S6 through D-S10 remain open.
+- Recovery: the d33 source-development branch, Stable pin, historical records and counters remain
+  intact. This checkpoint has consumed no Worker or Reviewer invocations. Operational acceptance
+  remains DEFERRED / NOT PASSED.
+- Next action: obtain the consolidated Commander decision on independent review and authenticated
+  stabilization scope, then continue in package dependency order. Checkpoint date: 2026-11-28 ICT.
+
+---
+
 # AIPC 2.0 Milestone D -- Cycle #29 verification checkpoint
 
 Status AWAITING_REVIEW. Phase Gate PENDING. Tier-2 remediation cycle 28 under grant d32 (bounded NUL target_paths & closeout ancestor exclusion + bounded evidence-only recovery authority, with 34 preserved PASS 1.0 locks).
