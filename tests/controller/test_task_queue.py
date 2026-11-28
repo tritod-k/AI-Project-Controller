@@ -224,6 +224,16 @@ def test_task_queue_interruption_requires_recovery_and_quota_preserves_retries(
     assert paused.current_attempt == 0
     assert queue.next_eligible_task() is None
 
+    wait = _recovery_decision(safe=False, action=RecoveryAction.WAITING_PROVIDER)
+    assert (
+        queue.resume_after_recovery("task-24-1", wait).status == QueuedTaskStatus.WAITING_PROVIDER
+    )
+    persisted = (tmp_path / "queue.json").read_bytes()
+    assert (
+        queue.resume_after_recovery("task-24-1", wait).status == QueuedTaskStatus.WAITING_PROVIDER
+    )
+    assert (tmp_path / "queue.json").read_bytes() == persisted
+
     resumed = queue.resume_after_recovery("task-24-1", _recovery_decision(safe=True))
     assert resumed.status == QueuedTaskStatus.ELIGIBLE
 

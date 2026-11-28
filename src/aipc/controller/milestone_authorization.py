@@ -27,7 +27,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aipc.controller.errors import ControllerError
-from aipc.domain.models import CanonicalRecord, NonBlank
+from aipc.domain.models import CanonicalRecord, NonBlank, PositiveInt
 from aipc.hardening.secrets import assert_no_secrets
 
 Sha256Hex = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
@@ -325,6 +325,8 @@ class ApprovedMilestoneScope(CanonicalRecord):
     allowed_path_prefixes: tuple[NonBlank, ...] = Field(min_length=1)
     out_of_scope_paths: tuple[NonBlank, ...] = ()
     baseline_commit_sha: str | None = None
+    task_ids: tuple[NonBlank, ...] = ()
+    plan_sha256: Sha256Hex | None = None
 
     @model_validator(mode="after")
     def validate_scope(self) -> Self:
@@ -444,6 +446,8 @@ class MilestoneAuthorizationTrustContext(CanonicalRecord):
     required_phase_id: NonBlank | None = None
     required_in_scope_paths: tuple[NonBlank, ...] = ()
     hmac_key_path: Path | None = None
+    approved_plan_path: Path | None = None
+    expected_revision: PositiveInt | None = None
 
     @field_validator("record_path", "trusted_external_root")
     @classmethod
@@ -840,6 +844,8 @@ def load_and_verify_milestone_authorization(
     *,
     phase_id: str | None = None,
     in_scope_paths: Sequence[str] = (),
+    runtime_task_id: str | None = None,
+    runtime_source_sha: str | None = None,
     now: datetime | None = None,
 ) -> VerifiedMilestoneGrant:
     """Load and fail-closed verify an external milestone authorization record."""
@@ -979,6 +985,37 @@ def load_and_verify_milestone_authorization(
                 f"Cross-scope path {raw_path!r} is outside approved_path_prefixes "
                 f"{list(record.approved_scope.allowed_path_prefixes)}"
             )
+
+    if runtime_task_id is not None or runtime_source_sha is not None:
+        scope = record.approved_scope
+        if ctx.hmac_key_path is None or record.expires_at is None:
+            raise MilestoneAuthorizationError("Runtime admission requires an expiring HMAC grant")
+        revision = raw_obj.get("revision")
+        if (
+            ctx.expected_revision is None
+            or type(revision) is not int
+            or revision != ctx.expected_revision
+        ):
+            raise MilestoneAuthorizationError("Runtime grant revision mismatch")
+        if runtime_task_id not in scope.task_ids or not phase_id or not in_scope_paths:
+            raise MilestoneAuthorizationError("Runtime task or execution scope is not approved")
+        if ctx.required_phase_id is not None and phase_id != ctx.required_phase_id:
+            raise MilestoneAuthorizationError("Runtime phase differs from the pinned phase")
+        if not runtime_source_sha or runtime_source_sha != scope.baseline_commit_sha:
+            raise MilestoneAuthorizationError("Runtime source SHA differs from approved baseline")
+        if ctx.approved_plan_path is None or scope.plan_sha256 is None:
+            raise MilestoneAuthorizationError("Runtime admission requires an approved plan")
+        plan = _resolve_trusted_record_path(
+            ctx.approved_plan_path,
+            trusted_external_root=ctx.trusted_external_root,
+            excluded_roots=ctx.excluded_roots,
+        )
+        try:
+            plan_sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise MilestoneAuthorizationError("Cannot read approved runtime plan") from exc
+        if not hmac.compare_digest(plan_sha, scope.plan_sha256):
+            raise MilestoneAuthorizationError("Approved runtime plan digest mismatch")
 
     return VerifiedMilestoneGrant(
         record=record,

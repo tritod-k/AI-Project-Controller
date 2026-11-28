@@ -355,6 +355,29 @@ def test_reconcile_releases_orphan_reserved_budget_no_leak(tmp_path: Path) -> No
     assert reloaded.reservations[res.reservation_id].status == "RELEASED"
 
 
+def test_queue_and_reconciliation_reject_another_project_ledger(tmp_path: Path) -> None:
+    ledger = DurableRepairBudgetLedger(tmp_path / "budget.json", clock=_fixed_now)
+    ledger.initialize(loaded_policy=_make_loaded_policy(), registered_roots=["task-01"])
+    queue = PersistentTaskQueue(tmp_path / "queue.json", clock=_fixed_now)
+    queue.initialize(
+        project_id="other-project", milestone_id="phase-24", contracts=(_make_contract(),)
+    )
+    ledger.reserve_attempt_budget(
+        task_id="task-01", operation_id="orphan", attempt_id="att-01-task-01"
+    )
+    initial_queue = (tmp_path / "queue.json").read_bytes()
+    initial_ledger = ledger.path.read_bytes()
+
+    with pytest.raises(ControllerError, match="project"):
+        reconcile_queue_and_budget_consistency(queue, ledger)
+    with pytest.raises(ControllerError, match="project"):
+        queue.reserve_and_begin_dispatch(
+            "task-01", ledger=ledger, worker_id="worker", provider="mock", operation_id="different"
+        )
+    assert (tmp_path / "queue.json").read_bytes() == initial_queue
+    assert ledger.path.read_bytes() == initial_ledger
+
+
 def test_reconcile_escalates_in_progress_ambiguous_or_missing_op_to_reconciliation_required(
     tmp_path: Path,
 ) -> None:
@@ -699,7 +722,7 @@ def test_reconcile_running_requires_exact_non_empty_attempt_id_and_operation_id(
             consumed_attempt_id=res_consumed_att,
         )
         ledger_stub = SimpleNamespace(
-            load=lambda r=res: SimpleNamespace(reservations={"res-01": r}),
+            load=lambda r=res: SimpleNamespace(project_id="proj-d01", reservations={"res-01": r}),
         )
 
         outcome = reconcile_queue_and_budget_consistency(
@@ -7533,6 +7556,37 @@ def test_mark_interrupted_overlapping_reconcile_preserves_blocker_and_reservatio
     )
     assert reloaded_ledger.reservations[res.reservation_id].status == "RESERVED"
     assert reloaded_ledger.milestone_consumed == 1
+
+
+def test_worker_invocation_replay_preserves_source_and_target_scope(tmp_path: Path) -> None:
+    policy = _make_loaded_policy()
+    path = tmp_path / "ledger.json"
+    ledger = DurableRepairBudgetLedger(path, clock=_fixed_now)
+    ledger.initialize(
+        loaded_policy=policy,
+        registered_roots=["task-01"],
+        trusted_external_root=tmp_path,
+        excluded_roots=(tmp_path / "excluded",),
+    )
+    args = dict(
+        loaded_policy=policy,
+        event_id="event-01",
+        task_id="task-01",
+        outer_attempt=1,
+        inner_pass_index=0,
+        candidate_sha="a" * 40,
+        target_paths=("src/a.py",),
+    )
+    initial = ledger.reserve_worker_invocation(**args)
+    assert initial.allowed
+    before = path.read_bytes()
+    for change in ({"candidate_sha": "b" * 40}, {"target_paths": ("src/b.py",)}):
+        with pytest.raises(RepairBudgetError, match="Conflicting replay"):
+            ledger.reserve_worker_invocation(**(args | change))
+        assert path.read_bytes() == before
+    replay = ledger.reserve_worker_invocation(**args)
+    assert replay.idempotent_replay and replay.reservation == initial.reservation
+    assert path.read_bytes() == before
 
 
 def test_worker_invocation_invalid_args_and_target_paths_rejected_individually_without_mutation(

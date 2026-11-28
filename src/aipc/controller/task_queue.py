@@ -1415,6 +1415,8 @@ class PersistentTaskQueue:
             already_reserved = False
             if hasattr(ledger, "load"):
                 existing_state = ledger.load()  # type: ignore[attr-defined]
+                if existing_state.project_id != snap.project_id:
+                    raise ControllerError("Queue and budget ledger belong to different projects")
                 already_reserved = any(
                     r.operation_id == clean_op for r in existing_state.reservations.values()
                 )
@@ -1920,6 +1922,12 @@ class PersistentTaskQueue:
         with _acquire_queue_ledger_lock(self, self._repair_budget_path):
             snap = self.load()
             target = self._get_task(snap, task_id)
+            if (
+                snap.reconciliation_required
+                or snap.unresolved_reservation_ids
+                or target.reconciliation_required
+            ):
+                raise ControllerError("RECONCILIATION_REQUIRED: cannot resume task")
             if target.status not in (
                 QueuedTaskStatus.INTERRUPTED,
                 QueuedTaskStatus.WAITING_PROVIDER,
@@ -1929,6 +1937,17 @@ class PersistentTaskQueue:
                 )
 
             reason_text = "; ".join(decision.reasons)
+            if decision.action == RecoveryAction.WAITING_PROVIDER:
+                updated = target.model_copy(
+                    update={
+                        "status": QueuedTaskStatus.WAITING_PROVIDER,
+                        "interruption_reason": reason_text,
+                    }
+                )
+                if updated != target:
+                    self._replace_task(snap, updated)
+                return updated
+
             if not decision.safe_to_automate or decision.action in (
                 RecoveryAction.WAITING_HUMAN,
                 RecoveryAction.RECOVERY_BLOCKED,
@@ -1937,16 +1956,6 @@ class PersistentTaskQueue:
                     update={
                         "status": QueuedTaskStatus.WAITING_HUMAN,
                         "blocker_reason": f"Recovery requires human inspection: {reason_text}",
-                    }
-                )
-                self._replace_task(snap, updated)
-                return updated
-
-            if decision.action == RecoveryAction.WAITING_PROVIDER:
-                updated = target.model_copy(
-                    update={
-                        "status": QueuedTaskStatus.WAITING_PROVIDER,
-                        "interruption_reason": reason_text,
                     }
                 )
                 self._replace_task(snap, updated)
@@ -2375,6 +2384,8 @@ def reconcile_queue_and_budget_consistency(
 
         snap = queue.load()
         ledger_state = ledger.load()  # type: ignore[attr-defined]
+        if ledger_state.project_id != snap.project_id:
+            raise ControllerError("Queue and budget ledger belong to different projects")
         tasks_by_id = {t.contract.task_id: t for t in snap.tasks}
 
         reserved_by_task_id: dict[str, list[str]] = {}

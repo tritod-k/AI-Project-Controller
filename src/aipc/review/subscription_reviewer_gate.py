@@ -1738,6 +1738,9 @@ class C7ReviewJob(CanonicalRecord):
             raise ValueError("task_contract.task_id must match review_context.task.task_id")
         if self.task_contract.phase_id != self.review_context.task.phase_id:
             raise ValueError("task_contract.phase_id must match review_context.task.phase_id")
+        recorded_session = self.review_context.agent_result.metadata.get("session_id")
+        if recorded_session and self.worker_session_id not in (None, recorded_session):
+            raise ValueError("worker session does not match the canonical Worker record")
         if self.gate_config.operating_profile != "subscription_only":
             raise ValueError("operating_profile must be 'subscription_only'")
         if self.gate_config.allow_api_key_fallback:

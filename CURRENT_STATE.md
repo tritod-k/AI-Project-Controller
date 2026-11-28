@@ -1,3 +1,38 @@
+# AIPC 2.0 Milestone D stabilization — attempt 02
+
+Status: PARTIAL
+Phase Gate: PENDING
+
+- Branch `codex/milestone-d-stabilization` in the retained isolated worktree. The parent
+  checkpoint is `bc904c9596b2750bcac3819ceee059b26a3aabd1`. Last qualified Stable is
+  `6671f87c8068f0ff8c937ce1ecab1d2b91ddcbf6`.
+- D-S0 and the existing D-S5 offline preflight remain complete. The original 106-test evidence
+  on each platform remains attached to attempt 01.
+- D-S1 added signed, expiring authorization checks with plan, revision, task, scope, and source
+  binding at the authorization and Worker boundaries. Planner and Queue integration and an
+  authorized positive dispatch through the full path remain open.
+- D-S2 added cross-project queue/ledger rejection and rejects invocation identity replay with a
+  changed source or target scope. Reviewer accounting and the full interruption matrix remain open.
+- D-S3 rejects a package Worker session override that contradicts the canonical Worker record.
+  Automatic contributor, dependency, and invocation evidence qualification remains open.
+- D-S6 preserves `WAITING_PROVIDER` and its persisted queue bytes on identical recovery decisions.
+  Recovery respects unresolved reconciliation. End-to-end resume and terminal reporting remain open.
+- The offline human-review adapter binds a pinned assignment, reviewer credential, source, scope,
+  and evidence to the existing Phase Gate. Fixtures cover signature and verdict tampering, expiry,
+  independence, mismatched evidence, and replay. Live acceptance still needs a trusted enrollment
+  and complete contributor exclusions for an actual eligible reviewer.
+- Verification: Windows targeted matrix 214 passed with one POSIX-only skip, Windows final boundary
+  rerun 19 passed, isolated Linux Docker 215 passed. Ruff and Git whitespace checks passed.
+- D-S4 convergence and integration of the prospective D-S5 check before dispatch and fallback
+  remain open. The consolidated live execution envelope is pending the final source and job inventory.
+- Exact-SHA CI, governed two-project qualification, independent acceptance, master integration,
+  and Stable activation remain pending. No live invocation or historical counter change occurred.
+  Operational acceptance remains DEFERRED / NOT PASSED.
+- Resume with the remaining shared intake and authenticated contributor/invocation bindings. Use
+  the existing queue, ledger and Phase Gate. Checkpoint date 2026-11-28 ICT.
+
+---
+
 # AIPC 2.0 Milestone D stabilization — attempt 01
 
 Status: AWAITING_REVIEW

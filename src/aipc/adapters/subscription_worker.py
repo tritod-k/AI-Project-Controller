@@ -57,6 +57,7 @@ from aipc.controller.errors import ControllerError, ProviderInterruption
 from aipc.controller.milestone_authorization import (
     MilestoneAuthorizationError,
     MilestoneAuthorizationTrustContext,
+    _contains_forbidden_future_e_plus,
     _contains_forbidden_milestone_d,
     _normalize_milestone_id,
     load_and_verify_milestone_authorization,
@@ -1627,8 +1628,15 @@ class AntigravitySubscriptionWorkerAutomation:
 
         raw_ms = task.metadata.get("milestone_id") if isinstance(task.metadata, Mapping) else None
         task_milestone_id = raw_ms.strip() if isinstance(raw_ms, str) and raw_ms.strip() else None
+        runtime_d = (
+            task_milestone_id is not None
+            and _normalize_milestone_id(task_milestone_id) == "milestone-d"
+        )
         for val in (task_milestone_id, task.phase_id, task.task_id):
-            if val is not None and _contains_forbidden_milestone_d(val):
+            if val is not None and (
+                _contains_forbidden_future_e_plus(val)
+                or (not runtime_d and _contains_forbidden_milestone_d(val))
+            ):
                 raise MilestoneAuthorizationError(
                     f"Milestone D / forbidden future scope rejected: {val!r}"
                 )
@@ -1637,16 +1645,21 @@ class AntigravitySubscriptionWorkerAutomation:
             phase_id=task.phase_id,
             task_id=task.task_id,
         )
+        admitted_sha = None
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
                 raise MilestoneAuthorizationError(
                     f"External milestone_trust_context is required for phase {task.phase_id!r}"
                 )
         else:
+            if runtime_d:
+                admitted_sha = self._read_head_sha(worktree, sanitized_env)
             verified_auth = load_and_verify_milestone_authorization(
                 self._config.milestone_trust_context,
                 phase_id=task.phase_id,
                 in_scope_paths=self._config.in_scope_paths,
+                runtime_task_id=task.task_id if runtime_d else None,
+                runtime_source_sha=admitted_sha,
             )
             if verified_auth.project_id != task.project_id:
                 raise MilestoneAuthorizationError(
@@ -1660,12 +1673,26 @@ class AntigravitySubscriptionWorkerAutomation:
                     f"External milestone grant milestone_id {verified_auth.milestone_id!r} "
                     f"does not match TaskRequest milestone_id {task_milestone_id!r}"
                 )
+            if runtime_d:
+                if not self._config.budget_ledger_path or self._config.policy_trust_context is None:
+                    raise MilestoneAuthorizationError("Authenticated runtime ledger is required")
+                ledger, policy, trust = self._load_cisl_ledger_and_policy()
+                state = ledger.load(loaded_policy=policy, trust_context=trust)
+                if (state.project_id, state.milestone_id, state.approval_id) != (
+                    verified_auth.project_id,
+                    verified_auth.milestone_id,
+                    verified_auth.approval_id,
+                ):
+                    raise MilestoneAuthorizationError(
+                        "Runtime ledger identity differs from the grant"
+                    )
 
         pre_changes, _ = self._collect_git_changes_and_diff(worktree, sanitized_env)
         worktree_is_clean = not bool(pre_changes)
-        resolved_model = self._verify_runtime_qualification(worktree_is_clean=worktree_is_clean)
-
         base_sha = self._read_head_sha(worktree, sanitized_env)
+        if runtime_d and (base_sha != admitted_sha or not worktree_is_clean):
+            raise MilestoneAuthorizationError("Runtime checkout drifted from the approved baseline")
+        resolved_model = self._verify_runtime_qualification(worktree_is_clean=worktree_is_clean)
         started_at = datetime.now(UTC)
         prompt_sha256 = hashlib.sha256(task.prompt.encode("utf-8")).hexdigest()
         prompt_excerpt = task.prompt.strip()[:200]

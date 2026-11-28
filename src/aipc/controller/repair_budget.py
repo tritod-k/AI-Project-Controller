@@ -1802,6 +1802,8 @@ class DurableRepairBudgetLedger:
                     or existing.attempt != outer_attempt
                     or existing.inner_pass_index != inner_pass_index
                     or existing.bucket != bucket
+                    or existing.candidate_sha != candidate_sha
+                    or existing.target_paths != norm_paths
                 ):
                     raise RepairBudgetError(
                         f"Conflicting replay for worker invocation event_id '{event_id}' rejected"

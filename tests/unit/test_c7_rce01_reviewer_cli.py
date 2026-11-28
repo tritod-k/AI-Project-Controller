@@ -548,6 +548,12 @@ def test_rce01_rejects_malformed_json_unknown_fields_and_missing_trust(
     with pytest.raises(ValueError, match="phase_id"):
         C7ReviewJob.model_validate(mismatched)
 
+    stale = job.model_dump(mode="json")
+    stale["review_context"]["agent_result"]["metadata"]["session_id"] = "recorded-worker"
+    stale["worker_session_id"] = "stale-package-worker"
+    with pytest.raises(ValueError, match="worker session"):
+        C7ReviewJob.model_validate(stale)
+
     # Missing external policy file -> EXIT_MALFORMED_JOB with fail-closed receipt
     job.trust_context.policy_path.unlink()
     code_trust, rec_trust = run_subscription_reviewer_job(job_path)

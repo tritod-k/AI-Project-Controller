@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
+from aipc.adapters.subscription_worker import (
+    AntigravitySubscriptionWorkerAutomation,
+    SubscriptionWorkerConfig,
+)
 from aipc.controller import (
     ApprovedTaskContract,
     ControllerError,
@@ -22,9 +28,11 @@ from aipc.controller.milestone_authorization import (
     MilestoneAuthorizationTrustContext,
     issue_milestone_authorization_record,
     load_and_verify_milestone_authorization,
+    sign_approval_record_hmac,
 )
 from aipc.controller.planner_engine import HumanGoalSpec
 from aipc.controller.repair_budget import DurableRepairBudgetLedger
+from aipc.domain.models import TaskRequest
 from aipc.project.models import AcceptanceCriterion
 from aipc.review.governance_policy import LoadedReviewGovernancePolicy, ReviewGovernancePolicy
 from aipc.review.trusted_acceptance_harness import (
@@ -35,6 +43,88 @@ from aipc.review.trusted_acceptance_harness import (
 
 DIGEST_1 = "a" * 64
 D_WORKSTREAMS = ("d01", "d02", "d03")
+
+
+def test_runtime_authorization_binds_work_and_rejects_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _issue_d_trust_context(tmp_path)
+    plan = ctx.trusted_external_root / "plan.json"
+    plan.write_bytes(b'{"plan":1}')
+    key = tmp_path / "operator.key"
+    key.write_bytes(b"test-key")
+    raw = json.loads(ctx.record_path.read_bytes())
+    raw.update(expires_at="2099-01-01T00:00:00Z", revision=3)
+    raw["approved_scope"].update(
+        task_ids=["task-d01"],
+        plan_sha256=sha256(plan.read_bytes()).hexdigest(),
+        baseline_commit_sha="a" * 40,
+    )
+    signed = json.dumps(sign_approval_record_hmac(raw, key)).encode()
+    ctx.record_path.write_bytes(signed)
+    ctx = ctx.model_copy(
+        update=dict(
+            expected_record_sha256=sha256(signed).hexdigest(),
+            hmac_key_path=key,
+            approved_plan_path=plan,
+            expected_revision=3,
+        )
+    )
+    args = dict(
+        phase_id="d01",
+        in_scope_paths=("src/example.py",),
+        runtime_task_id="task-d01",
+        runtime_source_sha="a" * 40,
+        now=datetime(2026, 11, 28, tzinfo=UTC),
+    )
+    assert load_and_verify_milestone_authorization(ctx, **args).milestone_id == "milestone-d"
+    for update in (
+        {"runtime_task_id": "other"},
+        {"runtime_source_sha": "b" * 40},
+        {"in_scope_paths": ("other/file",)},
+        {"now": datetime(2099, 1, 1, tzinfo=UTC)},
+    ):
+        with pytest.raises(MilestoneAuthorizationError):
+            load_and_verify_milestone_authorization(ctx, **(args | update))
+    with pytest.raises(MilestoneAuthorizationError, match="revision"):
+        load_and_verify_milestone_authorization(
+            ctx.model_copy(update={"expected_revision": 4}), **args
+        )
+
+    candidate = str(ctx.excluded_roots[0])
+    task = TaskRequest(
+        schema_version="1.0",
+        task_id="task-d01",
+        project_id="proj-d",
+        phase_id="d01",
+        attempt=1,
+        task_type="implementation",
+        prompt="Offline admission fixture",
+        workspace=candidate,
+        allowed_tools=[],
+        forbidden_actions=["network"],
+        timeout_seconds=30,
+        metadata={"milestone_id": "milestone-d"},
+    )
+    worker = AntigravitySubscriptionWorkerAutomation(
+        SubscriptionWorkerConfig(
+            candidate_worktree=candidate,
+            evidence_output_dir=str(tmp_path / "worker-evidence"),
+            in_scope_paths=("src/example.py",),
+            milestone_trust_context=ctx,
+        )
+    )
+    monkeypatch.setattr(worker, "_read_head_sha", lambda *_: "a" * 40)
+    with pytest.raises(MilestoneAuthorizationError, match="project_id"):
+        asyncio.run(worker.execute_worker_task(task.model_copy(update={"project_id": "other"})))
+    with pytest.raises(MilestoneAuthorizationError, match="Authenticated runtime ledger"):
+        asyncio.run(worker.execute_worker_task(task))
+
+    plan.write_bytes(b'{"plan":2}')
+    with pytest.raises(MilestoneAuthorizationError, match="plan"):
+        load_and_verify_milestone_authorization(ctx, **args)
+    with pytest.raises(MilestoneAuthorizationError, match="plan"):
+        asyncio.run(worker.execute_worker_task(task))
 
 
 def _issue_d_trust_context(
