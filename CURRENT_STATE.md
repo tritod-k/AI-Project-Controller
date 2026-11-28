@@ -1,3 +1,34 @@
+# AIPC 2.0 Milestone D stabilization — attempt 03
+
+Status: PARTIAL
+Phase Gate: PENDING
+
+- Branch `codex/milestone-d-stabilization` in the retained worktree. Parent checkpoint
+  `8a92b25d23132c8c521314082984c52632434dd0`. Last qualified Stable
+  `6671f87c8068f0ff8c937ce1ecab1d2b91ddcbf6`.
+- D-S1 Planner and Queue intake validate planned task identity against the signed revision,
+  scope and plan digest. The Queue requires matching policy authority and source before an
+  atomic reservation. The Worker requires a persisted dispatch that matches the task,
+  provider, attempt, scope and ledger reservation.
+- D-S2 offline integration uses a disposable repository, a signed fixture, the durable
+  queue and ledger, and a mock subscription transport. Source mismatch and duplicate
+  dispatch preserve ledger bytes. An injected crash after reservation and before the
+  queue write releases the proven orphan. A fresh dispatch admits one mock invocation
+  and records its resulting commit, session and charge.
+- Verification on 2026-11-28 ICT: Windows 154 passed and one POSIX-only skip, Windows
+  authorization and legacy policy check 30 passed, isolated Linux Docker 155 passed.
+  Ruff lint, formatting, and Git whitespace checks passed.
+- Open core gates: production entry-point wiring, queue attempt finalization and full crash
+  reconciliation, Reviewer accounting, automatic contributor and dependency evidence,
+  D-S4 repair convergence, D-S5 actual dispatch/fallback preflight, D-S6 resume and terminal
+  reporting. The prior D-S5 offline preflight and offline human review fixture remain available.
+- The consolidated envelope, exact-SHA CI and full verification gate await the completed
+  core path. Live reviewer enrollment and authenticated execution authority remain pending.
+  No live invocations or historical counter changes occurred. Operational acceptance is
+  DEFERRED / NOT PASSED.
+
+---
+
 # AIPC 2.0 Milestone D stabilization — attempt 02
 
 Status: PARTIAL

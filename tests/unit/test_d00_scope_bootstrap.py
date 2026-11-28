@@ -9,11 +9,14 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from tests.unit.test_b01_subscription_worker_automation import _init_git_repo, _qualified_report
 
 from aipc.adapters.subscription_worker import (
     AntigravitySubscriptionWorkerAutomation,
     SubscriptionWorkerConfig,
+    WorkerInvocationResponse,
 )
+from aipc.agents.role_registry import RoleBasedModelRegistry
 from aipc.controller import (
     ApprovedTaskContract,
     ControllerError,
@@ -30,11 +33,18 @@ from aipc.controller.milestone_authorization import (
     load_and_verify_milestone_authorization,
     sign_approval_record_hmac,
 )
-from aipc.controller.planner_engine import HumanGoalSpec
+from aipc.controller.planner_engine import HumanGoalSpec, PlannerOrchestrationEngine
 from aipc.controller.repair_budget import DurableRepairBudgetLedger
+from aipc.controller.task_queue import reconcile_queue_and_budget_consistency
 from aipc.domain.models import TaskRequest
 from aipc.project.models import AcceptanceCriterion
-from aipc.review.governance_policy import LoadedReviewGovernancePolicy, ReviewGovernancePolicy
+from aipc.project.state_models import ProjectState
+from aipc.review.governance_policy import (
+    LoadedReviewGovernancePolicy,
+    PolicyTrustContext,
+    ReviewGovernancePolicy,
+    load_review_governance_policy,
+)
 from aipc.review.trusted_acceptance_harness import (
     UNAUTHORIZED_MILESTONE_D_BLOCKED,
     TrustedHarnessManifest,
@@ -49,6 +59,7 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ctx = _issue_d_trust_context(tmp_path)
+    candidate_sha = _init_git_repo(ctx.excluded_roots[0])
     plan = ctx.trusted_external_root / "plan.json"
     plan.write_bytes(b'{"plan":1}')
     key = tmp_path / "operator.key"
@@ -58,7 +69,7 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
     raw["approved_scope"].update(
         task_ids=["task-d01"],
         plan_sha256=sha256(plan.read_bytes()).hexdigest(),
-        baseline_commit_sha="a" * 40,
+        baseline_commit_sha=candidate_sha,
     )
     signed = json.dumps(sign_approval_record_hmac(raw, key)).encode()
     ctx.record_path.write_bytes(signed)
@@ -74,7 +85,7 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
         phase_id="d01",
         in_scope_paths=("src/example.py",),
         runtime_task_id="task-d01",
-        runtime_source_sha="a" * 40,
+        runtime_source_sha=candidate_sha,
         now=datetime(2026, 11, 28, tzinfo=UTC),
     )
     assert load_and_verify_milestone_authorization(ctx, **args).milestone_id == "milestone-d"
@@ -114,17 +125,152 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
             milestone_trust_context=ctx,
         )
     )
-    monkeypatch.setattr(worker, "_read_head_sha", lambda *_: "a" * 40)
     with pytest.raises(MilestoneAuthorizationError, match="project_id"):
         asyncio.run(worker.execute_worker_task(task.model_copy(update={"project_id": "other"})))
     with pytest.raises(MilestoneAuthorizationError, match="Authenticated runtime ledger"):
         asyncio.run(worker.execute_worker_task(task))
+
+    ledger = DurableRepairBudgetLedger(ctx.trusted_external_root / "runtime-ledger.json")
+    policy_path = ctx.trusted_external_root / "policy.json"
+    policy_path.write_bytes(
+        ReviewGovernancePolicy(policy_version="1.0", policy_id="offline", owner="K.TRITOD")
+        .model_dump_json()
+        .encode()
+    )
+    policy_trust = PolicyTrustContext(
+        policy_path=policy_path,
+        expected_sha256=sha256(policy_path.read_bytes()).hexdigest(),
+        trusted_external_root=ctx.trusted_external_root,
+        excluded_roots=ctx.excluded_roots,
+        approval_path=ctx.record_path,
+        expected_approval_id=ctx.expected_approval_id,
+        expected_owner="K.TRITOD",
+        expected_project_id="proj-d",
+        expected_milestone_id="milestone-d",
+        milestone_trust_context=ctx,
+    )
+    ledger.initialize(
+        loaded_policy=load_review_governance_policy(policy_trust),
+        trust_context=policy_trust,
+        registered_roots=[task.task_id],
+    )
+    queue = PersistentTaskQueue(
+        ctx.trusted_external_root / "runtime-queue.json",
+        repair_budget_path=ledger.path,
+        milestone_trust_context=ctx,
+        policy_trust_context=policy_trust,
+    )
+    queue.initialize(
+        project_id=task.project_id,
+        milestone_id="milestone-d",
+        approval_id=ctx.expected_approval_id,
+        contracts=(
+            _d_contract(
+                task_id=task.task_id,
+                approval_evidence_path=str(ctx.record_path),
+                in_scope=("src/example.py",),
+            ),
+        ),
+    )
+    dispatch = dict(
+        ledger=ledger, worker_id="worker", provider="gemini-antigravity", operation_id="offline-op"
+    )
+    before = ledger.path.read_bytes()
+    with pytest.raises(ControllerError, match="source SHA"):
+        queue.reserve_and_begin_dispatch(task.task_id, candidate_sha="b" * 40, **dispatch)
+    assert ledger.path.read_bytes() == before
+    with pytest.raises(ControllerError, match="observed source SHA"):
+        queue.begin_dispatch(task.task_id, worker_id="worker", provider="gemini")
+
+    class DispatchCrash(BaseException):
+        pass
+
+    def crash_before_queue_write(*_args, **_kwargs):
+        raise DispatchCrash
+
+    with monkeypatch.context() as crash:
+        crash.setattr(queue, "_replace_task", crash_before_queue_write)
+        with pytest.raises(DispatchCrash):
+            queue.reserve_and_begin_dispatch(task.task_id, candidate_sha=candidate_sha, **dispatch)
+    assert queue.load().tasks[0].status == QueuedTaskStatus.ELIGIBLE
+    assert ledger.load().milestone_consumed == 1
+    assert reconcile_queue_and_budget_consistency(queue, ledger).status == "RECONCILED_ORPHANS"
+    assert ledger.load().milestone_consumed == 0
+
+    dispatch["operation_id"] = "after-reconciliation"
+    _, dispatched = queue.reserve_and_begin_dispatch(
+        task.task_id, candidate_sha=candidate_sha, **dispatch
+    )
+    assert dispatched.status == QueuedTaskStatus.RUNNING
+    reserved = ledger.path.read_bytes()
+    with pytest.raises(ControllerError, match="duplicate dispatch"):
+        queue.reserve_and_begin_dispatch(task.task_id, candidate_sha=candidate_sha, **dispatch)
+    assert ledger.path.read_bytes() == reserved
+
+    engine = PlannerOrchestrationEngine(
+        role_registry=RoleBasedModelRegistry(), clock=lambda: args["now"]
+    )
+    goal = _d_goal_spec(milestone_trust_context=ctx, in_scope_paths=("src/example.py",))
+    state = ProjectState(
+        schema_version="1.0",
+        project_id=task.project_id,
+        run_id="offline-run",
+        current_phase="d01",
+        current_attempt=1,
+        status="READY",
+        completed_phases=(),
+        blocked_phases=(),
+        active_task_id=None,
+        last_review=None,
+        updated_at=args["now"],
+    )
+    with pytest.raises(MilestoneAuthorizationError, match="task or execution scope"):
+        engine.build_initial_plan(goal, state=state)
 
     plan.write_bytes(b'{"plan":2}')
     with pytest.raises(MilestoneAuthorizationError, match="plan"):
         load_and_verify_milestone_authorization(ctx, **args)
     with pytest.raises(MilestoneAuthorizationError, match="plan"):
         asyncio.run(worker.execute_worker_task(task))
+
+    plan.write_bytes(b'{"plan":1}')
+    observed = []
+
+    async def offline_worker(request, cfg, _env, model):
+        observed.append(request.task_id)
+        (Path(cfg.candidate_worktree) / "src/example.py").write_text(
+            "OFFLINE_FIXTURE = True\n", encoding="utf-8"
+        )
+        return WorkerInvocationResponse(
+            session_id="offline-session", model_used=model, summary="Wrote offline fixture"
+        )
+
+    governed_worker = AntigravitySubscriptionWorkerAutomation(
+        SubscriptionWorkerConfig(
+            candidate_worktree=candidate,
+            evidence_output_dir=str(tmp_path / "governed-worker-evidence"),
+            agent_name="worker",
+            in_scope_paths=("src/example.py",),
+            milestone_trust_context=ctx,
+            budget_ledger_path=str(ledger.path),
+            policy_trust_context=policy_trust.model_dump(mode="json"),
+        ),
+        qualification_report=_qualified_report(),
+        worker_invoker=offline_worker,
+    )
+    with pytest.raises(MilestoneAuthorizationError, match="Queue dispatch"):
+        asyncio.run(governed_worker.execute_worker_task(task))
+    assert observed == []
+    governed_worker = AntigravitySubscriptionWorkerAutomation(
+        governed_worker.config.model_copy(update={"runtime_queue_path": str(queue.path)}),
+        qualification_report=_qualified_report(),
+        worker_invoker=offline_worker,
+    )
+    result = asyncio.run(governed_worker.execute_worker_task(task))
+    assert observed == [task.task_id]
+    assert result.receipt.candidate_commit_sha != candidate_sha
+    assert result.receipt.session_id == "offline-session"
+    assert ledger.load().milestone_worker_invocations_consumed == 1
 
 
 def _issue_d_trust_context(

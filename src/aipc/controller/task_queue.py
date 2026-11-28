@@ -623,6 +623,7 @@ class ApprovedTaskContract(CanonicalRecord):
                 )
             from aipc.controller.milestone_authorization import (
                 ControllerMilestoneAuthorizationRecord,
+                _authorization_payload,
                 _is_phase_allowed,
                 _matches_prefix,
                 _normalize_milestone_id,
@@ -639,7 +640,9 @@ class ApprovedTaskContract(CanonicalRecord):
             try:
                 raw_obj = load_json(evidence_path)
                 assert_no_secrets(raw_obj)
-                record = ControllerMilestoneAuthorizationRecord.model_validate(raw_obj)
+                record = ControllerMilestoneAuthorizationRecord.model_validate(
+                    _authorization_payload(raw_obj)
+                )
             except ValueError:
                 raise
             except Exception as exc:
@@ -1072,6 +1075,8 @@ class PersistentTaskQueue:
         in_scope_paths: Sequence[str],
         task_id: str | None = None,
         override_trust_ctx: MilestoneAuthorizationTrustContext | None = None,
+        candidate_sha: str | None = None,
+        expected_approval_id: str | None = None,
     ) -> None:
         from aipc.controller.milestone_authorization import (
             _contains_forbidden_future_e_plus,
@@ -1110,11 +1115,17 @@ class PersistentTaskQueue:
             return
 
         try:
+            planning = effective_ctx.expected_revision is not None and candidate_sha is None
             verified = load_and_verify_milestone_authorization(
                 effective_ctx,
                 phase_id=phase_id,
                 in_scope_paths=in_scope_paths,
+                planned_task_id=task_id if planning else None,
+                runtime_task_id=task_id if candidate_sha is not None else None,
+                runtime_source_sha=candidate_sha,
             )
+            if expected_approval_id is not None and verified.approval_id != expected_approval_id:
+                raise ControllerError("Queue approval differs from the signed grant")
             if verified.project_id != project_id:
                 raise ControllerError(
                     f"External milestone grant project_id {verified.project_id!r} "
@@ -1240,6 +1251,9 @@ class PersistentTaskQueue:
                 in_scope_paths=contract.in_scope,
                 task_id=contract.task_id,
                 override_trust_ctx=milestone_trust_context,
+                expected_approval_id=(
+                    contract.approval_id if _is_milestone_d_scope(milestone_id) else None
+                ),
             )
             self._verify_milestone_c_authorization(
                 project_id=project_id,
@@ -1398,6 +1412,23 @@ class PersistentTaskQueue:
                 raise ControllerError(
                     f"task '{task_id}' is not eligible for dispatch (status={target.status})"
                 )
+            runtime_ctx = self._milestone_trust_context
+            strict_runtime = runtime_ctx is not None and runtime_ctx.expected_revision is not None
+            if strict_runtime:
+                if (
+                    self._policy_trust_context is None
+                    or self._policy_trust_context.milestone_trust_context != runtime_ctx
+                ):
+                    raise ControllerError("Runtime Queue and ledger must share signed authority")
+                self._verify_external_milestone_trust_context(
+                    project_id=snap.project_id,
+                    milestone_id=snap.milestone_id,
+                    phase_id=target.contract.phase_id,
+                    in_scope_paths=(*target.contract.in_scope, *(target_paths or ())),
+                    task_id=target.contract.task_id,
+                    candidate_sha=candidate_sha,
+                    expected_approval_id=target.contract.approval_id,
+                )
             next_attempt_num = target.current_attempt + 1
             expected_attempt_id = f"att-{next_attempt_num:02d}-{task_id}"
 
@@ -1413,10 +1444,26 @@ class PersistentTaskQueue:
                 )
 
             already_reserved = False
+            loaded_policy = None
+            if self._policy_trust_context is not None:
+                from aipc.controller.repair_budget import load_policy_trust_context
+
+                loaded_policy = load_policy_trust_context(self._policy_trust_context)
             if hasattr(ledger, "load"):
-                existing_state = ledger.load()  # type: ignore[attr-defined]
+                existing_state = (
+                    ledger.load(
+                        loaded_policy=loaded_policy, trust_context=self._policy_trust_context
+                    )
+                    if loaded_policy is not None
+                    else ledger.load()
+                )
                 if existing_state.project_id != snap.project_id:
                     raise ControllerError("Queue and budget ledger belong to different projects")
+                if strict_runtime and (existing_state.milestone_id, existing_state.approval_id) != (
+                    snap.milestone_id,
+                    snap.approval_id,
+                ):
+                    raise ControllerError("Runtime ledger milestone or approval differs from queue")
                 already_reserved = any(
                     r.operation_id == clean_op for r in existing_state.reservations.values()
                 )
@@ -1437,6 +1484,11 @@ class PersistentTaskQueue:
                 review_id=review_id,
                 route=route,
                 target_paths=target_paths,
+                **(
+                    {"loaded_policy": loaded_policy, "trust_context": self._policy_trust_context}
+                    if loaded_policy is not None
+                    else {}
+                ),
             )
             try:
                 dispatched = self.begin_dispatch(
@@ -1447,6 +1499,7 @@ class PersistentTaskQueue:
                     operation_id=clean_op,
                     expected_attempt_id=expected_attempt_id,
                     budget_ledger_path=budget_ledger_path,
+                    runtime_source_sha=candidate_sha if strict_runtime else None,
                 )
             except Exception:
                 res_id = getattr(reservation, "reservation_id", None)
@@ -1477,6 +1530,7 @@ class PersistentTaskQueue:
         budget_ledger_path: Path | None = None,
         policy_trust_context: PolicyTrustContext | None = None,
         milestone_trust_context: MilestoneAuthorizationTrustContext | None = None,
+        runtime_source_sha: str | None = None,
     ) -> QueuedTaskRecord:
         """Record dispatch intent for an eligible task and return the updated record."""
         with contextlib.ExitStack() as lock_stack:
@@ -1513,6 +1567,15 @@ class PersistentTaskQueue:
                     )
 
             target = by_id[task_id]
+            runtime_ctx = milestone_trust_context or self._milestone_trust_context
+            strict_runtime = runtime_ctx is not None and runtime_ctx.expected_revision is not None
+            if strict_runtime and runtime_source_sha is None:
+                raise ControllerError("Runtime dispatch requires an observed source SHA")
+            if strict_runtime and (
+                self._policy_trust_context is None
+                or self._policy_trust_context.milestone_trust_context != runtime_ctx
+            ):
+                raise ControllerError("Runtime Queue and ledger must share signed authority")
             self._verify_external_milestone_trust_context(
                 project_id=snap.project_id,
                 milestone_id=snap.milestone_id,
@@ -1520,6 +1583,8 @@ class PersistentTaskQueue:
                 in_scope_paths=(*target.contract.in_scope, *(target_paths or ())),
                 task_id=target.contract.task_id,
                 override_trust_ctx=milestone_trust_context,
+                candidate_sha=runtime_source_sha,
+                expected_approval_id=target.contract.approval_id if strict_runtime else None,
             )
             self._verify_milestone_c_authorization(
                 project_id=snap.project_id,
@@ -1709,9 +1774,10 @@ class PersistentTaskQueue:
                 )
 
                 try:
+                    policy_trust = self._policy_trust_context if strict_runtime else None
                     budget_state = DurableRepairBudgetLedger(
                         eff_ledger_path, clock=self._clock
-                    ).load()
+                    ).load(trust_context=policy_trust)
                 except RepairBudgetError as exc:
                     raise ControllerError(
                         f"Cannot dispatch task '{task_id}' for operation_id '{clean_op_id}': {exc}"
@@ -1730,6 +1796,16 @@ class PersistentTaskQueue:
                     or res.task_id != task_id
                     or res.attempt_id is None
                     or res.attempt_id.strip() != attempt_id
+                    or (
+                        strict_runtime
+                        and (
+                            res.candidate_sha != runtime_source_sha
+                            or res.target_paths != norm_target_paths
+                            or budget_state.project_id != snap.project_id
+                            or budget_state.milestone_id != snap.milestone_id
+                            or budget_state.approval_id != target.contract.approval_id
+                        )
+                    )
                 ):
                     raise ControllerError(
                         f"Cannot dispatch task '{task_id}' for operation_id '{clean_op_id}': "

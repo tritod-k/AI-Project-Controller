@@ -839,11 +839,18 @@ def _is_phase_allowed(phase_id: str, record: ControllerMilestoneAuthorizationRec
     return False
 
 
+def _authorization_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the record from its operator signature envelope without verifying it."""
+    envelope = {"hmac_sha256", "hmac_signature", "signature", "budget_limits", "revision"}
+    return {key: value for key, value in raw.items() if key not in envelope}
+
+
 def load_and_verify_milestone_authorization(
     trust_ctx: MilestoneAuthorizationTrustContext,
     *,
     phase_id: str | None = None,
     in_scope_paths: Sequence[str] = (),
+    planned_task_id: str | None = None,
     runtime_task_id: str | None = None,
     runtime_source_sha: str | None = None,
     now: datetime | None = None,
@@ -898,18 +905,7 @@ def load_and_verify_milestone_authorization(
             forbidden_roots=ctx.excluded_roots,
             now=current_time,
         )
-        record_obj = {
-            k: v
-            for k, v in raw_obj.items()
-            if k
-            not in (
-                "hmac_sha256",
-                "hmac_signature",
-                "signature",
-                "budget_limits",
-                "revision",
-            )
-        }
+        record_obj = _authorization_payload(raw_obj)
 
     try:
         record = ControllerMilestoneAuthorizationRecord.model_validate(record_obj)
@@ -986,22 +982,31 @@ def load_and_verify_milestone_authorization(
                 f"{list(record.approved_scope.allowed_path_prefixes)}"
             )
 
-    if runtime_task_id is not None or runtime_source_sha is not None:
-        scope = record.approved_scope
-        if ctx.hmac_key_path is None or record.expires_at is None:
-            raise MilestoneAuthorizationError("Runtime admission requires an expiring HMAC grant")
+    runtime = runtime_task_id is not None or runtime_source_sha is not None
+    if ctx.expected_revision is not None:
         revision = raw_obj.get("revision")
         if (
-            ctx.expected_revision is None
+            ctx.hmac_key_path is None
             or type(revision) is not int
             or revision != ctx.expected_revision
         ):
             raise MilestoneAuthorizationError("Runtime grant revision mismatch")
-        if runtime_task_id not in scope.task_ids or not phase_id or not in_scope_paths:
+    if planned_task_id is not None or runtime:
+        if planned_task_id is not None and runtime:
+            raise MilestoneAuthorizationError("Provide either a planned task or a runtime task")
+        scope = record.approved_scope
+        if ctx.hmac_key_path is None or record.expires_at is None:
+            raise MilestoneAuthorizationError("Runtime admission requires an expiring HMAC grant")
+        if ctx.expected_revision is None:
+            raise MilestoneAuthorizationError("Runtime grant revision mismatch")
+        task_id = runtime_task_id if runtime else planned_task_id
+        if task_id not in scope.task_ids or not phase_id or not in_scope_paths:
             raise MilestoneAuthorizationError("Runtime task or execution scope is not approved")
         if ctx.required_phase_id is not None and phase_id != ctx.required_phase_id:
             raise MilestoneAuthorizationError("Runtime phase differs from the pinned phase")
-        if not runtime_source_sha or runtime_source_sha != scope.baseline_commit_sha:
+        if not scope.baseline_commit_sha or (
+            runtime and runtime_source_sha != scope.baseline_commit_sha
+        ):
             raise MilestoneAuthorizationError("Runtime source SHA differs from approved baseline")
         if ctx.approved_plan_path is None or scope.plan_sha256 is None:
             raise MilestoneAuthorizationError("Runtime admission requires an approved plan")

@@ -60,6 +60,7 @@ from aipc.controller.milestone_authorization import (
     _contains_forbidden_future_e_plus,
     _contains_forbidden_milestone_d,
     _normalize_milestone_id,
+    _resolve_trusted_record_path,
     load_and_verify_milestone_authorization,
     requires_external_milestone_trust,
 )
@@ -343,6 +344,7 @@ class SubscriptionWorkerConfig(CanonicalRecord):
     budget_ledger_path: str | None = None
     policy_trust_context: dict[str, Any] | None = None
     milestone_trust_context: MilestoneAuthorizationTrustContext | None = None
+    runtime_queue_path: Path | None = None
     explicit_root_task: str | None = None
 
     @model_validator(mode="after")
@@ -1677,6 +1679,13 @@ class AntigravitySubscriptionWorkerAutomation:
                 if not self._config.budget_ledger_path or self._config.policy_trust_context is None:
                     raise MilestoneAuthorizationError("Authenticated runtime ledger is required")
                 ledger, policy, trust = self._load_cisl_ledger_and_policy()
+                if (
+                    trust is None
+                    or trust.milestone_trust_context != self._config.milestone_trust_context
+                ):
+                    raise MilestoneAuthorizationError(
+                        "Runtime Worker and ledger must share signed authority"
+                    )
                 state = ledger.load(loaded_policy=policy, trust_context=trust)
                 if (state.project_id, state.milestone_id, state.approval_id) != (
                     verified_auth.project_id,
@@ -1686,6 +1695,45 @@ class AntigravitySubscriptionWorkerAutomation:
                     raise MilestoneAuthorizationError(
                         "Runtime ledger identity differs from the grant"
                     )
+                from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
+
+                if self._config.runtime_queue_path is None:
+                    raise MilestoneAuthorizationError("Runtime requires a reserved Queue dispatch")
+                queue_path = _resolve_trusted_record_path(
+                    self._config.runtime_queue_path,
+                    trusted_external_root=trust.trusted_external_root,
+                    excluded_roots=trust.excluded_roots,
+                )
+                snapshot = PersistentTaskQueue(queue_path).load()
+                queued = next(
+                    (item for item in snapshot.tasks if item.contract.task_id == task.task_id), None
+                )
+                if (
+                    (snapshot.project_id, snapshot.milestone_id, snapshot.approval_id)
+                    != (state.project_id, state.milestone_id, state.approval_id)
+                    or snapshot.reconciliation_required
+                    or snapshot.unresolved_reservation_ids
+                    or queued is None
+                    or queued.status != QueuedTaskStatus.RUNNING
+                    or queued.current_attempt != task.attempt
+                    or queued.contract.phase_id != task.phase_id
+                    or queued.reconciliation_required
+                ):
+                    raise MilestoneAuthorizationError("Runtime Queue dispatch identity mismatch")
+                attempt = queued.attempts[-1]
+                reservation = state.reservations.get(attempt.reservation_id or "")
+                if (
+                    reservation is None
+                    or reservation.status != "RESERVED"
+                    or reservation.task_id != task.task_id
+                    or reservation.candidate_sha != admitted_sha
+                    or reservation.operation_id != attempt.operation_id
+                    or reservation.attempt_id != attempt.attempt_id
+                    or attempt.worker_id != self._config.agent_name
+                    or attempt.provider != self._config.provider_id
+                    or set(self._config.in_scope_paths) != set(queued.contract.in_scope)
+                ):
+                    raise MilestoneAuthorizationError("Runtime Queue dispatch reservation mismatch")
 
         pre_changes, _ = self._collect_git_changes_and_diff(worktree, sanitized_env)
         worktree_is_clean = not bool(pre_changes)

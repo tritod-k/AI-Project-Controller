@@ -538,6 +538,19 @@ class PlannerOrchestrationEngine:
         )
         return proj_def, proj_def.phases[0]
 
+    def _verify_planned_task(self, goal: HumanGoalSpec, task_id: str) -> None:
+        trust = goal.milestone_trust_context
+        if trust is not None and trust.expected_revision is not None:
+            grant = load_and_verify_milestone_authorization(
+                trust,
+                phase_id=goal.phase_id,
+                in_scope_paths=goal.in_scope_paths,
+                planned_task_id=task_id,
+                now=self.clock(),
+            )
+            if grant.approval_id != goal.approval_id:
+                raise ControllerError("Planned task approval differs from the signed grant")
+
     def build_initial_plan(
         self,
         goal: HumanGoalSpec,
@@ -548,6 +561,8 @@ class PlannerOrchestrationEngine:
     ) -> PlannerStageProposal:
         """Execute the Planner stage for initial phase planning and approval gating."""
         goal = HumanGoalSpec.model_validate(goal)
+        task_id = f"task-{goal.phase_id}-att-01"
+        self._verify_planned_task(goal, task_id)
         proj_def, phase_def = (
             (project, next(p for p in project.phases if p.id == goal.phase_id))
             if project is not None
@@ -583,8 +598,6 @@ class PlannerOrchestrationEngine:
             )
 
         binding = planner_decision.selected_binding
-        task_id = f"task-{goal.phase_id}-att-01"
-
         if (goal.high_risk_mutation or goal.expands_approved_scope) and not goal.approval_granted:
             reason_msg = (
                 "Plan requires human approval before execution due to high-risk "
@@ -718,6 +731,7 @@ class PlannerOrchestrationEngine:
 
         binding = planner_decision.selected_binding
         next_task_id = f"task-{goal.phase_id}-att-{next_attempt:02d}"
+        self._verify_planned_task(goal, next_task_id)
 
         if scope_expanded and not approval_granted:
             reason_msg = (
