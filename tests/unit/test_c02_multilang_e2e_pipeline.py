@@ -806,6 +806,40 @@ def test_mc_audit_04_rejects_candidate_before_dispatch(
     assert queue.load().tasks[0].status == QueuedTaskStatus.ELIGIBLE
 
 
+def test_d03_e2e_rejects_legacy_grant_before_worker(tmp_path: Path) -> None:
+    from tests.unit.test_d00_scope_bootstrap import _d_contract, _issue_d_trust_context
+
+    bundle, _ = _make_onboarded_python_project(tmp_path)
+    project = bundle.project_definition
+    phase = project.phases[0].model_copy(update={"id": "d03", "depends_on": ()})
+    bundle = bundle.model_copy(
+        update={"project_definition": project.model_copy(update={"phases": (phase,)})}
+    )
+    project_id = project.project.id
+    trust = _issue_d_trust_context(tmp_path, project_id=project_id)
+    queue = PersistentTaskQueue(tmp_path / "d03-queue.json", milestone_trust_context=trust)
+    queue.initialize(
+        project_id=project_id,
+        milestone_id="milestone-d",
+        approval_id=trust.expected_approval_id,
+        contracts=(
+            _d_contract(
+                phase_id="d03", task_id="task-d03", approval_evidence_path=str(trust.record_path)
+            ),
+        ),
+    )
+    with pytest.raises(ControllerError, match="Milestone D requires signed Queue"):
+        MilestoneCEndToEndPipeline().run_e2e_cycle(
+            bundle=bundle,
+            task_queue=queue,
+            candidate_workspace=_candidate_workspace(bundle),
+            worker_binding=_make_worker_binding(),
+            worker_step=lambda *_: pytest.fail("unauthorized Worker"),
+            review_callback=lambda **_: pytest.fail("unauthorized Reviewer"),
+        )
+    assert queue.load().tasks[0].status == QueuedTaskStatus.ELIGIBLE
+
+
 def test_mc_audit_05_printed_pytest_summary_is_only_an_observation(tmp_path: Path) -> None:
     bundle, _ = _make_onboarded_python_project(tmp_path)
     bundle = bundle.model_copy(

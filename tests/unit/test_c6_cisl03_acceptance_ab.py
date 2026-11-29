@@ -657,7 +657,8 @@ def test_cisl03_04_mid_inner_loop_quota_exhaustion_and_restart_recovery_no_doubl
         task_id="task-cisl03",
         outer_attempt=1,
         inner_pass_index=0,
-        candidate_sha=_C6_BASELINE_SHA,
+        candidate_sha=outcome.receipt.candidate_commit_sha,
+        target_paths=cfg.in_scope_paths,
     )
     assert res_b.reservation is not None
     cfg_b = cfg.model_copy(

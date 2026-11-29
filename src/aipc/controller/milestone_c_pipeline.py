@@ -27,10 +27,15 @@ from pydantic import Field, StrictBool, ValidationError, model_validator
 
 from aipc.agents.role_registry import RoleModelBinding
 from aipc.controller.errors import ControllerError
+from aipc.controller.milestone_authorization import (
+    _normalize_milestone_id,
+    load_and_verify_milestone_authorization,
+)
 from aipc.controller.milestone_b_orchestrator import (
     HandoffNextAuthorizedAction,
     WorkerAttemptExecutionOutcome,
 )
+from aipc.controller.repair_budget import DurableRepairBudgetLedger, load_policy_trust_context
 from aipc.controller.self_dev_runner import (
     VERIFICATION_ISOLATION_BLOCKED,
     CandidateImportOriginReport,
@@ -3350,11 +3355,9 @@ class MilestoneCEndToEndPipeline:
                 f"phase_id '{phase_id}' conflicts with approved contract phase_id "
                 f"'{queued_task.contract.phase_id}'"
             )
-        assert_milestone_c_scope_authorized(
-            queued_task.contract.milestone_id,
-            resolved_phase_id,
-            task_id,
-        )
+        runtime_d = _normalize_milestone_id(milestone_id) == "milestone-d"
+        if not runtime_d:
+            assert_milestone_c_scope_authorized(milestone_id, resolved_phase_id, task_id)
         if Path(bundle.project_definition.project.workspace).resolve() != (
             Path(bundle.workspace_root).resolve()
         ):
@@ -3423,15 +3426,140 @@ class MilestoneCEndToEndPipeline:
         except OSError as exc:
             raise ControllerError("CANDIDATE_WORKTREE_IDENTITY_UNVERIFIED") from exc
 
-        task_queue.begin_dispatch(
-            task_id,
+        dispatch = dict(
             worker_id=worker_binding.binding_id,
             provider=worker_binding.provider_id.replace("_", "-"),
             target_paths=tuple(queued_task.contract.in_scope),
         )
+        ledger = None
+        if runtime_d:
+            auth, policy_trust = task_queue.milestone_trust_context, task_queue.policy_trust_context
+            ledger_path = task_queue.repair_budget_path
+            if (
+                auth is None
+                or auth.approved_plan_path is None
+                or policy_trust is None
+                or policy_trust.milestone_trust_context != auth
+                or ledger_path is None
+                or trusted_manifest is None
+                or trusted_manifest.milestone_trust_context != auth
+                or not isinstance(reviewer_gate, IndependentSubscriptionReviewerGate)
+                or review_callback is not None
+                or runner is not None
+            ):
+                raise ControllerError(
+                    "Milestone D requires signed Queue, Ledger, C03 and Reviewer Gate bindings"
+                )
+            grant = load_and_verify_milestone_authorization(
+                auth,
+                phase_id=resolved_phase_id,
+                in_scope_paths=queued_task.contract.in_scope,
+                runtime_task_id=task_id,
+                runtime_source_sha=_pre_dispatch_sha,
+            )
+            plan_bytes, grant_bytes = (
+                auth.approved_plan_path.read_bytes(),
+                grant.record_path.read_bytes(),
+            )
+            if (
+                hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256
+                or hashlib.sha256(grant_bytes).hexdigest() != grant.record_sha256
+            ):
+                raise ControllerError("Milestone D authorization changed during admission")
+            plan, limits = json.loads(plan_bytes), json.loads(grant_bytes)["budget_limits"]
+            corrections = limits.get("cisl_corrections")
+            if (
+                type(corrections) is not int
+                or not 0 <= corrections <= 2
+                or grant.aggregate_worker_invocations != 1 + corrections
+            ):
+                raise ControllerError(
+                    "Milestone D Worker limit must match the signed CISL allowance"
+                )
+            independence = reviewer_gate.config.independence_policy
+            bindings = dict(
+                governance_version="1.3",
+                worker_binding=worker_binding.binding_id,
+                reviewer_binding=reviewer_binding.binding_id if reviewer_binding else None,
+                reviewer_independence_policy=independence,
+                c03_manifest_digest=trusted_manifest.manifest_digest,
+                budget_policy_sha256=policy_trust.expected_sha256,
+            )
+            if (
+                any(plan.get(key) != value for key, value in bindings.items())
+                or attempt_num != 1
+                or queued_task.contract.max_attempts != 1
+                or tuple(
+                    limits.get(key)
+                    for key in (
+                        "initial_worker_invocations",
+                        "independent_task_reviews",
+                        "automatic_outer_repairs",
+                    )
+                )
+                != (1, 1, 0)
+                or independence not in ("cross_provider_required", "prefer_cross_provider")
+                or (reviewer_binding is not None and independence == "prefer_cross_provider")
+                or not Path(reviewer_gate.config.evidence_output_dir)
+                .resolve()
+                .is_relative_to(auth.trusted_external_root.resolve())
+            ):
+                raise ControllerError(
+                    "Milestone D governance, invocation budget or evidence binding mismatch"
+                )
+            if (
+                isolation_mode or bundle.profile.validation_pack.default_verification_isolation
+            ) != "container":
+                raise ControllerError("Milestone D requires container verification")
+            policy = load_policy_trust_context(policy_trust)
+            budget = policy.policy.repair_budget
+            if (
+                budget.default_auto_code_repairs_per_task
+                or budget.total_auto_code_repairs_per_milestone
+            ):
+                raise ControllerError(
+                    "Milestone D execution does not permit automatic outer repair"
+                )
+            ledger = DurableRepairBudgetLedger(ledger_path)
+            reservation, dispatch_entry = task_queue.reserve_and_begin_dispatch(
+                task_id,
+                **dispatch,
+                ledger=ledger,
+                operation_id=f"{task_id}-initial",
+                candidate_sha=_pre_dispatch_sha,
+                route="INITIAL_WORKER_DISPATCH",
+            )
+        else:
+            task_queue.begin_dispatch(task_id, **dispatch)
 
         try:
             worker_outcome = worker_step(worker_binding, attempt_num, ws_path)
+            if ledger is not None:
+                state = ledger.load(loaded_policy=policy, trust_context=policy_trust)
+                initial = state.reservations.get(
+                    state.event_to_reservation.get(
+                        f"cisl-inv-{task_id}-att-{attempt_num:02d}-pass-00"
+                    )
+                )
+                if (
+                    initial is None
+                    or initial.status != "CONSUMED"
+                    or initial.candidate_sha != _pre_dispatch_sha
+                    or initial.task_id != task_id
+                    or initial.consumed_worker_id != dispatch["worker_id"]
+                ):
+                    raise ControllerError(
+                        "Milestone D Worker lacks a consumed source-bound invocation"
+                    )
+                ledger.finalize_attempt_budget(
+                    operation_id=reservation.operation_id,
+                    reservation_id=reservation.reservation_id,
+                    attempt_id=dispatch_entry.active_attempt_id,
+                    worker_id=dispatch["worker_id"],
+                    provider=dispatch["provider"],
+                    loaded_policy=policy,
+                    trust_context=policy_trust,
+                )
             r_ctx = worker_outcome.review_context
             changed_paths = [
                 *(fc.path for fc in r_ctx.agent_result.files_changed),
@@ -3700,6 +3828,18 @@ class MilestoneCEndToEndPipeline:
                     blockers=(blocker,),
                 )
 
+            acceptance = None
+            if runtime_d:
+                acceptance = self._evaluate_trusted_acceptance(
+                    trusted_manifest,
+                    ws_path,
+                    r_ctx,
+                    receipt,
+                    {criterion.id for criterion in phase.acceptance_criteria if criterion.required},
+                    milestone_id,
+                )
+                if acceptance is None or not acceptance.passed:
+                    raise ControllerError("TRUSTED_ACCEPTANCE_UNVERIFIED")
             if review_callback is not None:
                 gate_decision = review_callback(
                     worker_outcome=worker_outcome,
@@ -3783,10 +3923,10 @@ class MilestoneCEndToEndPipeline:
                     gate_decision, worker_outcome.review_context
                 )
             )
-            acceptance = None
-            acceptance_ok = False
+            acceptance_ok = acceptance is not None and acceptance.passed
             if (
-                provenance_ok
+                not runtime_d
+                and provenance_ok
                 and trusted_manifest is not None
                 and runner is None
                 and r_ctx.task.attempt == attempt_num
