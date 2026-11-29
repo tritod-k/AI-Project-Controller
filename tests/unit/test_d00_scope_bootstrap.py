@@ -48,8 +48,10 @@ from aipc.review.governance_policy import (
 )
 from aipc.review.trusted_acceptance_harness import (
     UNAUTHORIZED_MILESTONE_D_BLOCKED,
+    TrustedAcceptanceHarnessValidator,
     TrustedHarnessManifest,
     assert_milestone_c_scope_authorized,
+    build_trusted_harness_manifest,
 )
 
 DIGEST_1 = "a" * 64
@@ -108,6 +110,27 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
         load_and_verify_milestone_authorization(
             ctx.model_copy(update={"expected_revision": 4}), **args
         )
+
+    if initial_dispatch:
+        workspace = ctx.excluded_roots[0]
+        manifest = build_trusted_harness_manifest(
+            project_id=ctx.expected_project_id,
+            milestone_id="milestone-d",
+            workspace=workspace,
+            protected_rel_paths=("MASTER_PLAN.md",),
+            approval_id=ctx.expected_approval_id,
+            approval_evidence_path=ctx.record_path,
+            milestone_trust_context=ctx,
+        )
+        evaluation = TrustedAcceptanceHarnessValidator().evaluate_candidate(
+            manifest=manifest,
+            workspace=workspace,
+            task_id="task-d01",
+            candidate_sha=candidate_sha,
+            changed_files=(),
+            tests_summary=None,
+        )
+        assert evaluation.candidate_sha == candidate_sha
 
     candidate = str(ctx.excluded_roots[0])
     task = TaskRequest(

@@ -190,6 +190,24 @@ def _run_audit_criterion(
     )
 
 
+def test_trusted_runner_executes_operator_test_in_repository_without_src(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate"
+    test_file = candidate / _AUDIT_TEST_PATH
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        "def test_trusted_contract():\n    assert int('2') + 2 == 4\n", encoding="utf-8"
+    )
+    sha = _init_git_repo(candidate)
+    manifest = build_trusted_harness_manifest(
+        project_id="aipc",
+        milestone_id="milestone-c",
+        workspace=candidate,
+        protected_rel_paths=(_AUDIT_TEST_PATH,),
+    )
+    (receipt,) = _run_audit_criterion(candidate, manifest, sha)
+    assert receipt.passed
+
+
 def _setup_self_host_layout(
     tmp_path: Path, test_source: str
 ) -> tuple[Path, TrustedHarnessManifest, str]:

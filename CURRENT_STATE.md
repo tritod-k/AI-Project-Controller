@@ -1,3 +1,20 @@
+# AIPC 2.0 Milestone D — C03 continuation
+
+Status: AWAITING_REVIEW
+Phase Gate: PENDING
+
+- Alpha and Beta completed their only initial Worker invocation and passed CISL.
+  Alpha is frozen at 3cfd2c6b8356b8eb517a8517a2fa8d37d9e8049d and Beta at
+  ca98e2627cd244c7f4249bd8807996741e3817af. Both Queue entries are DEFERRED.
+- C03 runner authentication now identifies the trusted runner from the code
+  object passed by its entry point without changing the isolation hook. C03
+  evaluation carries the verified Milestone D context as validation context.
+- Seven targeted Windows tests passed. The exact Controller binding in revision 4
+  requires an authenticated continuation before rerunning C03 on these receipts.
+  There are no Worker reruns, CISL corrections, or outer repairs in this scope.
+
+---
+
 # AIPC 2.0 Milestone D — initial dispatch accounting
 
 Status: AWAITING_REVIEW

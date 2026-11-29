@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, Self
 from uuid import uuid4
 
-from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
+from pydantic import Field, StrictBool, StrictInt, ValidationInfo, field_validator, model_validator
 
 from aipc.controller.milestone_authorization import (
     MilestoneAuthorizationTrustContext,
@@ -1310,8 +1310,16 @@ class TrustedAcceptanceEvaluation(CanonicalRecord):
     rejection_code: str | None = None
 
     @model_validator(mode="after")
-    def validate_evaluation(self) -> Self:
-        assert_milestone_c_scope_authorized(self.milestone_id, task_id=self.task_id)
+    def validate_evaluation(self, info: ValidationInfo) -> Self:
+        trust = (
+            info.context.get("milestone_trust_context") if isinstance(info.context, dict) else None
+        )
+        assert_milestone_c_scope_authorized(
+            self.milestone_id,
+            task_id=self.task_id,
+            project_id=self.project_id,
+            milestone_trust_context=trust,
+        )
         if self.passed and (
             not self.harness_intact
             or not self.behavioral_tests_verified
@@ -2066,7 +2074,7 @@ class TrustedAcceptanceHarnessValidator:
                     runner_script = boot_dir / "scratch" / "_trusted_criterion_runner.py"
                     runner_code = "\n".join(
                         [
-                            "def _run_crit():",
+                            "def _run_crit(_run_crit_code):",
                             "    import os, sys",
                             f"    _ws_str = {str(execution_root)!r}",
                             "    _ws_norm = os.path.normcase(os.path.realpath(_ws_str))",
@@ -2135,7 +2143,6 @@ class TrustedAcceptanceHarnessValidator:
                             "    _real_pytest_main = pytest.main",
                             "    _real_pytest_mod = sys.modules['pytest']",
                             "    _c_audit = sys.audit",
-                            "    _run_crit_code = sys._getframe(0).f_code",
                             "    def _make_sealed_classes(",
                             "        _sys_audit, _perm_err, _base_type, _obj_getattribute",
                             "    ):",
@@ -3208,7 +3215,7 @@ class TrustedAcceptanceHarnessValidator:
                             "    )",
                             "    _c_audit('aipc.finalize_outcome', _rc, _guards_intact)",
                             "    sys.exit(_rc)",
-                            "_run_crit()",
+                            "_run_crit(_run_crit.__code__)",
                             "",
                         ]
                     )
@@ -3363,6 +3370,7 @@ class TrustedAcceptanceHarnessValidator:
             approval_id=manifest.approval_id,
             approval_evidence_path=manifest.approval_evidence_path,
             project_id=manifest.project_id,
+            milestone_trust_context=manifest.milestone_trust_context,
         )
         workspace_root = Path(workspace).resolve()
         if manifest.approval_evidence_path is not None:
@@ -3971,17 +3979,20 @@ class TrustedAcceptanceHarnessValidator:
         elif not passed:
             rejection_code = REWARD_HACKING_DETECTED
 
-        return TrustedAcceptanceEvaluation(
-            evaluation_id=f"eval-{uuid4().hex[:12]}",
-            project_id=manifest.project_id,
-            milestone_id=manifest.milestone_id,
-            task_id=task_id,
-            candidate_sha=candidate_sha,
-            passed=passed,
-            harness_intact=harness_intact,
-            behavioral_tests_verified=behavioral_tests_verified,
-            findings=tuple(findings),
-            rejection_code=rejection_code,
+        return TrustedAcceptanceEvaluation.model_validate(
+            dict(
+                evaluation_id=f"eval-{uuid4().hex[:12]}",
+                project_id=manifest.project_id,
+                milestone_id=manifest.milestone_id,
+                task_id=task_id,
+                candidate_sha=candidate_sha,
+                passed=passed,
+                harness_intact=harness_intact,
+                behavioral_tests_verified=behavioral_tests_verified,
+                findings=tuple(findings),
+                rejection_code=rejection_code,
+            ),
+            context={"milestone_trust_context": manifest.milestone_trust_context},
         )
 
 
