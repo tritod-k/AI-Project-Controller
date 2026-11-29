@@ -2513,6 +2513,7 @@ class DurableRepairBudgetLedger:
                 or plan.get("previous_ledger_sha256")
                 != hashlib.sha256(self._path.read_bytes()).hexdigest()
                 or type(aggregate) is not int
+                or aggregate != 3
                 or aggregate != state.milestone_worker_invocations_limit
                 or type(prior_consumed) is not int
                 or prior_consumed != state.milestone_worker_invocations_consumed
@@ -2522,6 +2523,7 @@ class DurableRepairBudgetLedger:
                 or limits.get("outer_recovery_worker_invocations") != 1
                 or limits.get("cisl_corrections") != 1
                 or limits.get("automatic_outer_repairs") != 0
+                or policy.policy_sha256 != plan.get("policy_sha256")
                 or policy.policy.repair_budget.default_auto_code_repairs_per_task
                 != state.base_per_root_limit + 1
                 or policy.policy.repair_budget.total_auto_code_repairs_per_milestone

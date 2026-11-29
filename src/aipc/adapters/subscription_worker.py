@@ -3102,6 +3102,7 @@ def _run_native_recovery_operation(
     from aipc.controller.repair_budget import DurableRepairBudgetLedger
     from aipc.controller.task_queue import PersistentTaskQueue
     from aipc.project.workspace_git_checkpoint import acquire_controller_lock
+    from aipc.review.context import digest
 
     authority = MilestoneAuthorizationTrustContext.model_validate(job["recovery_authority"])
     verified = load_and_verify_milestone_authorization(
@@ -3136,6 +3137,19 @@ def _run_native_recovery_operation(
     if job["operation"] == "dispatch_recovery":
         task_request = TaskRequest.model_validate(job["task_request"])
         config = SubscriptionWorkerConfig.model_validate(job["worker_config"])
+        binding = plan["recovery_admission"].get("dispatch_binding", {})
+        if (
+            binding.get("worker_id") != config.agent_name
+            or binding.get("provider_id") != config.provider_id
+            or binding.get("task_sha256") != digest(task_request)
+            or binding.get("worker_config_sha256")
+            != digest(
+                config.model_copy(
+                    update=dict(milestone_trust_context=None, policy_trust_context=None)
+                )
+            )
+        ):
+            raise ControllerError("Recovery dispatch binding differs from the signed plan")
         task = next(t for t in queue.load().tasks if t.contract.task_id == task_request.task_id)
         checkout = Path(config.candidate_worktree).resolve()
         env = build_sanitized_child_env()

@@ -2068,13 +2068,13 @@ class PersistentTaskQueue:
                 runtime_source_sha=receipt.base_commit_sha,
                 now=self._clock(),
             )
-            raw = json.loads(authority.record_path.read_bytes())
+            authority_bytes = authority.record_path.read_bytes()
+            raw = json.loads(authority_bytes)
             plan_bytes = authority.approved_plan_path.read_bytes()
             plan = json.loads(plan_bytes).get("terminal_finalization", {})
             if (
                 hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256
-                or hashlib.sha256(authority.record_path.read_bytes()).hexdigest()
-                != grant.record_sha256
+                or hashlib.sha256(authority_bytes).hexdigest() != grant.record_sha256
                 or raw.get("budget_limits", {}).get("terminal_worker_finalizations") != 1
                 or grant.project_id != snap.project_id
                 or grant.milestone_id != snap.milestone_id

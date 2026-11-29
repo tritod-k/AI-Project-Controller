@@ -6,6 +6,7 @@ import hashlib
 import json
 import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -113,11 +114,11 @@ def _policy(root, name, auth, repairs):
     return trust, load_policy_trust_context(trust)
 
 
-def _failed(tmp_path):
+def _failed(tmp_path, aggregate=3):
     root = tmp_path / "runtime"
     root.mkdir()
     (tmp_path / "key").write_bytes(b"a" * 32)
-    auth = _authority(root, "original", {})
+    auth = _authority(root, "original", {}, limits=dict(aggregate_worker_invocations=aggregate))
     policy_trust, policy = _policy(root, "original", auth, 0)
     contract = ApprovedTaskContract(
         task_id="task",
@@ -279,7 +280,7 @@ def test_unauthorized_finalization_preserves_state(tmp_path, tamper):
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
 
 
-def _recovery(root, queue, ledger, path):
+def _recovery(root, queue, ledger, path, aggregate=3, consumed=1):
     previous = queue.load().tasks[0]
     contract = previous.contract.model_copy(
         update=dict(
@@ -287,6 +288,17 @@ def _recovery(root, queue, ledger, path):
             approval_id="recovery",
             approval_evidence_path=str(root / "recovery.json"),
         )
+    )
+    _write(
+        root / "recovery-policy.json",
+        dict(
+            policy_version="1.0",
+            policy_id="recovery",
+            owner="K.TRITOD",
+            repair_budget=dict(
+                default_auto_code_repairs_per_task=1, total_auto_code_repairs_per_milestone=1
+            ),
+        ),
     )
     plan = dict(
         recovery_admission=dict(
@@ -297,6 +309,7 @@ def _recovery(root, queue, ledger, path):
             previous_contract=previous.contract.model_dump(mode="json"),
             worker_receipt_sha256=_sha(path),
             contract=contract.model_dump(mode="json"),
+            policy_sha256=_sha(root / "recovery-policy.json"),
         )
     )
     auth = _authority(
@@ -305,10 +318,10 @@ def _recovery(root, queue, ledger, path):
         plan,
         source="b" * 40,
         limits=dict(
-            aggregate_worker_invocations=3,
+            aggregate_worker_invocations=aggregate,
             outer_recovery_worker_invocations=1,
             additional_worker_invocations=2,
-            worker_invocations_already_consumed=1,
+            worker_invocations_already_consumed=consumed,
             cisl_corrections=1,
             automatic_outer_repairs=0,
         ),
@@ -437,8 +450,9 @@ def test_failure_finalizer_resolves_native_crash_escalation(tmp_path):
     assert ledger.load().milestone_worker_invocations_consumed == 1
 
 
+@pytest.mark.parametrize("tamper", [None, "agent_name", "provider_id", "prompt"])
 def test_native_dispatch_returns_to_existing_worker_after_authenticated_admission(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, tamper
 ):
     import aipc.adapters.subscription_worker as worker
 
@@ -456,9 +470,6 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
         limits=json.loads(auth.record_path.read_bytes())["budget_limits"],
     )
     policy_trust, _ = _policy(root, "recovery", auth, 1)
-    queue.admit_authenticated_recovery(
-        ledger=ledger, authority=auth, policy_trust_context=policy_trust
-    )
     config = dict(
         candidate_worktree=str(tmp_path / "checkout"),
         evidence_output_dir=str(root / "worker"),
@@ -494,6 +505,38 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
             timeout_seconds=60,
         ),
     )
+    from aipc.domain.models import TaskRequest
+    from aipc.review.context import digest
+
+    plan["recovery_admission"]["dispatch_binding"] = dict(
+        worker_id=config["agent_name"],
+        provider_id=config["provider_id"],
+        task_sha256=digest(TaskRequest.model_validate(job["task_request"])),
+        worker_config_sha256=digest(
+            worker.SubscriptionWorkerConfig.model_validate(config).model_copy(
+                update=dict(milestone_trust_context=None, policy_trust_context=None)
+            )
+        ),
+    )
+    auth = _authority(
+        root,
+        "recovery",
+        plan,
+        source="b" * 40,
+        limits=json.loads(auth.record_path.read_bytes())["budget_limits"],
+    )
+    policy_trust, _ = _policy(root, "recovery", auth, 1)
+    config.update(
+        milestone_trust_context=auth.model_dump(mode="json"),
+        policy_trust_context=policy_trust.model_dump(mode="json"),
+    )
+    job.update(
+        recovery_authority=auth.model_dump(mode="json"),
+        recovery_policy_trust_context=policy_trust.model_dump(mode="json"),
+    )
+    queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy_trust
+    )
     monkeypatch.setattr(
         worker,
         "_run_git",
@@ -505,6 +548,18 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
     monkeypatch.setattr(
         worker, "select_preferred_worker_model", lambda _, preferred_model: preferred_model
     )
+    if tamper is not None:
+        if tamper == "prompt":
+            job["task_request"]["prompt"] = "unapproved task"
+        else:
+            job["worker_config"][tamper] = "codex" if tamper == "provider_id" else "other-worker"
+        before = queue.path.read_bytes(), ledger._path.read_bytes()
+        job_path = root / "invalid-dispatch.json"
+        _write(job_path, job)
+        with pytest.raises(ControllerError, match="dispatch binding"):
+            worker.run_cli_worker_job(job_path)
+        assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+        return
     returned = []
     monkeypatch.setattr(
         worker, "run_cli_worker_job", lambda *args, **kwargs: returned.append(kwargs) or 0
@@ -514,3 +569,68 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
     assert "queue_path" not in returned[0]["_job_data"]
     assert queue.load().tasks[0].current_attempt == 2
     assert ledger.load().milestone_worker_invocations_consumed == 1
+
+
+def test_authority_limit_read_race_cannot_authorize_failure_finalization(tmp_path, monkeypatch):
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    plan = json.loads(auth.approved_plan_path.read_bytes())
+    auth = _authority(
+        root,
+        "zero-finalizations",
+        plan,
+        limits=dict(aggregate_worker_invocations=3, terminal_worker_finalizations=0),
+    )
+    raw = json.loads(auth.record_path.read_bytes())
+    raw["budget_limits"]["terminal_worker_finalizations"] = 1
+    tampered = json.dumps(raw).encode()
+    read_bytes = Path.read_bytes
+    calls = 0
+
+    def racing_read(target):
+        nonlocal calls
+        if target == auth.record_path:
+            calls += 1
+            if calls == 2:
+                return tampered
+        return read_bytes(target)
+
+    monkeypatch.setattr(Path, "read_bytes", racing_read)
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_bounded_recovery_rejects_higher_existing_and_signed_aggregate(tmp_path):
+    root, queue, ledger, path, final_auth = _failed(tmp_path, aggregate=4)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    trust = queue.policy_trust_context
+    policy = load_policy_trust_context(trust)
+    inv = ledger.reserve_worker_invocation(
+        loaded_policy=policy,
+        trust_context=trust,
+        event_id="prior-correction",
+        task_id="task",
+        outer_attempt=1,
+        inner_pass_index=1,
+        candidate_sha="a" * 40,
+        target_paths=("src/native.py",),
+    ).reservation
+    ledger.consume_worker_invocation(
+        reservation_id=inv.reservation_id,
+        dispatch_claim_id=inv.dispatch_claim_id,
+        attempt_id="att-01-pass-01",
+        worker_id="worker",
+        provider="google",
+        loaded_policy=policy,
+        trust_context=trust,
+    )
+    auth, policy_trust = _recovery(root, queue, ledger, path, aggregate=4, consumed=2)
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    from aipc.controller.repair_budget import RepairBudgetError
+
+    with pytest.raises(RepairBudgetError):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy_trust
+        )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
