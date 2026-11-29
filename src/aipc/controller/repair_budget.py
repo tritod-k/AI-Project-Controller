@@ -395,6 +395,7 @@ class RepairBudgetLedgerState(CanonicalRecord):
     event_to_reservation: dict[str, str] = Field(default_factory=dict)
     applied_grants: tuple[AppliedExtensionRecord, ...] = ()
     imported_receipts: tuple[NonBlank, ...] = ()
+    authority_history: tuple[dict[str, str], ...] = ()
     updated_at: datetime
     state_digest: Sha256Hex | None = None
 
@@ -509,6 +510,9 @@ def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
 
 def _compute_ledger_state_digest(payload: Mapping[str, Any]) -> str:
     body = {k: v for k, v in payload.items() if k != "state_digest"}
+    # Preserve digests of pre-recovery ledgers; an absent/empty history adds no facts.
+    if not body.get("authority_history"):
+        body.pop("authority_history", None)
     return hashlib.sha256(_canonical_json_bytes(body)).hexdigest()
 
 
@@ -1069,6 +1073,10 @@ class DurableRepairBudgetLedger:
             expected_inv_limit = (counter.effective_limit + 1) * (
                 counter.max_inner_corrections_per_outer_attempt + 1
             )
+            if state.authority_history:
+                expected_inv_limit = min(
+                    expected_inv_limit, state.milestone_worker_invocations_limit
+                )
             if counter.worker_invocations_limit != expected_inv_limit:
                 raise RepairBudgetError(
                     f"Root '{root_key}' worker_invocations_limit "
@@ -2458,6 +2466,108 @@ class DurableRepairBudgetLedger:
             )
             write_json_atomic(self._path, updated.model_dump(mode="json"))
             return record
+
+    def adopt_recovery_authority(self, *, task_id, authority, policy_trust_context):
+        """Adopt one signed recovery revision without replacing history or counters."""
+        from aipc.controller.milestone_authorization import load_and_verify_milestone_authorization
+
+        policy = load_policy_trust_context(policy_trust_context)
+        if policy_trust_context.milestone_trust_context != authority:
+            raise RepairBudgetError("Recovery policy and runtime authority differ")
+        grant = load_and_verify_milestone_authorization(
+            authority,
+            phase_id=authority.required_phase_id,
+            in_scope_paths=authority.required_in_scope_paths,
+            runtime_task_id=task_id,
+            runtime_source_sha=json.loads(authority.record_path.read_bytes())["approved_scope"][
+                "baseline_commit_sha"
+            ],
+            now=self._clock(),
+        )
+        plan_bytes = authority.approved_plan_path.read_bytes()
+        if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
+            raise RepairBudgetError("Recovery plan drift")
+        plan = json.loads(plan_bytes)["recovery_admission"]
+        authority_bytes = authority.record_path.read_bytes()
+        if hashlib.sha256(authority_bytes).hexdigest() != grant.record_sha256:
+            raise RepairBudgetError("Recovery authority drift")
+        limits = json.loads(authority_bytes)["budget_limits"]
+        with _acquire_ledger_lock(self._path):
+            state = self.load()
+            if (
+                state.authority_history
+                and state.authority_history[-1].get("recovery_authority_sha256")
+                == grant.record_sha256
+            ):
+                self._verify_policy_binding(state, policy)
+                return state
+            aggregate = limits.get("aggregate_worker_invocations")
+            prior_consumed = limits.get("worker_invocations_already_consumed")
+            additional = limits.get("additional_worker_invocations")
+            if (
+                set(state.registered_roots) != {task_id}
+                or state.child_to_root
+                or grant.project_id != state.project_id
+                or grant.milestone_id != state.milestone_id
+                or plan.get("previous_approval_id") != state.approval_id
+                or plan.get("previous_ledger_sha256")
+                != hashlib.sha256(self._path.read_bytes()).hexdigest()
+                or type(aggregate) is not int
+                or aggregate != state.milestone_worker_invocations_limit
+                or type(prior_consumed) is not int
+                or prior_consumed != state.milestone_worker_invocations_consumed
+                or type(additional) is not int
+                or not 1 <= additional <= 2
+                or aggregate - prior_consumed != additional
+                or limits.get("outer_recovery_worker_invocations") != 1
+                or limits.get("cisl_corrections") != 1
+                or limits.get("automatic_outer_repairs") != 0
+                or policy.policy.repair_budget.default_auto_code_repairs_per_task
+                != state.base_per_root_limit + 1
+                or policy.policy.repair_budget.total_auto_code_repairs_per_milestone
+                != state.base_milestone_limit + 1
+                or any(r.status == "RESERVED" for r in state.reservations.values())
+            ):
+                raise RepairBudgetError(
+                    "Recovery authority would reset, enlarge or mismatch budgets"
+                )
+            counter = state.registered_roots[task_id]
+            effective = counter.effective_limit + 1
+            revised = counter.model_copy(
+                update=dict(
+                    base_limit=counter.base_limit + 1,
+                    effective_limit=effective,
+                    max_inner_corrections_per_outer_attempt=1,
+                    worker_invocations_limit=min((effective + 1) * 2, aggregate),
+                )
+            )
+            history = dict(
+                approval_id=state.approval_id,
+                policy_id=state.policy_id,
+                policy_sha256=state.policy_sha256,
+                previous_ledger_sha256=plan["previous_ledger_sha256"],
+                recovery_authority_sha256=grant.record_sha256,
+            )
+            updated = _with_digest(
+                state.model_copy(
+                    update=dict(
+                        approval_id=grant.approval_id,
+                        policy_id=policy.policy.policy_id,
+                        policy_sha256=policy.policy_sha256,
+                        authorized_by=policy.authorized_by,
+                        base_per_root_limit=state.base_per_root_limit + 1,
+                        base_milestone_limit=state.base_milestone_limit + 1,
+                        milestone_limit=state.milestone_limit + 1,
+                        max_inner_corrections_per_outer_attempt=1,
+                        registered_roots={task_id: revised},
+                        authority_history=(*state.authority_history, history),
+                        updated_at=self._clock(),
+                    )
+                )
+            )
+            self._verify_policy_binding(updated, policy)
+            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            return updated
 
     def finalize_attempt_budget(
         self,

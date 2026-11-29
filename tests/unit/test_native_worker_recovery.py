@@ -1,0 +1,516 @@
+"""Authenticated recovery of a retained, charged terminal Worker failure."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from aipc.adapters.subscription_worker import WorkerAutomationReceipt
+from aipc.controller.errors import ControllerError
+from aipc.controller.milestone_authorization import (
+    MilestoneAuthorizationError,
+    MilestoneAuthorizationTrustContext,
+    sign_approval_record_hmac,
+)
+from aipc.controller.repair_budget import (
+    DurableRepairBudgetLedger,
+    _compute_ledger_state_digest,
+    load_policy_trust_context,
+)
+from aipc.controller.task_queue import (
+    ApprovedTaskContract,
+    PersistentTaskQueue,
+    reconcile_queue_and_budget_consistency,
+)
+from aipc.review.governance_policy import PolicyTrustContext
+
+
+def _write(path, value):
+    path.write_text(json.dumps(value) + "\n", encoding="utf-8")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _authority(root, name, plan, *, source="a" * 40, limits=None):
+    plan = {**plan, "controller_lock_path": str(root.parent / "controller.lock")}
+    plan_path = root / f"{name}-plan.json"
+    plan_sha = _write(plan_path, plan)
+    path = root / f"{name}.json"
+    raw = dict(
+        schema_version="1.0",
+        record_id=name,
+        approval_id=name,
+        project_id="project",
+        milestone_id="milestone-d",
+        commander_id="K.TRITOD",
+        source_authority="controller_owned_external_record",
+        decision="APPROVED",
+        issued_at=datetime.now(UTC).isoformat(),
+        expires_at=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        revision=1,
+        approval_digest="a" * 64,
+        approved_scope=dict(
+            workstreams=["d03"],
+            task_ids=["task"],
+            allowed_path_prefixes=["src/native.py"],
+            baseline_commit_sha=source,
+            plan_sha256=plan_sha,
+        ),
+        budget_limits=limits or dict(aggregate_worker_invocations=3),
+    )
+    digest = _write(path, sign_approval_record_hmac(raw, root.parent / "key"))
+    return MilestoneAuthorizationTrustContext(
+        record_path=path,
+        expected_record_sha256=digest,
+        expected_approval_digest="a" * 64,
+        trusted_external_root=root,
+        excluded_roots=(root.parent / "checkout",),
+        expected_project_id="project",
+        expected_milestone_id="milestone-d",
+        expected_commander_id="K.TRITOD",
+        expected_approval_id=name,
+        required_phase_id="d03",
+        required_in_scope_paths=("src/native.py",),
+        hmac_key_path=root.parent / "key",
+        approved_plan_path=plan_path,
+        expected_revision=1,
+    )
+
+
+def _policy(root, name, auth, repairs):
+    path = root / f"{name}-policy.json"
+    digest = _write(
+        path,
+        dict(
+            policy_version="1.0",
+            policy_id=name,
+            owner="K.TRITOD",
+            repair_budget=dict(
+                default_auto_code_repairs_per_task=repairs,
+                total_auto_code_repairs_per_milestone=repairs,
+            ),
+        ),
+    )
+    trust = PolicyTrustContext(
+        policy_path=path,
+        expected_sha256=digest,
+        trusted_external_root=root,
+        excluded_roots=auth.excluded_roots,
+        approval_path=auth.record_path,
+        expected_approval_id=name,
+        expected_owner="K.TRITOD",
+        expected_project_id="project",
+        expected_milestone_id="milestone-d",
+        milestone_trust_context=auth,
+    )
+    return trust, load_policy_trust_context(trust)
+
+
+def _failed(tmp_path):
+    root = tmp_path / "runtime"
+    root.mkdir()
+    (tmp_path / "key").write_bytes(b"a" * 32)
+    auth = _authority(root, "original", {})
+    policy_trust, policy = _policy(root, "original", auth, 0)
+    contract = ApprovedTaskContract(
+        task_id="task",
+        phase_id="d03",
+        milestone_id="milestone-d",
+        title="native",
+        objective="native recovery",
+        in_scope=("src/native.py",),
+        max_attempts=1,
+        validation_commands=("python -m pytest",),
+        approval_id="original",
+        approval_evidence_path=str(auth.record_path),
+    )
+    ledger = DurableRepairBudgetLedger(root / "ledger.json")
+    ledger.initialize(
+        loaded_policy=policy,
+        registered_roots=["task"],
+        trust_context=policy_trust,
+        contracts=[contract],
+    )
+    queue = PersistentTaskQueue(
+        root / "queue.json",
+        repair_budget_path=ledger._path,
+        policy_trust_context=policy_trust,
+        milestone_trust_context=auth,
+    )
+    queue.initialize(
+        project_id="project",
+        milestone_id="milestone-d",
+        contracts=[contract],
+        approval_id="original",
+        approval_evidence_path=auth.record_path,
+        milestone_trust_context=auth,
+    )
+    queue.reserve_and_begin_dispatch(
+        "task",
+        ledger=ledger,
+        worker_id="worker",
+        provider="gemini-antigravity",
+        operation_id="initial",
+        candidate_sha="a" * 40,
+        route="INITIAL_WORKER_DISPATCH",
+        target_paths=contract.in_scope,
+    )
+    inv = ledger.reserve_worker_invocation(
+        loaded_policy=policy,
+        trust_context=policy_trust,
+        event_id="invocation",
+        task_id="task",
+        outer_attempt=1,
+        inner_pass_index=0,
+        candidate_sha="a" * 40,
+        target_paths=contract.in_scope,
+    ).reservation
+    ledger.consume_worker_invocation(
+        reservation_id=inv.reservation_id,
+        dispatch_claim_id=inv.dispatch_claim_id,
+        attempt_id="att-01-pass-00",
+        worker_id="worker",
+        provider="google",
+        loaded_policy=policy,
+        trust_context=policy_trust,
+    )
+    path = root / "failed.json"
+    receipt = WorkerAutomationReceipt(
+        receipt_id="failed",
+        task_id="task",
+        prompt_sha256="a" * 64,
+        prompt_excerpt="native recovery",
+        model_requested="model",
+        model_used="model",
+        session_id="session",
+        candidate_worktree=str(tmp_path / "checkout"),
+        base_commit_sha="a" * 40,
+        candidate_commit_sha="a" * 40,
+        receipt_json_path=str(path),
+        forbidden_paths_violated=("src/extra.py",),
+        inner_halt_reason="SCOPE_VIOLATION_BLOCKED",
+        inner_reservation_ids=(inv.reservation_id,),
+    )
+    _write(path, receipt.model_dump(mode="json"))
+    final_auth = _authority(
+        root,
+        "finalize",
+        dict(
+            terminal_finalization=dict(
+                task_id="task",
+                operation_id="initial",
+                receipt_path=str(path),
+                receipt_sha256=_sha(path),
+                previous_approval_id="original",
+            )
+        ),
+        limits=dict(aggregate_worker_invocations=3, terminal_worker_finalizations=1),
+    )
+    return root, queue, ledger, path, final_auth
+
+
+def test_scope_failure_finalizes_without_review_or_charge_reset(tmp_path):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    before = ledger.load()
+    result = queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert result.status == "BLOCKED"
+    assert result.attempts[0].review_id is None
+    assert result.attempts[0].gate_verdict is None
+    assert result.attempts[0].worker_receipt_sha256 == _sha(path)
+    after = ledger.load()
+    assert (
+        after.milestone_worker_invocations_consumed == before.milestone_worker_invocations_consumed
+    )
+    assert after.milestone_consumed == before.milestone_consumed
+    assert all(r.status == "CONSUMED" for r in after.reservations.values())
+    queue_bytes, ledger_bytes = queue.path.read_bytes(), ledger._path.read_bytes()
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == (queue_bytes, ledger_bytes)
+
+
+def test_finalization_recovers_crash_after_ledger_write(tmp_path, monkeypatch):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    save = queue._save
+    monkeypatch.setattr(queue, "_save", lambda _: (_ for _ in ()).throw(OSError("crash")))
+    with pytest.raises(OSError, match="crash"):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert queue.load().tasks[0].status == "RUNNING"
+    assert all(r.status == "CONSUMED" for r in ledger.load().reservations.values())
+    monkeypatch.setattr(queue, "_save", save)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert queue.load().tasks[0].status == "BLOCKED"
+    assert ledger.load().milestone_worker_invocations_consumed == 1
+
+
+@pytest.mark.parametrize("tamper", ["receipt", "grant", "invocation"])
+def test_unauthorized_finalization_preserves_state(tmp_path, tamper):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    if tamper == "receipt":
+        raw = json.loads(path.read_bytes())
+        raw["base_commit_sha"] = "b" * 40
+        _write(path, raw)
+    elif tamper == "grant":
+        raw = json.loads(auth.record_path.read_bytes())
+        raw["commander_id"] = "other"
+        _write(auth.record_path, raw)
+    else:
+        # A valid signed receipt plan still cannot invent a charged invocation.
+        raw = json.loads(path.read_bytes())
+        raw["inner_reservation_ids"] = ["missing"]
+        _write(path, raw)
+        plan = json.loads(auth.approved_plan_path.read_bytes())
+        plan["terminal_finalization"]["receipt_sha256"] = _sha(path)
+        auth = _authority(
+            path.parent,
+            "finalize-invalid",
+            plan,
+            limits=dict(aggregate_worker_invocations=3, terminal_worker_finalizations=1),
+        )
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises((ControllerError, MilestoneAuthorizationError)):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def _recovery(root, queue, ledger, path):
+    previous = queue.load().tasks[0]
+    contract = previous.contract.model_copy(
+        update=dict(
+            max_attempts=2,
+            approval_id="recovery",
+            approval_evidence_path=str(root / "recovery.json"),
+        )
+    )
+    plan = dict(
+        recovery_admission=dict(
+            task_id="task",
+            previous_approval_id="original",
+            previous_queue_sha256=_sha(queue.path),
+            previous_ledger_sha256=_sha(ledger._path),
+            previous_contract=previous.contract.model_dump(mode="json"),
+            worker_receipt_sha256=_sha(path),
+            contract=contract.model_dump(mode="json"),
+        )
+    )
+    auth = _authority(
+        root,
+        "recovery",
+        plan,
+        source="b" * 40,
+        limits=dict(
+            aggregate_worker_invocations=3,
+            outer_recovery_worker_invocations=1,
+            additional_worker_invocations=2,
+            worker_invocations_already_consumed=1,
+            cisl_corrections=1,
+            automatic_outer_repairs=0,
+        ),
+    )
+    policy_trust, _ = _policy(root, "recovery", auth, 1)
+    return auth, policy_trust
+
+
+def test_recovery_preserves_contract_attempt_and_consumption(tmp_path):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    before = queue.load().tasks[0]
+    auth, policy_trust = _recovery(root, queue, ledger, path)
+    result = queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy_trust
+    )
+    assert result.status == "ELIGIBLE"
+    assert result.contract_history == (before.contract,)
+    assert result.attempts == before.attempts
+    assert result.current_attempt == 1 and result.contract.max_attempts == 2
+    state = ledger.load(
+        loaded_policy=load_policy_trust_context(policy_trust), trust_context=policy_trust
+    )
+    assert state.milestone_worker_invocations_consumed == 1
+    assert state.milestone_worker_invocations_limit == 3
+    assert state.registered_roots["task"].worker_invocations_consumed == 1
+    assert state.authority_history[0]["approval_id"] == "original"
+    saved = queue.path.read_bytes(), ledger._path.read_bytes()
+    queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy_trust
+    )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == saved
+
+
+def test_recovery_admission_crash_and_dispatch_uses_remaining_allowance(tmp_path, monkeypatch):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy_trust = _recovery(root, queue, ledger, path)
+    save = queue._save
+    monkeypatch.setattr(queue, "_save", lambda _: (_ for _ in ()).throw(OSError("crash")))
+    with pytest.raises(OSError, match="crash"):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy_trust
+        )
+    assert queue.load().tasks[0].status == "BLOCKED"
+    monkeypatch.setattr(queue, "_save", save)
+    queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy_trust
+    )
+    queue = PersistentTaskQueue(
+        queue.path,
+        repair_budget_path=ledger._path,
+        policy_trust_context=policy_trust,
+        milestone_trust_context=auth,
+    )
+    _, task = queue.reserve_and_begin_dispatch(
+        "task",
+        ledger=ledger,
+        worker_id="worker",
+        provider="gemini-antigravity",
+        operation_id="recovery",
+        candidate_sha="b" * 40,
+        route="VERIFICATION_FAILURE",
+        target_paths=("src/native.py",),
+    )
+    assert task.current_attempt == 2
+    assert len(task.attempts) == 2
+    assert ledger.load().milestone_consumed == 1
+    assert ledger.load().milestone_worker_invocations_consumed == 1
+
+
+def test_unsigned_or_unpinned_recovery_cannot_mutate_state(tmp_path):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy_trust = _recovery(root, queue, ledger, path)
+    _write(auth.approved_plan_path, dict(recovery_admission=dict(task_id="other")))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises((ControllerError, MilestoneAuthorizationError)):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy_trust
+        )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_existing_ledger_without_new_history_field_loads_without_rewrite(tmp_path):
+    _, _, ledger, _, _ = _failed(tmp_path)
+    raw = json.loads(ledger._path.read_bytes())
+    raw.pop("authority_history", None)
+    raw["state_digest"] = _compute_ledger_state_digest(raw)
+    _write(ledger._path, raw)
+    before = ledger._path.read_bytes()
+    assert ledger.load().milestone_worker_invocations_consumed == 1
+    assert ledger._path.read_bytes() == before
+
+
+def test_native_receipt_only_cli_never_qualifies_or_invokes_worker(tmp_path, monkeypatch):
+    import aipc.adapters.subscription_worker as worker
+
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    job_path = root / "finalize-job.json"
+    _write(
+        job_path,
+        dict(
+            operation="finalize_failure",
+            queue_path=str(queue.path),
+            ledger_path=str(ledger._path),
+            receipt_path=str(path),
+            recovery_authority=auth.model_dump(mode="json"),
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "qualify_antigravity_subscription_runtime",
+        lambda: (_ for _ in ()).throw(AssertionError("Must not qualify or invoke a Worker")),
+    )
+    assert worker.run_cli_worker_job(job_path) == 0
+    assert queue.load().tasks[0].status == "BLOCKED"
+
+
+def test_failure_finalizer_resolves_native_crash_escalation(tmp_path):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    assert reconcile_queue_and_budget_consistency(queue, ledger).status == "RECONCILIATION_REQUIRED"
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert reconcile_queue_and_budget_consistency(queue, ledger).passed
+    assert queue.load().tasks[0].status == "BLOCKED"
+    assert ledger.load().milestone_worker_invocations_consumed == 1
+
+
+def test_native_dispatch_returns_to_existing_worker_after_authenticated_admission(
+    tmp_path, monkeypatch
+):
+    import aipc.adapters.subscription_worker as worker
+
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy_trust = _recovery(root, queue, ledger, path)
+    # Pin the native dispatch identity in a freshly signed plan before admission.
+    plan = json.loads(auth.approved_plan_path.read_bytes())
+    plan["recovery_admission"]["dispatch_operation_id"] = "recovery"
+    auth = _authority(
+        root,
+        "recovery",
+        plan,
+        source="b" * 40,
+        limits=json.loads(auth.record_path.read_bytes())["budget_limits"],
+    )
+    policy_trust, _ = _policy(root, "recovery", auth, 1)
+    queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy_trust
+    )
+    config = dict(
+        candidate_worktree=str(tmp_path / "checkout"),
+        evidence_output_dir=str(root / "worker"),
+        in_scope_paths=["src/native.py"],
+        model_requested="approved-model",
+        agent_name="worker",
+        provider_id="gemini-antigravity",
+        enable_cisl_inner_loop=True,
+        max_inner_correction_passes=1,
+        milestone_trust_context=auth.model_dump(mode="json"),
+        policy_trust_context=policy_trust.model_dump(mode="json"),
+        budget_ledger_path=str(ledger._path),
+        runtime_queue_path=str(queue.path),
+    )
+    job = dict(
+        operation="dispatch_recovery",
+        queue_path=str(queue.path),
+        ledger_path=str(ledger._path),
+        recovery_authority=auth.model_dump(mode="json"),
+        recovery_policy_trust_context=policy_trust.model_dump(mode="json"),
+        worker_config=config,
+        task_request=dict(
+            schema_version="1.0",
+            task_id="task",
+            project_id="project",
+            phase_id="d03",
+            attempt=2,
+            task_type="implementation",
+            prompt="native recovery",
+            workspace=str(tmp_path / "checkout"),
+            allowed_tools=["filesystem"],
+            forbidden_actions=["network", "shell", "git"],
+            timeout_seconds=60,
+        ),
+    )
+    monkeypatch.setattr(
+        worker,
+        "_run_git",
+        lambda _, args, __: subprocess.CompletedProcess(
+            args, 0, stdout="b" * 40 if args[0] == "rev-parse" else "", stderr=""
+        ),
+    )
+    monkeypatch.setattr(worker, "qualify_antigravity_subscription_runtime", lambda: object())
+    monkeypatch.setattr(
+        worker, "select_preferred_worker_model", lambda _, preferred_model: preferred_model
+    )
+    returned = []
+    monkeypatch.setattr(
+        worker, "run_cli_worker_job", lambda *args, **kwargs: returned.append(kwargs) or 0
+    )
+    assert worker._run_native_recovery_operation(job) == 0
+    assert returned[0]["_job_data"]["worker_config"] == config
+    assert "queue_path" not in returned[0]["_job_data"]
+    assert queue.load().tasks[0].current_attempt == 2
+    assert ledger.load().milestone_worker_invocations_consumed == 1

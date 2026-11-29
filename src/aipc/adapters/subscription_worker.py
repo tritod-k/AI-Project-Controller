@@ -3091,11 +3091,141 @@ def _agent_result_matches_worker_output(
     return norm_ctx == norm_worker and digest(norm_ctx) == digest(norm_worker)
 
 
+def _run_native_recovery_operation(
+    job: dict[str, Any], *, qualification_report=None, worker_invoker=None
+) -> int:
+    """Bounded native recovery operations; no replacement queue or recovery journal."""
+    from aipc.controller.milestone_authorization import (
+        _resolve_trusted_record_path,
+        load_and_verify_milestone_authorization,
+    )
+    from aipc.controller.repair_budget import DurableRepairBudgetLedger
+    from aipc.controller.task_queue import PersistentTaskQueue
+    from aipc.project.workspace_git_checkpoint import acquire_controller_lock
+
+    authority = MilestoneAuthorizationTrustContext.model_validate(job["recovery_authority"])
+    verified = load_and_verify_milestone_authorization(
+        authority,
+        phase_id=authority.required_phase_id,
+        in_scope_paths=authority.required_in_scope_paths,
+    )
+    plan_bytes = authority.approved_plan_path.read_bytes()
+    if hashlib.sha256(plan_bytes).hexdigest() != verified.record.approved_scope.plan_sha256:
+        raise ControllerError("Recovery CLI plan binding mismatch")
+    plan = json.loads(plan_bytes)
+    paths = {}
+    for name in ("queue_path", "ledger_path"):
+        paths[name] = _resolve_trusted_record_path(
+            Path(job[name]),
+            trusted_external_root=authority.trusted_external_root,
+            excluded_roots=authority.excluded_roots,
+        )
+    policy = (
+        PolicyTrustContext.model_validate(job["recovery_policy_trust_context"])
+        if job.get("recovery_policy_trust_context")
+        else None
+    )
+    queue = PersistentTaskQueue(
+        paths["queue_path"],
+        repair_budget_path=paths["ledger_path"],
+        policy_trust_context=policy,
+        milestone_trust_context=authority,
+    )
+    ledger = DurableRepairBudgetLedger(paths["ledger_path"])
+    dispatch_report = None
+    if job["operation"] == "dispatch_recovery":
+        task_request = TaskRequest.model_validate(job["task_request"])
+        config = SubscriptionWorkerConfig.model_validate(job["worker_config"])
+        task = next(t for t in queue.load().tasks if t.contract.task_id == task_request.task_id)
+        checkout = Path(config.candidate_worktree).resolve()
+        env = build_sanitized_child_env()
+        head = _run_git(checkout, ["rev-parse", "HEAD"], env)
+        dirty = _run_git(checkout, ["status", "--porcelain"], env)
+        if (
+            task_request.project_id != verified.project_id
+            or task_request.phase_id != task.contract.phase_id
+            or task_request.attempt != task.current_attempt + 1
+            or Path(task_request.workspace).resolve() != checkout
+            or set(config.in_scope_paths) != set(task.contract.in_scope)
+            or config.milestone_trust_context != authority
+            or PolicyTrustContext.model_validate(config.policy_trust_context) != policy
+            or Path(config.runtime_queue_path).resolve() != queue.path.resolve()
+            or Path(config.budget_ledger_path).resolve() != paths["ledger_path"]
+            or config.max_inner_correction_passes != 1
+            or not config.enable_cisl_inner_loop
+            or head.returncode != 0
+            or dirty.returncode != 0
+            or dirty.stdout.strip()
+            or head.stdout.strip() != verified.record.approved_scope.baseline_commit_sha
+        ):
+            raise ControllerError("Recovery Worker job differs from admitted contract/authority")
+        dispatch_report = qualification_report or qualify_antigravity_subscription_runtime()
+        if (
+            select_preferred_worker_model(dispatch_report, preferred_model=config.model_requested)
+            != config.model_requested
+        ):
+            raise ControllerError("Authorized recovery Worker model unavailable")
+    with acquire_controller_lock(Path(plan["controller_lock_path"])):
+        if job["operation"] == "finalize_failure":
+            result = queue.finalize_worker_failure(
+                ledger=ledger,
+                receipt_path=Path(job["receipt_path"]),
+                authority=authority,
+            )
+        elif job["operation"] == "admit_recovery":
+            if policy is None:
+                raise ControllerError("Recovery admission requires policy trust")
+            result = queue.admit_authenticated_recovery(
+                ledger=ledger,
+                authority=authority,
+                policy_trust_context=policy,
+            )
+        else:
+            if policy is None:
+                raise ControllerError("Recovery dispatch requires policy trust")
+            admission = plan["recovery_admission"]
+            task = next(t for t in queue.load().tasks if t.contract.task_id == admission["task_id"])
+            if task.recovery_authority_sha256 != verified.record_sha256:
+                raise ControllerError("Recovery dispatch has not been admitted")
+            queue.reserve_and_begin_dispatch(
+                task.contract.task_id,
+                ledger=ledger,
+                worker_id=job["worker_config"]["agent_name"],
+                provider=job["worker_config"]["provider_id"],
+                operation_id=admission["dispatch_operation_id"],
+                candidate_sha=verified.record.approved_scope.baseline_commit_sha,
+                route="VERIFICATION_FAILURE",
+                target_paths=task.contract.in_scope,
+            )
+            result = None
+    if result is not None:
+        print(
+            json.dumps(
+                dict(
+                    operation=job["operation"],
+                    task_id=result.contract.task_id,
+                    queue_status=result.status,
+                    worker_invocations=0,
+                )
+            )
+        )
+        return 0
+    # Return to the existing Worker implementation in its native pre-admitted mode.
+    native_job = {k: v for k, v in job.items() if k not in ("operation", "queue_path")}
+    return run_cli_worker_job(
+        Path("."),
+        qualification_report=dispatch_report,
+        worker_invoker=worker_invoker,
+        _job_data=native_job,
+    )
+
+
 def run_cli_worker_job(
     job_path: Path,
     *,
     qualification_report: ProviderRuntimeQualificationReport | None = None,
     worker_invoker: WorkerInvokerCallable | None = None,
+    _job_data: dict[str, Any] | None = None,
 ) -> int:
     """Execute a bounded CLI worker job with queue recovery and gate verification."""
     from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
@@ -3112,7 +3242,17 @@ def run_cli_worker_job(
     from aipc.version.errors import VersionManagerError
     from aipc.version.manager import VersionManager
 
-    job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+    job = (
+        _job_data
+        if _job_data is not None
+        else json.loads(Path(job_path).read_text(encoding="utf-8"))
+    )
+    if job.get("operation") in ("finalize_failure", "admit_recovery", "dispatch_recovery"):
+        return _run_native_recovery_operation(
+            job,
+            qualification_report=qualification_report,
+            worker_invoker=worker_invoker,
+        )
     rep = qualification_report or qualify_antigravity_subscription_runtime()
     pref = job.get("preferred_model", PRIMARY_ANTIGRAVITY_WORKER_MODEL)
     mdl = select_preferred_worker_model(rep, preferred_model=pref)

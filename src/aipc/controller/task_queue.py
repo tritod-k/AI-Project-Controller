@@ -835,6 +835,8 @@ class TaskAttemptLedger(CanonicalRecord):
     failure_reason: NonEmptyStr | None = None
     started_at: datetime
     completed_at: datetime | None = None
+    worker_receipt_sha256: NonEmptyStr | None = None
+    worker_receipt_path: NonEmptyStr | None = None
 
     @model_validator(mode="after")
     def validate_no_secrets(self) -> Self:
@@ -858,6 +860,8 @@ class QueuedTaskRecord(CanonicalRecord):
     reconciliation_required: StrictBool = False
     reconciliation_reason: NonEmptyStr | None = None
     recovery_cleared_for_attempt: StrictInt | None = None
+    contract_history: tuple[ApprovedTaskContract, ...] = ()
+    recovery_authority_sha256: NonEmptyStr | None = None
 
     @model_validator(mode="after")
     def validate_record_invariants(self) -> Self:
@@ -1932,6 +1936,255 @@ class PersistentTaskQueue:
             )
             self._replace_task(snap, updated_target)
             return updated_target
+
+    def admit_authenticated_recovery(self, *, ledger, authority, policy_trust_context):
+        """Revise one failed contract under HMAC authority, preserving its lineage."""
+        from aipc.controller.milestone_authorization import load_and_verify_milestone_authorization
+
+        if authority.hmac_key_path is None or authority.approved_plan_path is None:
+            raise ControllerError("Recovery admission requires signed plan authority")
+        # Verify before trusting any plan contents or changing either canonical file.
+        grant = load_and_verify_milestone_authorization(
+            authority,
+            phase_id=authority.required_phase_id,
+            in_scope_paths=authority.required_in_scope_paths,
+            now=self._clock(),
+        )
+        plan_bytes = authority.approved_plan_path.read_bytes()
+        if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
+            raise ControllerError("Recovery plan drift")
+        plan = json.loads(plan_bytes)["recovery_admission"]
+        contract = ApprovedTaskContract.model_validate(plan["contract"])
+        load_and_verify_milestone_authorization(
+            authority,
+            phase_id=contract.phase_id,
+            in_scope_paths=contract.in_scope,
+            runtime_task_id=contract.task_id,
+            runtime_source_sha=grant.record.approved_scope.baseline_commit_sha,
+            now=self._clock(),
+        )
+        with _acquire_queue_ledger_lock(self, ledger):
+            snap = self.load()
+            task = self._get_task(snap, contract.task_id)
+            if (
+                task.recovery_authority_sha256 == grant.record_sha256
+                and task.status == QueuedTaskStatus.ELIGIBLE
+                and task.contract == contract
+            ):
+                ledger.adopt_recovery_authority(
+                    task_id=contract.task_id,
+                    authority=authority,
+                    policy_trust_context=policy_trust_context,
+                )
+                return task
+            if (
+                len(snap.tasks) != 1
+                or task.status != QueuedTaskStatus.BLOCKED
+                or not task.attempts
+                or not task.blocker_reason
+                or not task.blocker_reason.startswith("WORKER_TERMINAL_FAILURE:")
+                or snap.reconciliation_required
+                or snap.unresolved_reservation_ids
+                or task.reconciliation_required
+                or plan.get("previous_queue_sha256")
+                != hashlib.sha256(self.path.read_bytes()).hexdigest()
+                or plan.get("previous_contract") != task.contract.model_dump(mode="json")
+                or plan.get("worker_receipt_sha256") != task.attempts[-1].worker_receipt_sha256
+                or plan.get("previous_approval_id") != snap.approval_id
+                or plan.get("task_id") != contract.task_id
+                or grant.project_id != snap.project_id
+                or grant.milestone_id != snap.milestone_id
+                or contract.phase_id != task.contract.phase_id
+                or contract.milestone_id != task.contract.milestone_id
+                or contract.depends_on != task.contract.depends_on
+                or contract.max_attempts != task.current_attempt + 1
+                or contract.approval_id != grant.approval_id
+                or Path(contract.approval_evidence_path).resolve()
+                != authority.record_path.resolve()
+                or not contract.require_independent_review
+            ):
+                raise ControllerError("Recovery contract/failed attempt binding mismatch")
+            ledger.adopt_recovery_authority(
+                task_id=contract.task_id,
+                authority=authority,
+                policy_trust_context=policy_trust_context,
+            )
+            updated = task.model_copy(
+                update=dict(
+                    contract=contract,
+                    contract_history=(*task.contract_history, task.contract),
+                    status=QueuedTaskStatus.ELIGIBLE,
+                    blocker_reason=None,
+                    recovery_authority_sha256=grant.record_sha256,
+                )
+            )
+            self._replace_task(
+                snap.model_copy(
+                    update=dict(
+                        approval_id=grant.approval_id,
+                        approval_evidence_path=str(authority.record_path),
+                    )
+                ),
+                updated,
+            )
+            return updated
+
+    def finalize_worker_failure(
+        self,
+        *,
+        ledger: object,
+        receipt_path: Path,
+        authority: MilestoneAuthorizationTrustContext,
+    ) -> QueuedTaskRecord:
+        """Reconcile a signed-plan-pinned failure without dispatch, review or refunds.
+
+        Ledger consumption precedes the Queue terminal write. Replaying after either
+        write verifies the same receipt/operation and never charges another invocation.
+        """
+        from aipc.adapters.subscription_worker import WorkerAutomationReceipt
+        from aipc.controller.milestone_authorization import (
+            _resolve_trusted_record_path,
+            load_and_verify_milestone_authorization,
+        )
+
+        if authority.approved_plan_path is None or authority.hmac_key_path is None:
+            raise ControllerError("Terminal recovery requires signed plan authority")
+        path = _resolve_trusted_record_path(
+            receipt_path,
+            trusted_external_root=authority.trusted_external_root,
+            excluded_roots=authority.excluded_roots,
+        )
+        receipt_bytes = path.read_bytes()
+        receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+        receipt = WorkerAutomationReceipt.model_validate_json(receipt_bytes)
+        with _acquire_queue_ledger_lock(self, ledger):
+            snap = self.load()
+            task = self._get_task(snap, receipt.task_id)
+            grant = load_and_verify_milestone_authorization(
+                authority,
+                phase_id=task.contract.phase_id,
+                in_scope_paths=task.contract.in_scope,
+                runtime_task_id=task.contract.task_id,
+                runtime_source_sha=receipt.base_commit_sha,
+                now=self._clock(),
+            )
+            raw = json.loads(authority.record_path.read_bytes())
+            plan_bytes = authority.approved_plan_path.read_bytes()
+            plan = json.loads(plan_bytes).get("terminal_finalization", {})
+            if (
+                hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256
+                or hashlib.sha256(authority.record_path.read_bytes()).hexdigest()
+                != grant.record_sha256
+                or raw.get("budget_limits", {}).get("terminal_worker_finalizations") != 1
+                or grant.project_id != snap.project_id
+                or grant.milestone_id != snap.milestone_id
+                or plan.get("task_id") != task.contract.task_id
+                or plan.get("receipt_sha256") != receipt_sha
+                or Path(plan.get("receipt_path", "")).resolve() != path
+                or plan.get("previous_approval_id") != snap.approval_id
+                or not task.attempts
+                or receipt.inner_halt_reason != "SCOPE_VIOLATION_BLOCKED"
+                or not receipt.forbidden_paths_violated
+                or receipt.candidate_commit_sha != receipt.base_commit_sha
+            ):
+                raise ControllerError("Terminal failure receipt authority/binding mismatch")
+            attempt = task.attempts[-1]
+            state = ledger.load()
+            reservation = state.reservations.get(attempt.reservation_id or "")
+            if (
+                state.project_id != snap.project_id
+                or state.milestone_id != snap.milestone_id
+                or state.approval_id != snap.approval_id
+                or reservation is None
+                or reservation.status not in ("RESERVED", "CONSUMED")
+                or reservation.operation_id != attempt.operation_id
+                or reservation.attempt_id != attempt.attempt_id
+                or reservation.task_id != receipt.task_id
+                or reservation.candidate_sha != receipt.base_commit_sha
+                or plan.get("operation_id") != attempt.operation_id
+                or len(set(receipt.inner_reservation_ids)) != receipt.worker_invocations_count
+                or not receipt.inner_reservation_ids
+            ):
+                raise ControllerError("Terminal failure operation binding mismatch")
+            for inv_id in receipt.inner_reservation_ids:
+                inv = state.reservations.get(inv_id)
+                if (
+                    inv is None
+                    or inv.status != "CONSUMED"
+                    or inv.bucket not in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                    or inv.task_id != receipt.task_id
+                    or inv.attempt != attempt.attempt
+                    or inv.candidate_sha != receipt.base_commit_sha
+                    or inv.consumed_worker_id != attempt.worker_id
+                ):
+                    raise ControllerError("Terminal receipt has no matching consumed invocation")
+            if task.status == QueuedTaskStatus.BLOCKED:
+                if attempt.worker_receipt_sha256 != receipt_sha or reservation.status != "CONSUMED":
+                    raise ControllerError("Terminal failure replay mismatch")
+                return task
+            if task.status not in (
+                QueuedTaskStatus.RUNNING,
+                QueuedTaskStatus.RECONCILIATION_REQUIRED,
+            ):
+                raise ControllerError("Task is not awaiting terminal failure reconciliation")
+            if snap.reconciliation_required and any(
+                not reason.startswith(
+                    f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{task.contract.task_id}' "
+                )
+                for reason in snap.reconciliation_reasons
+            ):
+                raise ControllerError(
+                    "Unrelated reconciliation blockers require separate authority"
+                )
+            ledger.finalize_attempt_budget(
+                operation_id=attempt.operation_id,
+                reservation_id=attempt.reservation_id,
+                attempt_id=attempt.attempt_id,
+                worker_id=attempt.worker_id,
+                provider=attempt.provider,
+            )
+            finished = attempt.model_copy(
+                update=dict(
+                    dispatch_stage="TERMINAL",
+                    candidate_sha=receipt.candidate_commit_sha,
+                    evidence_root=str(path.parent),
+                    completed_at=self._clock(),
+                    worker_receipt_sha256=receipt_sha,
+                    worker_receipt_path=str(path),
+                    failure_reason=receipt.inner_halt_reason,
+                )
+            )
+            updated = task.model_copy(
+                update=dict(
+                    status=QueuedTaskStatus.BLOCKED,
+                    active_attempt_id=None,
+                    attempts=(*task.attempts[:-1], finished),
+                    last_candidate_sha=receipt.candidate_commit_sha,
+                    last_evidence_root=str(path.parent),
+                    blocker_reason="WORKER_TERMINAL_FAILURE:" + receipt.inner_halt_reason,
+                    reconciliation_required=False,
+                    reconciliation_reason=None,
+                )
+            )
+            proven = {attempt.reservation_id, *receipt.inner_reservation_ids}
+            unresolved = tuple(r for r in snap.unresolved_reservation_ids if r not in proven)
+            others_blocked = any(
+                t.reconciliation_required
+                for t in snap.tasks
+                if t.contract.task_id != task.contract.task_id
+            )
+            if not unresolved and not others_blocked:
+                snap = snap.model_copy(
+                    update=dict(
+                        reconciliation_required=False,
+                        reconciliation_reasons=(),
+                        unresolved_reservation_ids=(),
+                    )
+                )
+            else:
+                snap = snap.model_copy(update=dict(unresolved_reservation_ids=unresolved))
+            self._replace_task(snap, updated)
+            return updated
 
     def mark_interrupted(
         self,
