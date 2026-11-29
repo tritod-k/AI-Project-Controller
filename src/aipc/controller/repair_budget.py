@@ -261,7 +261,9 @@ class BudgetReservationRecord(CanonicalRecord):
         "INNER_SELF_CORRECTION",
         "INITIAL_WORKER_DISPATCH",
     ]
-    bucket: Literal["OUTER_REPAIR", "INNER_CORRECTION", "INITIAL_INVOCATION"] = "OUTER_REPAIR"
+    bucket: Literal[
+        "OUTER_REPAIR", "INNER_CORRECTION", "INITIAL_INVOCATION", "INITIAL_DISPATCH"
+    ] = "OUTER_REPAIR"
     inner_pass_index: NonNegativeInt = 0
     dispatch_claim_id: str | None = None
     status: Literal["RESERVED", "CONSUMED", "RELEASED", "INTERRUPTED"] = "RESERVED"
@@ -2209,6 +2211,47 @@ class DurableRepairBudgetLedger:
                 loaded_policy.policy_sha256 if loaded_policy is not None else state.policy_sha256
             )
 
+            auth = trust_context.milestone_trust_context if trust_context is not None else None
+            initial_dispatch = (
+                clean_route == "INITIAL_WORKER_DISPATCH"
+                and state.milestone_id == "milestone-d"
+                and auth is not None
+                and auth.expected_revision is not None
+            )
+            # Queue claims bind dispatch identity; the Worker separately charges CISL pass zero.
+            bucket = "INITIAL_DISPATCH" if initial_dispatch else "OUTER_REPAIR"
+            if initial_dispatch:
+                from aipc.controller.milestone_authorization import (
+                    load_and_verify_milestone_authorization,
+                )
+
+                if attempt != 1 or clean_att != f"att-01-{task_id}" or clean_grant_id is not None:
+                    raise RepairBudgetError(
+                        "Initial dispatch requires the first authorized attempt"
+                    )
+                verified = load_and_verify_milestone_authorization(
+                    auth,
+                    phase_id=auth.required_phase_id,
+                    in_scope_paths=norm_paths or (),
+                    runtime_task_id=task_id,
+                    runtime_source_sha=candidate_sha,
+                    now=self._clock(),
+                )
+                if (
+                    verified.aggregate_worker_invocations is None
+                    or state.milestone_worker_invocations_consumed
+                    >= min(
+                        verified.aggregate_worker_invocations,
+                        state.milestone_worker_invocations_limit,
+                    )
+                    or state.global_worker_invocations_consumed
+                    >= state.global_worker_invocations_limit
+                    or counter.worker_invocations_consumed >= counter.worker_invocations_limit
+                ):
+                    raise RepairBudgetError(
+                        "Initial dispatch Worker invocation allowance exhausted"
+                    )
+
             existing_res_id = state.event_to_reservation.get(event_id)
             if existing_res_id is not None:
                 existing = state.reservations[existing_res_id]
@@ -2237,7 +2280,7 @@ class DurableRepairBudgetLedger:
                     or existing.candidate_sha != candidate_sha
                     or existing.review_id != effective_review_id
                     or existing.route != route
-                    or existing.bucket != "OUTER_REPAIR"
+                    or existing.bucket != bucket
                     or existing.inner_pass_index != 0
                     or existing.operation_id != clean_op
                     or existing.attempt_id != clean_att
@@ -2265,12 +2308,12 @@ class DurableRepairBudgetLedger:
                     f"Operation '{clean_op}' already transitioned to '{existing.status}'"
                 )
 
-            if state.milestone_consumed >= state.milestone_limit:
+            if not initial_dispatch and state.milestone_consumed >= state.milestone_limit:
                 raise RepairBudgetError(
                     f"Milestone '{state.milestone_id}' aggregate repair budget exhausted "
                     f"({state.milestone_consumed}/{state.milestone_limit})"
                 )
-            if counter.consumed >= counter.effective_limit:
+            if not initial_dispatch and counter.consumed >= counter.effective_limit:
                 raise RepairBudgetError(
                     f"Root lineage '{root_task}' repair budget exhausted "
                     f"({counter.consumed}/{counter.effective_limit})"
@@ -2284,7 +2327,9 @@ class DurableRepairBudgetLedger:
             selected_idx: int | None = None
             selected_grant: AppliedExtensionRecord | None = None
             milestone_base_used = _milestone_base_consumed(state)
-            if (
+            if initial_dispatch:
+                new_base = counter.base_consumed
+            elif (
                 clean_grant_id is None
                 and base_used < counter.base_limit
                 and milestone_base_used < state.base_milestone_limit
@@ -2355,6 +2400,7 @@ class DurableRepairBudgetLedger:
                 candidate_sha=candidate_sha,
                 review_id=effective_review_id,
                 route=route,
+                bucket=bucket,
                 status="RESERVED",
                 operation_id=clean_op,
                 attempt_id=clean_att,
@@ -2371,7 +2417,7 @@ class DurableRepairBudgetLedger:
             )
             new_counter = counter.model_copy(
                 update={
-                    "consumed": counter.consumed + 1,
+                    "consumed": counter.consumed + int(not initial_dispatch),
                     "base_consumed": new_base,
                 }
             )
@@ -2401,7 +2447,7 @@ class DurableRepairBudgetLedger:
             updated = _with_digest(
                 state.model_copy(
                     update={
-                        "milestone_consumed": state.milestone_consumed + 1,
+                        "milestone_consumed": state.milestone_consumed + int(not initial_dispatch),
                         "registered_roots": new_roots,
                         "reservations": new_reservations,
                         "event_to_reservation": new_events,
@@ -2608,10 +2654,10 @@ class DurableRepairBudgetLedger:
                     f"Reservation map key '{selected_key}' mismatches embedded "
                     f"reservation_id '{res.reservation_id}'"
                 )
-            if res.bucket != "OUTER_REPAIR":
+            if res.bucket not in ("OUTER_REPAIR", "INITIAL_DISPATCH"):
                 raise RepairBudgetError(
                     f"Cannot release reservation '{res.reservation_id}' with bucket "
-                    f"'{res.bucket}'; only OUTER_REPAIR reservations are releasable"
+                    f"'{res.bucket}'; only dispatch reservations are releasable"
                 )
             if res.status == "RELEASED":
                 return res
@@ -2622,9 +2668,10 @@ class DurableRepairBudgetLedger:
 
             now = self._clock()
             counter = state.registered_roots[res.root_task]
-            new_consumed = max(counter.imported_consumed, counter.consumed - 1)
+            charged = int(res.bucket == "OUTER_REPAIR")
+            new_consumed = max(counter.imported_consumed, counter.consumed - charged)
             new_base = counter.base_consumed
-            if res.funding_source != "GRANT" and new_base is not None and new_base > 0:
+            if charged and res.funding_source != "GRANT" and new_base is not None and new_base > 0:
                 new_base = min(new_consumed, new_base - 1)
             elif new_base is not None and new_base > new_consumed:
                 new_base = new_consumed
@@ -2664,7 +2711,9 @@ class DurableRepairBudgetLedger:
             )
             new_reservations = dict(state.reservations)
             new_reservations[res.reservation_id] = released
-            new_ms_consumed = max(state.imported_milestone_consumed, state.milestone_consumed - 1)
+            new_ms_consumed = max(
+                state.imported_milestone_consumed, state.milestone_consumed - charged
+            )
 
             updated = _with_digest(
                 state.model_copy(

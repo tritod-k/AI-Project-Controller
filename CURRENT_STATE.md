@@ -1,3 +1,20 @@
+# AIPC 2.0 Milestone D — initial dispatch accounting
+
+Status: AWAITING_REVIEW
+Phase Gate: PENDING
+
+- Primary Candidate is H:\000ProjectCode\AI_Project_Controller on codex/milestone-d-stabilization.
+  The former Codex worktree is retained at detached f0a02f1a1e25797b80986676703f4162a4c1e7fb.
+- Authenticated first Milestone D dispatch uses an operation-bound Queue claim.
+  CISL still charges the initial Worker invocation against its invocation allowance.
+  The outer-repair budget remains zero for the Alpha and Beta D03 tasks.
+- Windows targeted regression on 2026-11-29 completed with 103 passed and one POSIX-only skip.
+- Alpha and Beta require exact corrected Controller and governance-policy bindings
+  before operator signing and live dispatch. Prior signed grants remain historical.
+- Final Milestone D acceptance still requires strict cross-provider review.
+
+---
+
 # AIPC 2.0 Milestone D — bounded bootstrap corrections
 
 Status: AWAITING_REVIEW

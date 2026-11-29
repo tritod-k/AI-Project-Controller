@@ -42,6 +42,7 @@ from aipc.project.state_models import ProjectState
 from aipc.review.governance_policy import (
     LoadedReviewGovernancePolicy,
     PolicyTrustContext,
+    RepairBudgetPolicyConfig,
     ReviewGovernancePolicy,
     load_review_governance_policy,
 )
@@ -55,8 +56,9 @@ DIGEST_1 = "a" * 64
 D_WORKSTREAMS = ("d01", "d02", "d03")
 
 
+@pytest.mark.parametrize("initial_dispatch", [False, True])
 def test_runtime_authorization_binds_work_and_rejects_drift(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_dispatch: bool
 ) -> None:
     ctx = _issue_d_trust_context(tmp_path)
     candidate_sha = _init_git_repo(ctx.excluded_roots[0])
@@ -83,6 +85,7 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
             hmac_key_path=key,
             approved_plan_path=plan,
             expected_revision=3,
+            required_phase_id="d01",
         )
     )
     args = dict(
@@ -136,8 +139,17 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
 
     ledger = DurableRepairBudgetLedger(ctx.trusted_external_root / "runtime-ledger.json")
     policy_path = ctx.trusted_external_root / "policy.json"
+    outer_limit = 0 if initial_dispatch else 2
     policy_path.write_bytes(
-        ReviewGovernancePolicy(policy_version="1.0", policy_id="offline", owner="K.TRITOD")
+        ReviewGovernancePolicy(
+            policy_version="1.0",
+            policy_id="offline",
+            owner="K.TRITOD",
+            repair_budget=RepairBudgetPolicyConfig(
+                default_auto_code_repairs_per_task=outer_limit,
+                total_auto_code_repairs_per_milestone=outer_limit,
+            ),
+        )
         .model_dump_json()
         .encode()
     )
@@ -179,6 +191,8 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
     dispatch = dict(
         ledger=ledger, worker_id="worker", provider="gemini-antigravity", operation_id="offline-op"
     )
+    if initial_dispatch:
+        dispatch["route"] = "INITIAL_WORKER_DISPATCH"
     before = ledger.path.read_bytes()
     with pytest.raises(ControllerError, match="source SHA"):
         queue.reserve_and_begin_dispatch(task.task_id, candidate_sha="b" * 40, **dispatch)
@@ -197,15 +211,19 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
         with pytest.raises(DispatchCrash):
             queue.reserve_and_begin_dispatch(task.task_id, candidate_sha=candidate_sha, **dispatch)
     assert queue.load().tasks[0].status == QueuedTaskStatus.ELIGIBLE
-    assert ledger.load().milestone_consumed == 1
+    assert ledger.load().milestone_consumed == (0 if initial_dispatch else 1)
     assert reconcile_queue_and_budget_consistency(queue, ledger).status == "RECONCILED_ORPHANS"
     assert ledger.load().milestone_consumed == 0
 
     dispatch["operation_id"] = "after-reconciliation"
-    _, dispatched = queue.reserve_and_begin_dispatch(
+    reservation, dispatched = queue.reserve_and_begin_dispatch(
         task.task_id, candidate_sha=candidate_sha, **dispatch
     )
     assert dispatched.status == QueuedTaskStatus.RUNNING
+    if initial_dispatch:
+        assert reservation.bucket == "INITIAL_DISPATCH"
+        assert ledger.load().milestone_consumed == 0
+        assert ledger.load().milestone_worker_invocations_consumed == 0
     reserved = ledger.path.read_bytes()
     with pytest.raises(ControllerError, match="duplicate dispatch"):
         queue.reserve_and_begin_dispatch(task.task_id, candidate_sha=candidate_sha, **dispatch)

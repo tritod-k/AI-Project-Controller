@@ -5689,7 +5689,7 @@ def test_release_attempt_budget_rejects_worker_invocation_bucket_without_mutatio
     raw_before = ledger.path.read_bytes()
     st_before = ledger.load(loaded_policy=loaded_policy)
 
-    with pytest.raises(RepairBudgetError, match="only OUTER_REPAIR reservations are releasable"):
+    with pytest.raises(RepairBudgetError, match="only dispatch reservations are releasable"):
         ledger.release_attempt_budget(
             reservation_id=res_id,
             operation_id="op-inv-rel-01",

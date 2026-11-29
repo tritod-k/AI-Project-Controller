@@ -1414,6 +1414,8 @@ class PersistentTaskQueue:
                 )
             runtime_ctx = self._milestone_trust_context
             strict_runtime = runtime_ctx is not None and runtime_ctx.expected_revision is not None
+            if strict_runtime and route == "INITIAL_WORKER_DISPATCH" and target_paths is None:
+                target_paths = target.contract.in_scope
             if strict_runtime:
                 if (
                     self._policy_trust_context is None
@@ -2510,7 +2512,7 @@ def reconcile_queue_and_budget_consistency(
                         reasons.append(missing_reason)
                 elif _task_never_dispatched(latest_task):
                     if (
-                        res.bucket == "OUTER_REPAIR"
+                        res.bucket in ("OUTER_REPAIR", "INITIAL_DISPATCH")
                         and res_id not in latest_snap.unresolved_reservation_ids
                     ):
                         ledger.release_attempt_budget(  # type: ignore[attr-defined]
