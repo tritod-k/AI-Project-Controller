@@ -3226,6 +3226,7 @@ def _run_native_recovery_operation(
         return 0
     # Return to the existing Worker implementation in its native pre-admitted mode.
     native_job = {k: v for k, v in job.items() if k not in ("operation", "queue_path")}
+    native_job["preferred_model"] = config.model_requested
     return run_cli_worker_job(
         Path("."),
         qualification_report=dispatch_report,

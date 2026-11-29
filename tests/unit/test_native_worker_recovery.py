@@ -566,6 +566,7 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
     )
     assert worker._run_native_recovery_operation(job) == 0
     assert returned[0]["_job_data"]["worker_config"] == config
+    assert returned[0]["_job_data"]["preferred_model"] == config["model_requested"]
     assert "queue_path" not in returned[0]["_job_data"]
     assert queue.load().tasks[0].current_attempt == 2
     assert ledger.load().milestone_worker_invocations_consumed == 1
