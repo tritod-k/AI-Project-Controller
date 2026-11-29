@@ -916,6 +916,9 @@ class DurableRepairBudgetLedger:
                 base_per_root_limit=base_root,
                 base_milestone_limit=base_milestone,
                 milestone_limit=base_milestone,
+                milestone_worker_invocations_limit=min(
+                    30, loaded_policy.aggregate_worker_invocations or 30
+                ),
                 milestone_consumed=imported_total,
                 imported_milestone_consumed=imported_total,
                 registered_roots=root_map,
@@ -1037,6 +1040,11 @@ class DurableRepairBudgetLedger:
             raise RepairBudgetError("Ledger approval_id mismatch against loaded policy")
         if state.authorized_by != loaded_policy.authorized_by:
             raise RepairBudgetError("Ledger authorized_by mismatch against loaded policy")
+        if loaded_policy.aggregate_worker_invocations is not None and (
+            state.milestone_worker_invocations_limit
+            != min(30, loaded_policy.aggregate_worker_invocations)
+        ):
+            raise RepairBudgetError("Ledger aggregate Worker limit differs from signed authority")
         if (
             state.base_per_root_limit
             != loaded_policy.policy.repair_budget.default_auto_code_repairs_per_task

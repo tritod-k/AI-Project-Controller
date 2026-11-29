@@ -65,7 +65,11 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
     key = tmp_path / "operator.key"
     key.write_bytes(b"test-key")
     raw = json.loads(ctx.record_path.read_bytes())
-    raw.update(expires_at="2099-01-01T00:00:00Z", revision=3)
+    raw.update(
+        expires_at="2099-01-01T00:00:00Z",
+        revision=3,
+        budget_limits={"aggregate_worker_invocations": 3},
+    )
     raw["approved_scope"].update(
         task_ids=["task-d01"],
         plan_sha256=sha256(plan.read_bytes()).hexdigest(),
@@ -271,6 +275,18 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
     assert result.receipt.candidate_commit_sha != candidate_sha
     assert result.receipt.session_id == "offline-session"
     assert ledger.load().milestone_worker_invocations_consumed == 1
+    for outer_attempt, inner_pass, allowed in [(1, 1, True), (1, 2, True), (2, 0, False)]:
+        decision = ledger.reserve_worker_invocation(
+            event_id=f"limit-{outer_attempt}-{inner_pass}",
+            task_id=task.task_id,
+            outer_attempt=outer_attempt,
+            inner_pass_index=inner_pass,
+            candidate_sha=candidate_sha,
+            loaded_policy=load_review_governance_policy(policy_trust),
+            trust_context=policy_trust,
+        )
+        assert decision.allowed is allowed
+    assert ledger.load().milestone_worker_invocations_consumed == 3
 
 
 def _issue_d_trust_context(

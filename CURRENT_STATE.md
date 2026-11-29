@@ -1,3 +1,18 @@
+# AIPC 2.0 Milestone D — bounded bootstrap corrections
+
+Status: AWAITING_REVIEW
+Phase Gate: PENDING
+
+- This checkpoint descends from `fc07d122f5c682a4f38345fdc184329755491582`.
+- The authenticated aggregate Worker ceiling is applied by the existing invocation Ledger.
+  CISL terminal replay validates the original reservation and committed checkout before
+  returning retained evidence without another provider invocation.
+- Live qualification awaits a signed staging grant, actual subscription runtime
+  qualification, and a Commander decision about reduced-independence experimental
+  review. Final Milestone D acceptance still requires strict cross-provider review.
+
+---
+
 # AIPC 2.0 Milestone D stabilization — attempt 03
 
 Status: PARTIAL

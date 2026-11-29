@@ -1510,6 +1510,7 @@ class AntigravitySubscriptionWorkerAutomation:
         expected_outer_attempt: int | None = None,
         expected_reservation_id: str | None = None,
         expected_claim_id: str | None = None,
+        validate_only: bool = False,
     ) -> WorkerInvocationResponse | None:
         if (
             not isinstance(expected_reservation_id, str)
@@ -1544,6 +1545,8 @@ class AntigravitySubscriptionWorkerAutomation:
             if type(ckpt_outer_attempt) is not int or ckpt_outer_attempt != expected_outer_attempt:
                 return None
         inv_res = WorkerInvocationResponse.model_validate(payload["invocation_response"])
+        if validate_only:
+            return inv_res
         resolved_wt = worktree.resolve()
         for rel_posix, b64_data in payload.get("saved_files", {}).items():
             norm = _normalize_rel_posix(rel_posix)
@@ -1617,6 +1620,90 @@ class AntigravitySubscriptionWorkerAutomation:
         finally:
             self._active_tasks.pop(task.task_id, None)
 
+    def _cisl_terminal_path(self, task: TaskRequest) -> Path:
+        task_bytes = json.dumps(task.model_dump(mode="json"), sort_keys=True).encode("utf-8")
+        return (
+            Path(self._config.evidence_output_dir).resolve()
+            / task.task_id
+            / f"cisl-terminal-{hashlib.sha256(task_bytes).hexdigest()}.json"
+        )
+
+    def _replay_cisl_terminal(
+        self, task: TaskRequest, worktree: Path, env: Mapping[str, str]
+    ) -> AutomatedWorkerOutcome | None:
+        if not self._config.enable_cisl_inner_loop or not self._config.budget_ledger_path:
+            return None
+        path = self._cisl_terminal_path(task)
+        if not path.is_file():
+            return None
+        result = AutomatedWorkerOutcome.model_validate_json(path.read_bytes())
+        receipt = result.receipt
+        head = self._read_head_sha(worktree, env)
+        if head != receipt.candidate_commit_sha:
+            raise MilestoneAuthorizationError("CISL terminal checkout SHA mismatch")
+        parent = _run_git(worktree, ["rev-parse", "HEAD^"], env)
+        changes, _ = self._collect_git_changes_and_diff(worktree, env)
+        if (
+            changes
+            or parent.returncode
+            or parent.stdout.strip() != receipt.base_commit_sha
+            or receipt.task_id != task.task_id
+            or Path(receipt.candidate_worktree) != worktree
+            or receipt.provider_id != self._config.provider_id
+            or receipt.model_requested != self._config.model_requested
+            or result.agent_result.agent_id != self._config.agent_name
+            or result.agent_result.status != AgentStatus.COMPLETED
+        ):
+            raise MilestoneAuthorizationError("CISL terminal binding mismatch")
+        ledger, policy, trust = self._load_cisl_ledger_and_policy()
+        state = ledger.load(loaded_policy=policy, trust_context=trust)
+        if not receipt.inner_reservation_ids or any(
+            (record := state.reservations.get(res_id)) is None
+            or record.task_id != task.task_id
+            or record.attempt != task.attempt
+            or record.inner_pass_index is None
+            or record.event_id
+            != (
+                f"cisl-inv-{task.task_id}-att-{task.attempt:02d}-pass-{record.inner_pass_index:02d}"
+            )
+            or record.candidate_sha != receipt.base_commit_sha
+            or record.target_paths != (self._config.in_scope_paths or None)
+            or record.status not in ("CONSUMED", "INTERRUPTED")
+            for res_id in receipt.inner_reservation_ids
+        ):
+            raise MilestoneAuthorizationError("CISL terminal reservation mismatch")
+        for res_id in receipt.inner_reservation_ids:
+            record = state.reservations[res_id]
+            if (
+                record.status == "CONSUMED"
+                and self._restore_cisl_pass_checkpoint(
+                    worktree=worktree,
+                    task_id=task.task_id,
+                    pass_idx=record.inner_pass_index,
+                    expected_outer_attempt=task.attempt,
+                    expected_reservation_id=res_id,
+                    expected_claim_id=record.dispatch_claim_id,
+                    validate_only=True,
+                )
+                is None
+            ):
+                return result.model_copy(
+                    update={
+                        "agent_result": result.agent_result.model_copy(
+                            update={
+                                "status": AgentStatus.FAILED,
+                                "worker_claimed_complete": False,
+                                "summary": "CISL terminal pass checkpoint could not be verified.",
+                                "metadata": {
+                                    **result.agent_result.metadata,
+                                    "error_code": "AMBIGUOUS_INVOCATION_RECOVERY_BLOCKED",
+                                },
+                            }
+                        )
+                    }
+                )
+        return result
+
     async def execute_worker_task(self, task: TaskRequest) -> AutomatedWorkerOutcome:
         """Execute a bounded implementation task in the candidate worktree."""
         task = TaskRequest.model_validate(task)
@@ -1647,6 +1734,7 @@ class AntigravitySubscriptionWorkerAutomation:
             phase_id=task.phase_id,
             task_id=task.task_id,
         )
+        terminal = self._replay_cisl_terminal(task, worktree, sanitized_env)
         admitted_sha = None
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
@@ -1655,7 +1743,11 @@ class AntigravitySubscriptionWorkerAutomation:
                 )
         else:
             if runtime_d:
-                admitted_sha = self._read_head_sha(worktree, sanitized_env)
+                admitted_sha = (
+                    terminal.receipt.base_commit_sha
+                    if terminal is not None
+                    else self._read_head_sha(worktree, sanitized_env)
+                )
             verified_auth = load_and_verify_milestone_authorization(
                 self._config.milestone_trust_context,
                 phase_id=task.phase_id,
@@ -1695,6 +1787,8 @@ class AntigravitySubscriptionWorkerAutomation:
                     raise MilestoneAuthorizationError(
                         "Runtime ledger identity differs from the grant"
                     )
+                if terminal is not None:
+                    return terminal
                 from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
 
                 if self._config.runtime_queue_path is None:
@@ -1735,6 +1829,8 @@ class AntigravitySubscriptionWorkerAutomation:
                 ):
                     raise MilestoneAuthorizationError("Runtime Queue dispatch reservation mismatch")
 
+        if terminal is not None:
+            return terminal
         pre_changes, _ = self._collect_git_changes_and_diff(worktree, sanitized_env)
         worktree_is_clean = not bool(pre_changes)
         base_sha = self._read_head_sha(worktree, sanitized_env)
@@ -2802,7 +2898,7 @@ class AntigravitySubscriptionWorkerAutomation:
                 raise AgentError(f"Failed committing candidate changes: {commit_res.stderr}")
             candidate_sha = self._read_head_sha(worktree, sanitized_env)
 
-        return self._build_outcome(
+        outcome = self._build_outcome(
             task=task,
             provider_label=provider_label,
             status=AgentStatus.COMPLETED,
@@ -2830,6 +2926,11 @@ class AntigravitySubscriptionWorkerAutomation:
             inner_halt_reason=inner_halt_reason,
             inner_reservation_ids=tuple(inner_reservation_ids),
         )
+        if self._config.enable_cisl_inner_loop and candidate_sha != base_sha:
+            from aipc.storage.json_store import write_json_atomic
+
+            write_json_atomic(self._cisl_terminal_path(task), outcome.model_dump(mode="json"))
+        return outcome
 
     def _build_outcome(
         self,

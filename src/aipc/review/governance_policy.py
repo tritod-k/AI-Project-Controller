@@ -29,7 +29,7 @@ from aipc.controller.task_queue import (
     load_milestone_authorization_evidence,
 )
 from aipc.domain.errors import StateError
-from aipc.domain.models import CanonicalRecord, NonBlank, NonNegativeInt
+from aipc.domain.models import CanonicalRecord, NonBlank, NonNegativeInt, PositiveInt
 from aipc.hardening.errors import SecretExposureError
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.review.errors import ReviewContextError
@@ -213,6 +213,7 @@ class LoadedReviewGovernancePolicy(CanonicalRecord):
     authorized_by: NonBlank
     project_id: NonBlank
     milestone_id: NonBlank
+    aggregate_worker_invocations: PositiveInt | None = None
 
 
 class _UniqueKeySafeLoader(yaml.SafeLoader):
@@ -369,6 +370,7 @@ def load_review_governance_policy(
     if not hmac.compare_digest(actual_sha256, ctx.expected_sha256):
         raise ReviewGovernancePolicyError("external policy SHA256 digest mismatch")
 
+    aggregate = None
     try:
         if ctx.milestone_trust_context is None:
             approval = load_milestone_authorization_evidence(resolved_approval)
@@ -395,6 +397,7 @@ def load_review_governance_policy(
             project_id = grant.project_id
             milestone_id = grant.milestone_id
             evidence_digest = grant.record_sha256
+            aggregate = grant.aggregate_worker_invocations
     except (SecretExposureError, StateError, ValueError, MilestoneAuthorizationError) as exc:
         raise ReviewGovernancePolicyError(
             "invalid or tampered milestone authorization evidence"
@@ -451,4 +454,5 @@ def load_review_governance_policy(
         authorized_by=operator,
         project_id=project_id,
         milestone_id=milestone_id,
+        aggregate_worker_invocations=aggregate,
     )

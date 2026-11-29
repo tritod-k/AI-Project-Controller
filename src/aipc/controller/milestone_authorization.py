@@ -503,6 +503,7 @@ class VerifiedMilestoneGrant(CanonicalRecord):
     commander_id: NonBlank
     approval_id: NonBlank
     approval_digest: Sha256Hex
+    aggregate_worker_invocations: PositiveInt | None = None
 
 
 def get_milestone_authorization_record_json_schema() -> dict[str, Any]:
@@ -1022,6 +1023,12 @@ def load_and_verify_milestone_authorization(
         if not hmac.compare_digest(plan_sha, scope.plan_sha256):
             raise MilestoneAuthorizationError("Approved runtime plan digest mismatch")
 
+    limits = raw_obj.get("budget_limits", {}) if ctx.hmac_key_path is not None else {}
+    if not isinstance(limits, dict):
+        raise MilestoneAuthorizationError("Invalid signed budget limits")
+    aggregate = limits.get("aggregate_worker_invocations")
+    if "aggregate_worker_invocations" in limits and (type(aggregate) is not int or aggregate < 1):
+        raise MilestoneAuthorizationError("Invalid signed aggregate Worker limit")
     return VerifiedMilestoneGrant(
         record=record,
         record_path=resolved_path,
@@ -1032,6 +1039,7 @@ def load_and_verify_milestone_authorization(
         commander_id=record.commander_id,
         approval_id=record.approval_id,
         approval_digest=record.approval_digest,
+        aggregate_worker_invocations=aggregate,
     )
 
 
