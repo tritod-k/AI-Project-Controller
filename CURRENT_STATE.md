@@ -1,3 +1,19 @@
+# AIPC 2.0 Milestone D — deferred task finalization
+
+Status: AWAITING_AUTHENTICATED_FINALIZATION
+Phase Gate: PENDING
+
+- Alpha and Beta passed C03 and experimental reduced-independence review on their
+  existing frozen Worker commits. The retained Gate receipts carry no release credit.
+- The Queue can now apply an operator-pinned experimental PASS to the original
+  deferred attempt and consumed reservation. Replay is read-only and altered
+  receipt bytes are rejected. Windows targeted regression completed with 76 passes.
+- Live Alpha and Beta remain DEFERRED pending exact-SHA, receipt-bound operator
+  authority for Queue finalization. No Worker, CISL, review, or repair is authorized
+  by that finalization scope.
+
+---
+
 # AIPC 2.0 Milestone D — C03 continuation
 
 Status: AWAITING_REVIEW

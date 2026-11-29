@@ -329,6 +329,79 @@ def test_runtime_authorization_binds_work_and_rejects_drift(
         assert decision.allowed is allowed
     assert ledger.load().milestone_worker_invocations_consumed == 3
 
+    if not initial_dispatch:
+        return
+    from tests.unit.test_c03_trusted_acceptance_and_dogfooding import _make_valid_gate_decision
+
+    final_sha = result.receipt.candidate_commit_sha
+    ledger.finalize_attempt_budget(
+        reservation_id=reservation.reservation_id, attempt_id=reservation.attempt_id
+    )
+    suspended = queue.defer_task(
+        task.task_id,
+        candidate_sha=final_sha,
+        checkpoint_id="cp-1",
+        evidence_root=str(tmp_path),
+        review_id="pending",
+        reason="test",
+    )
+    binding = _make_valid_gate_decision(task.task_id, final_sha)
+    receipt_file = plan.with_name("review-gate.json")
+    receipt = binding.model_dump(mode="json")
+    for data in (receipt["phase_gate_decision"], receipt["bound_review"]["provenance"]):
+        data.update(project_id=task.project_id, phase_id=task.phase_id)
+    receipt["session_audit"].update(
+        worker_agent_id="worker",
+        reviewer_provider_family="google_antigravity",
+        independence_level="reduced_independence",
+        reduced_independence=True,
+    )
+    good = json.dumps(receipt).encode()
+    receipt_file.write_bytes(good)
+    before_queue, before_ledger = queue.path.read_bytes(), ledger.path.read_bytes()
+    plan.write_text(
+        json.dumps(
+            dict(
+                action="finalize_deferred_review",
+                acceptance_mode="experimental",
+                attempt_id=suspended.attempts[-1].attempt_id,
+                operation_id=reservation.operation_id,
+                reservation_id=reservation.reservation_id,
+                queue_path=str(queue.path),
+                ledger_path=str(ledger.path),
+                queue_sha256=sha256(before_queue).hexdigest(),
+                ledger_sha256=sha256(before_ledger).hexdigest(),
+                gate_receipt_path=str(receipt_file),
+                gate_receipt_sha256=sha256(good).hexdigest(),
+            )
+        ),
+        encoding="utf-8",
+    )
+    raw.update(revision=4, budget_limits={})
+    raw["approved_scope"].update(
+        plan_sha256=sha256(plan.read_bytes()).hexdigest(), baseline_commit_sha=final_sha
+    )
+    signed = json.dumps(sign_approval_record_hmac(raw, key)).encode()
+    ctx.record_path.write_bytes(signed)
+    continuation = ctx.model_copy(
+        update=dict(expected_record_sha256=sha256(signed).hexdigest(), expected_revision=4)
+    )
+    queue = PersistentTaskQueue(
+        queue.path, repair_budget_path=ledger.path, milestone_trust_context=continuation
+    )
+    receipt_file.write_bytes(good + b" ")
+    with pytest.raises(ControllerError, match="receipt digest"):
+        queue.finalize_deferred_review(task.task_id)
+    assert queue.path.read_bytes() == before_queue
+    receipt_file.write_bytes(good)
+    completed = queue.finalize_deferred_review(task.task_id)
+    assert completed.status == QueuedTaskStatus.COMPLETED
+    assert completed.attempts[-1].operation_id == reservation.operation_id
+    persisted = queue.path.read_bytes()
+    assert queue.finalize_deferred_review(task.task_id) == completed
+    assert queue.path.read_bytes() == persisted
+    assert ledger.path.read_bytes() == before_ledger
+
 
 def _issue_d_trust_context(
     tmp_path: Path,
