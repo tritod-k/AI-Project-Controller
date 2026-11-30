@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,7 @@ from aipc.controller.task_queue import (
     PersistentTaskQueue,
     reconcile_queue_and_budget_consistency,
 )
+from aipc.hardening.env_isolation import build_sanitized_child_env
 from aipc.review.governance_policy import PolicyTrustContext
 
 
@@ -848,4 +850,101 @@ def test_admission_replay_rechecks_terminal_receipt_before_either_write(tmp_path
         queue.admit_authenticated_recovery(
             ledger=ledger, authority=auth, policy_trust_context=policy
         )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_failure_finalizer_rejects_conflicting_attempt_source(tmp_path, replay):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    if replay:
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    snap = queue.load()
+    task = snap.tasks[0]
+    attempt = task.attempts[-1].model_copy(update=dict(candidate_sha="b" * 40))
+    queue._replace_task(snap, task.model_copy(update=dict(attempts=(attempt,))))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError, match="binding"):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_native_recovery_admission_rejects_signed_wrong_revision(tmp_path):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy = _recovery(root, queue, ledger, path)
+    raw = json.loads(auth.record_path.read_bytes())
+    raw["revision"] = 2
+    _write(auth.record_path, sign_approval_record_hmac(raw, root.parent / "key"))
+    auth = auth.model_copy(update=dict(expected_record_sha256=_sha(auth.record_path)))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(MilestoneAuthorizationError, match="revision"):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy
+        )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_native_cli_job_cannot_replace_controller_trust_file_and_pin(tmp_path):
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    controller = dict(
+        queue_path=str(queue.path),
+        ledger_path=str(ledger._path),
+        controller_lock_path=str(root.parent / "controller.lock"),
+        recovery_authority=auth.model_dump(mode="json"),
+    )
+    trusted_file = root / "controller-owned-trust.json"
+    trusted_pin = _write(trusted_file, controller)
+    forged_key = root.parent / "forged-key"
+    forged_key.write_bytes(b"b" * 32)
+    forged_record = root / "forged-authority.json"
+    _write(
+        forged_record,
+        sign_approval_record_hmac(json.loads(auth.record_path.read_bytes()), forged_key),
+    )
+    forged_trust = {
+        **controller["recovery_authority"],
+        "record_path": str(forged_record),
+        "hmac_key_path": str(forged_key),
+        "expected_record_sha256": _sha(forged_record),
+    }
+    forged_file = root / "job-owned-trust.json"
+    forged_pin = _write(forged_file, {**controller, "recovery_authority": forged_trust})
+    job_path = root / "forged-job.json"
+    _write(
+        job_path,
+        {
+            **controller,
+            "operation": "finalize_failure",
+            "receipt_path": str(path),
+            "recovery_authority": forged_trust,
+            "recovery_trust_context_path": str(forged_file),
+            "recovery_trust_sha256": forged_pin,
+        },
+    )
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "tools.sanitized_exec",
+            sys.executable,
+            "-B",
+            "-m",
+            "aipc.adapters.subscription_worker",
+            str(job_path),
+            "--recovery-trust-context",
+            str(trusted_file),
+            "--recovery-trust-sha256",
+            trusted_pin,
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        env=build_sanitized_child_env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "independent controller trust" in result.stderr
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before

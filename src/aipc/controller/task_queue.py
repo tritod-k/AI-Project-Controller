@@ -2141,6 +2141,8 @@ class PersistentTaskQueue:
                 or reservation.attempt_id != attempt.attempt_id
                 or reservation.task_id != receipt.task_id
                 or reservation.candidate_sha != receipt.base_commit_sha
+                or attempt.candidate_sha not in (None, receipt.base_commit_sha)
+                or task.last_candidate_sha not in (None, receipt.base_commit_sha)
                 or plan.get("operation_id") != attempt.operation_id
                 or len(set(receipt.inner_reservation_ids)) != receipt.worker_invocations_count
                 or not receipt.inner_reservation_ids
