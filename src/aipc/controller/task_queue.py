@@ -1939,7 +1939,11 @@ class PersistentTaskQueue:
 
     def admit_authenticated_recovery(self, *, ledger, authority, policy_trust_context):
         """Revise one failed contract under HMAC authority, preserving its lineage."""
-        from aipc.controller.milestone_authorization import load_and_verify_milestone_authorization
+        from aipc.adapters.subscription_worker import WorkerAutomationReceipt
+        from aipc.controller.milestone_authorization import (
+            _resolve_trusted_record_path,
+            load_and_verify_milestone_authorization,
+        )
 
         if authority.hmac_key_path is None or authority.approved_plan_path is None:
             raise ControllerError("Recovery admission requires signed plan authority")
@@ -1966,6 +1970,42 @@ class PersistentTaskQueue:
         with _acquire_queue_ledger_lock(self, ledger):
             snap = self.load()
             task = self._get_task(snap, contract.task_id)
+            prior = task.attempts[-1] if task.attempts else None
+            receipt_sha = plan.get("worker_receipt_sha256")
+            if (
+                prior is None
+                or prior.dispatch_stage != "TERMINAL"
+                or prior.completed_at is None
+                or prior.failure_reason != "SCOPE_VIOLATION_BLOCKED"
+                or prior.review_verdict is not None
+                or prior.gate_verdict is not None
+                or not isinstance(receipt_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", receipt_sha) is None
+                or prior.worker_receipt_sha256 != receipt_sha
+                or not prior.worker_receipt_path
+            ):
+                raise ControllerError("Recovery requires an authenticated terminal receipt")
+            try:
+                receipt_path = _resolve_trusted_record_path(
+                    Path(prior.worker_receipt_path),
+                    trusted_external_root=authority.trusted_external_root,
+                    excluded_roots=authority.excluded_roots,
+                )
+                receipt_bytes = receipt_path.read_bytes()
+                receipt = WorkerAutomationReceipt.model_validate_json(receipt_bytes)
+            except (OSError, ValueError) as exc:
+                raise ControllerError(
+                    "Recovery terminal receipt is unavailable or invalid"
+                ) from exc
+            if (
+                hashlib.sha256(receipt_bytes).hexdigest() != receipt_sha
+                or receipt.task_id != task.contract.task_id
+                or receipt.inner_halt_reason != prior.failure_reason
+                or not receipt.forbidden_paths_violated
+                or receipt.base_commit_sha != prior.candidate_sha
+                or receipt.candidate_commit_sha != prior.candidate_sha
+            ):
+                raise ControllerError("Recovery terminal receipt binding mismatch")
             if (
                 task.recovery_authority_sha256 == grant.record_sha256
                 and task.status == QueuedTaskStatus.ELIGIBLE

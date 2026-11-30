@@ -454,7 +454,7 @@ def test_failure_finalizer_resolves_native_crash_escalation(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "tamper", [None, "agent_name", "provider_id", "prompt", "checkout", "startup"]
+    "tamper", [None, "agent_name", "provider_id", "prompt", "checkout", "startup", "provider"]
 )
 def test_native_dispatch_returns_to_existing_worker_after_authenticated_admission(
     tmp_path, monkeypatch, tamper
@@ -556,6 +556,28 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
     )
     controller = json.loads(json.dumps(job))
     controller["controller_lock_path"] = str(root.parent / "controller.lock")
+    if tamper == "provider":
+        (tmp_path / "checkout").mkdir()
+        calls = []
+
+        async def provider_stub(*args):
+            calls.append(args)
+            raise RuntimeError("test provider boundary reached")
+
+        monkeypatch.setattr(
+            worker.AntigravitySubscriptionWorkerAutomation,
+            "_verify_runtime_qualification",
+            lambda self, **kwargs: "approved-model",
+        )
+        with pytest.raises(worker.AgentError, match="Non-retryable"):
+            worker._run_native_recovery_operation(
+                job, controller_context=controller, worker_invoker=provider_stub
+            )
+        assert len(calls) == 1
+        assert calls[0][0].attempt == 2
+        assert queue.load().tasks[0].current_attempt == 2
+        assert ledger.load().milestone_worker_invocations_consumed >= 1
+        return
     if tamper in ("agent_name", "provider_id", "prompt"):
         if tamper == "prompt":
             job["task_request"]["prompt"] = "unapproved task"
@@ -772,5 +794,58 @@ def test_recovery_cli_rejects_job_supplied_controller_trust(tmp_path, substituti
     with pytest.raises(ControllerError, match="controller trust"):
         worker._run_native_recovery_operation(
             job, controller_context=None if substitution == "missing" else controller
+        )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("invalid", ["missing", "malformed", "nonterminal", "receipt_bytes"])
+def test_recovery_admission_requires_real_terminal_receipt(tmp_path, invalid):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    snap = queue.load()
+    task = snap.tasks[0]
+    changes = (
+        dict(worker_receipt_sha256=None if invalid == "missing" else "invalid-digest")
+        if invalid in ("missing", "malformed")
+        else dict(dispatch_stage="DISPATCHED")
+        if invalid == "nonterminal"
+        else {}
+    )
+    attempt = task.attempts[-1].model_copy(update=changes)
+    queue._replace_task(snap, task.model_copy(update=dict(attempts=(attempt,))))
+    auth, policy = _recovery(root, queue, ledger, path)
+    plan = json.loads(auth.approved_plan_path.read_bytes())
+    plan["recovery_admission"]["worker_receipt_sha256"] = attempt.worker_receipt_sha256
+    auth = _authority(
+        root,
+        "recovery",
+        plan,
+        source="b" * 40,
+        limits=json.loads(auth.record_path.read_bytes())["budget_limits"],
+    )
+    policy, _ = _policy(root, "recovery", auth, 1)
+    if invalid == "receipt_bytes":
+        path.write_bytes(path.read_bytes() + b" ")
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError, match="terminal receipt"):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy
+        )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_admission_replay_rechecks_terminal_receipt_before_either_write(tmp_path):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy = _recovery(root, queue, ledger, path)
+    queue.admit_authenticated_recovery(ledger=ledger, authority=auth, policy_trust_context=policy)
+    snap = queue.load()
+    task = snap.tasks[0]
+    invalid = task.attempts[-1].model_copy(update=dict(worker_receipt_sha256=None))
+    queue._replace_task(snap, task.model_copy(update=dict(attempts=(invalid,))))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError, match="terminal receipt"):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy
         )
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
