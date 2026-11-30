@@ -1406,3 +1406,23 @@ def test_rce01_exclusive_creation_fails_closed_on_concurrent_competing_writer(
     with pytest.raises(SubscriptionReviewerGateError, match="Refusing to overwrite"):
         _write_json_exclusive_immutable(direct_target, {"overwrite": "forbidden"})
     assert direct_target.read_text(encoding="utf-8") == sentinel
+
+
+@pytest.mark.parametrize("timeout", [1, 60, 300, 600])
+def test_native_reviewer_accepts_bounded_timeout(tmp_path, timeout):
+    cfg = SubscriptionReviewerGateConfig(
+        candidate_worktree=str(tmp_path / "candidate"),
+        evidence_output_dir=str(tmp_path / "evidence"),
+        timeout_seconds=timeout,
+    )
+    assert cfg.timeout_seconds == timeout
+
+
+@pytest.mark.parametrize("timeout", [0, 601])
+def test_native_reviewer_rejects_timeout_outside_authorized_bound(tmp_path, timeout):
+    with pytest.raises(ValueError):
+        SubscriptionReviewerGateConfig(
+            candidate_worktree=str(tmp_path / "candidate"),
+            evidence_output_dir=str(tmp_path / "evidence"),
+            timeout_seconds=timeout,
+        )
