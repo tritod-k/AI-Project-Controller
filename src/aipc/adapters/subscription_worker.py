@@ -264,6 +264,15 @@ class WorkerInvocationResponse(CanonicalRecord):
     total_tokens: StrictInt | None = None
 
 
+def worker_consumption_provider(provider_id: str) -> Literal["google", "openai"]:
+    """Canonical consumption identity at the subscription adapter boundary."""
+    if provider_id == "gemini-antigravity":
+        return "google"
+    if provider_id == "codex":
+        return "openai"
+    raise ValueError("Unsupported subscription Worker provider identity")
+
+
 class WorkerAutomationReceipt(CanonicalRecord):
     """Immutable, secret-free audit receipt for a Milestone B01 worker execution."""
 
@@ -1840,9 +1849,7 @@ class AntigravitySubscriptionWorkerAutomation:
         started_at = datetime.now(UTC)
         prompt_sha256 = hashlib.sha256(task.prompt.encode("utf-8")).hexdigest()
         prompt_excerpt = task.prompt.strip()[:200]
-        provider_label: Literal["google", "openai"] = (
-            "google" if self._config.provider_id == "gemini-antigravity" else "openai"
-        )
+        provider_label = worker_consumption_provider(self._config.provider_id)
 
         if task.task_id in self._cancelled_task_ids:
             return self._build_outcome(

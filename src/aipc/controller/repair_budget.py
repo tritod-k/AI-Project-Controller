@@ -2467,6 +2467,253 @@ class DurableRepairBudgetLedger:
             write_json_atomic(self._path, updated.model_dump(mode="json"))
             return record
 
+    def validate_consumption_provenance(
+        self, binding, *, recovery=None, source_sha=None, approval_id=None
+    ):
+        """Read-only validation of a signed, immutable original charge graph.
+
+        Later reservations may extend the graph, but cannot replace its original
+        vertices. This bounded recovery ledger has no imported or grant charges.
+        """
+        from aipc.adapters.subscription_worker import worker_consumption_provider
+
+        state = self.load()
+        if not isinstance(binding, dict):
+            raise RepairBudgetError("Recovery requires signed consumption provenance")
+        try:
+            task = binding["task_id"]
+            attempt = binding["attempt"]
+            provider = worker_consumption_provider(attempt["provider"])
+            outer = state.reservations[attempt["reservation_id"]]
+            original = binding["reservations"]
+            if (
+                state.project_id != binding["project_id"]
+                or state.milestone_id != binding["milestone_id"]
+                or set(state.registered_roots) != {task}
+                or state.child_to_root
+                or state.imported_receipts
+                or state.imported_milestone_consumed
+                or state.applied_grants
+                or outer.root_task != task
+                or outer.task_id != task
+                or outer.operation_id != attempt["operation_id"]
+                or outer.attempt_id != attempt["attempt_id"]
+                or outer.attempt != attempt["attempt"]
+                or outer.attempt != 1
+                or outer.bucket != "INITIAL_DISPATCH"
+                or outer.route != "INITIAL_WORKER_DISPATCH"
+                or outer.inner_pass_index != 0
+                or attempt["attempt_id"] != f"att-{outer.attempt:02d}-{task}"
+                or outer.status not in ("RESERVED", "CONSUMED")
+                or len(original) != len(set(original))
+                or outer.reservation_id not in original
+            ):
+                raise RepairBudgetError("Original operation/root binding conflict")
+            for key, expected in original.items():
+                row = state.reservations[key].model_dump(mode="json")
+                if key == outer.reservation_id:
+                    for field in (
+                        "status",
+                        "consumed_at",
+                        "consumed_attempt_id",
+                        "consumed_worker_id",
+                        "consumed_provider",
+                    ):
+                        row.pop(field)
+                if row != expected:
+                    raise RepairBudgetError("Original reservation provenance conflict")
+            invocations = [
+                r
+                for r in state.reservations.values()
+                if r.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION") and r.status != "RELEASED"
+            ]
+            originals = [r for r in invocations if r.attempt == outer.attempt]
+            if set(original) != {
+                r.reservation_id
+                for r in state.reservations.values()
+                if r.attempt == outer.attempt and r.status != "RELEASED"
+            } or sorted(r.inner_pass_index for r in originals) != list(range(len(originals))):
+                raise RepairBudgetError("Original invocation set/pass identity conflict")
+            identities = set()
+            for key, row in state.reservations.items():
+                if (
+                    key != row.reservation_id
+                    or row.task_id != task
+                    or row.root_task != task
+                    or row.milestone_id != state.milestone_id
+                    or state.event_to_reservation.get(row.event_id) != key
+                    or row.funding_source != "BASE"
+                    or (
+                        row.status in ("RESERVED", "RELEASED")
+                        and any(
+                            v is not None
+                            for v in (
+                                row.consumed_at,
+                                row.consumed_attempt_id,
+                                row.consumed_worker_id,
+                                row.consumed_provider,
+                            )
+                        )
+                    )
+                ):
+                    raise RepairBudgetError("Reservation map/lineage conflict")
+            if len(state.event_to_reservation) != len(state.reservations):
+                raise RepairBudgetError("Reservation event map is not bijective")
+            for row in invocations:
+                identity = row.attempt, row.inner_pass_index
+                if identity in identities:
+                    raise RepairBudgetError("Duplicate charged invocation")
+                identities.add(identity)
+                if row.attempt == outer.attempt:
+                    if (
+                        row.status != "CONSUMED"
+                        or row.operation_id is not None
+                        or row.attempt_id is not None
+                        or not row.dispatch_claim_id
+                        or row.candidate_sha != outer.candidate_sha
+                        or row.approval_id != outer.approval_id
+                        or row.policy_sha256 != outer.policy_sha256
+                        or row.target_paths != outer.target_paths
+                        or row.consumed_at is None
+                        or row.consumed_at < row.created_at
+                        or row.consumed_worker_id != attempt["worker_id"]
+                        or row.consumed_provider != provider
+                        or row.consumed_attempt_id
+                        != f"att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                        or row.bucket
+                        != (
+                            "INITIAL_INVOCATION"
+                            if row.inner_pass_index == 0
+                            else "INNER_CORRECTION"
+                        )
+                        or row.route
+                        != (
+                            "INITIAL_WORKER_DISPATCH"
+                            if row.inner_pass_index == 0
+                            else "INNER_SELF_CORRECTION"
+                        )
+                        or row.review_id
+                        != f"cisl-att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                    ):
+                        raise RepairBudgetError("Consumed invocation identity conflict")
+            if outer.status == "CONSUMED" and (
+                outer.consumed_attempt_id != attempt["attempt_id"]
+                or outer.consumed_worker_id != attempt["worker_id"]
+                or outer.consumed_provider != attempt["provider"]
+                or outer.consumed_at is None
+                or outer.consumed_at < outer.created_at
+            ):
+                raise RepairBudgetError("Consumed outer operation identity conflict")
+            completion = binding.get("outer_completion")
+            if completion is not None and (
+                outer.status != "CONSUMED"
+                or any(outer.model_dump(mode="json")[k] != v for k, v in completion.items())
+            ):
+                raise RepairBudgetError("Original terminal consumption was changed")
+            if recovery is not None:
+                later = [
+                    r
+                    for r in state.reservations.values()
+                    if r.attempt != outer.attempt and r.status != "RELEASED"
+                ]
+                dispatch = recovery.get("dispatch_binding", {})
+                later_provider = (
+                    worker_consumption_provider(dispatch["provider_id"]) if later else None
+                )
+                passes = sorted(
+                    r.inner_pass_index
+                    for r in later
+                    if r.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                )
+                if passes != list(range(len(passes))) or (
+                    later and sum(r.bucket == "OUTER_REPAIR" for r in later) != 1
+                ):
+                    raise RepairBudgetError("Later recovery invocation set is incomplete")
+                for row in later:
+                    invocation = row.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                    expected_attempt = (
+                        f"att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                        if invocation
+                        else f"att-{row.attempt:02d}-{task}"
+                    )
+                    if (
+                        row.attempt != outer.attempt + 1
+                        or row.candidate_sha != source_sha
+                        or row.approval_id != approval_id
+                        or row.policy_sha256 != recovery["policy_sha256"]
+                        or set(row.target_paths or ()) != set(recovery["contract"]["in_scope"])
+                        or (
+                            invocation
+                            and (
+                                row.inner_pass_index > 1
+                                or row.operation_id is not None
+                                or row.attempt_id is not None
+                                or not row.dispatch_claim_id
+                                or row.bucket
+                                != (
+                                    "INITIAL_INVOCATION"
+                                    if row.inner_pass_index == 0
+                                    else "INNER_CORRECTION"
+                                )
+                                or row.route
+                                != (
+                                    "INITIAL_WORKER_DISPATCH"
+                                    if row.inner_pass_index == 0
+                                    else "INNER_SELF_CORRECTION"
+                                )
+                                or row.review_id
+                                != f"cisl-att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                            )
+                        )
+                        or (
+                            not invocation
+                            and (
+                                row.bucket != "OUTER_REPAIR"
+                                or row.operation_id != recovery["dispatch_operation_id"]
+                                or row.attempt_id != expected_attempt
+                                or row.route != "VERIFICATION_FAILURE"
+                            )
+                        )
+                        or (
+                            row.status == "CONSUMED"
+                            and (
+                                row.consumed_attempt_id != expected_attempt
+                                or row.consumed_worker_id != dispatch["worker_id"]
+                                or row.consumed_provider
+                                != (later_provider if invocation else dispatch["provider_id"])
+                                or row.consumed_at is None
+                                or row.consumed_at < row.created_at
+                            )
+                        )
+                    ):
+                        raise RepairBudgetError("Later recovery consumption binding conflict")
+            counter = state.registered_roots[task]
+            repairs = sum(
+                r.bucket == "OUTER_REPAIR" and r.status != "RELEASED"
+                for r in state.reservations.values()
+            )
+            expected_inner = {
+                str(r.attempt): sum(
+                    s.attempt == r.attempt and s.inner_pass_index > 0 for s in invocations
+                )
+                for r in invocations
+            }
+            if (
+                len(invocations) != counter.worker_invocations_consumed
+                or len(invocations) != state.milestone_worker_invocations_consumed
+                or len(invocations) != state.global_worker_invocations_consumed
+                or len(invocations) > state.milestone_worker_invocations_limit
+                or len(invocations) > state.global_worker_invocations_limit
+                or len(invocations) > counter.worker_invocations_limit
+                or repairs != counter.consumed
+                or repairs != state.milestone_consumed
+                or counter.inner_corrections_by_attempt != expected_inner
+            ):
+                raise RepairBudgetError("Cumulative invocation accounting conflict")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RepairBudgetError("Invalid consumption provenance binding") from exc
+        return state
+
     def adopt_recovery_authority(self, *, task_id, authority, policy_trust_context):
         """Adopt one signed recovery revision without replacing history or counters."""
         from aipc.controller.milestone_authorization import load_and_verify_milestone_authorization
@@ -2501,8 +2748,27 @@ class DurableRepairBudgetLedger:
             previous_ledger_sha256=plan["previous_ledger_sha256"],
             recovery_authority_sha256=grant.record_sha256,
         )
+        binding = plan.get("consumption_provenance")
+        if (
+            not isinstance(binding, dict)
+            or binding.get("task_id") != task_id
+            or binding.get("project_id") != grant.project_id
+            or binding.get("milestone_id") != grant.milestone_id
+            or binding.get("contract") != plan.get("previous_contract")
+            or binding.get("contract_history") != plan.get("previous_contract_history")
+            or binding.get("authority_history") != plan.get("previous_authority_history")
+            or binding.get("approval_id") != plan.get("previous_approval_id")
+            or binding.get("policy_id") != plan.get("previous_policy_id")
+            or binding.get("policy_sha256") != plan.get("previous_policy_sha256")
+        ):
+            raise RepairBudgetError("Recovery original authority/contract binding conflict")
         with _acquire_ledger_lock(self._path):
-            state = self.load()
+            state = self.validate_consumption_provenance(
+                plan.get("consumption_provenance"),
+                recovery=plan,
+                source_sha=grant.record.approved_scope.baseline_commit_sha,
+                approval_id=grant.approval_id,
+            )
             if (
                 state.authority_history
                 and state.authority_history[-1].get("recovery_authority_sha256")

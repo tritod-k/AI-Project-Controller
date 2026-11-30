@@ -21,6 +21,7 @@ from aipc.controller.milestone_authorization import (
 )
 from aipc.controller.repair_budget import (
     DurableRepairBudgetLedger,
+    RepairBudgetError,
     _compute_ledger_state_digest,
     load_policy_trust_context,
 )
@@ -40,6 +41,46 @@ def _write(path, value):
 
 def _sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("stage", ["finalize", "terminal_replay", "admit", "admission_replay"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("consumed_provider", "openai"),
+        ("consumed_attempt_id", "att-01-pass-01"),
+        ("operation_id", "substituted"),
+        ("policy_sha256", "b" * 64),
+        ("consumed_worker_id", "other-worker"),
+        ("candidate_sha", "b" * 40),
+        ("root_task", "other-root"),
+        ("approval_id", "other-authority"),
+    ],
+)
+def test_consumption_conflicts_reject_before_either_write(tmp_path, stage, field, value):
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    if stage != "finalize":
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    if stage in ("admit", "admission_replay"):
+        auth, trust = _recovery(root, queue, ledger, path)
+        if stage == "admission_replay":
+            queue.admit_authenticated_recovery(
+                ledger=ledger, authority=auth, policy_trust_context=trust
+            )
+    raw = json.loads(ledger._path.read_bytes())
+    inv = next(r for r in raw["reservations"].values() if r["bucket"] == "INITIAL_INVOCATION")
+    inv[field] = value
+    raw["state_digest"] = _compute_ledger_state_digest(raw)
+    _write(ledger._path, raw)
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises((ControllerError, RepairBudgetError, ValueError)):
+        if stage in ("admit", "admission_replay"):
+            queue.admit_authenticated_recovery(
+                ledger=ledger, authority=auth, policy_trust_context=trust
+            )
+        else:
+            queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
 
 
 def _authority(root, name, plan, *, source="a" * 40, limits=None):
@@ -208,6 +249,9 @@ def _failed(tmp_path, aggregate=3):
         "finalize",
         dict(
             terminal_finalization=dict(
+                consumption_provenance=queue.capture_consumption_provenance(
+                    ledger=ledger, task_id="task"
+                ),
                 task_id="task",
                 operation_id="initial",
                 receipt_path=str(path),
@@ -305,6 +349,9 @@ def _recovery(root, queue, ledger, path, aggregate=3, consumed=1):
     )
     plan = dict(
         recovery_admission=dict(
+            consumption_provenance=queue.capture_consumption_provenance(
+                ledger=ledger, task_id="task"
+            ),
             task_id="task",
             previous_approval_id="original",
             previous_queue_sha256=_sha(queue.path),
@@ -715,28 +762,7 @@ def test_authority_limit_read_race_cannot_authorize_failure_finalization(tmp_pat
 def test_bounded_recovery_rejects_higher_existing_and_signed_aggregate(tmp_path):
     root, queue, ledger, path, final_auth = _failed(tmp_path, aggregate=4)
     queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
-    trust = queue.policy_trust_context
-    policy = load_policy_trust_context(trust)
-    inv = ledger.reserve_worker_invocation(
-        loaded_policy=policy,
-        trust_context=trust,
-        event_id="prior-correction",
-        task_id="task",
-        outer_attempt=1,
-        inner_pass_index=1,
-        candidate_sha="a" * 40,
-        target_paths=("src/native.py",),
-    ).reservation
-    ledger.consume_worker_invocation(
-        reservation_id=inv.reservation_id,
-        dispatch_claim_id=inv.dispatch_claim_id,
-        attempt_id="att-01-pass-01",
-        worker_id="worker",
-        provider="google",
-        loaded_policy=policy,
-        trust_context=trust,
-    )
-    auth, policy_trust = _recovery(root, queue, ledger, path, aggregate=4, consumed=2)
+    auth, policy_trust = _recovery(root, queue, ledger, path, aggregate=4, consumed=1)
     before = queue.path.read_bytes(), ledger._path.read_bytes()
     from aipc.controller.repair_budget import RepairBudgetError
 
@@ -771,7 +797,7 @@ def test_receipt_must_account_for_every_charged_invocation_in_attempt(tmp_path):
         trust_context=trust,
     )
     before = queue.path.read_bytes(), ledger._path.read_bytes()
-    with pytest.raises(ControllerError, match="invocation"):
+    with pytest.raises(ControllerError, match="invocation|consumption"):
         queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
 
@@ -835,7 +861,7 @@ def test_recovery_admission_requires_real_terminal_receipt(tmp_path, invalid):
     if invalid == "receipt_bytes":
         path.write_bytes(path.read_bytes() + b" ")
     before = queue.path.read_bytes(), ledger._path.read_bytes()
-    with pytest.raises(ControllerError, match="terminal receipt"):
+    with pytest.raises(ControllerError, match="terminal receipt|consumption provenance"):
         queue.admit_authenticated_recovery(
             ledger=ledger, authority=auth, policy_trust_context=policy
         )
@@ -852,10 +878,29 @@ def test_admission_replay_rechecks_terminal_receipt_before_either_write(tmp_path
     invalid = task.attempts[-1].model_copy(update=dict(worker_receipt_sha256=None))
     queue._replace_task(snap, task.model_copy(update=dict(attempts=(invalid,))))
     before = queue.path.read_bytes(), ledger._path.read_bytes()
-    with pytest.raises(ControllerError, match="terminal receipt"):
+    with pytest.raises(ControllerError, match="terminal receipt|consumption provenance"):
         queue.admit_authenticated_recovery(
             ledger=ledger, authority=auth, policy_trust_context=policy
         )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_signed_duplicate_receipt_invocations_are_rejected_before_write(tmp_path):
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    receipt = json.loads(path.read_bytes())
+    receipt["inner_reservation_ids"] *= 2
+    _write(path, receipt)
+    plan = json.loads(auth.approved_plan_path.read_bytes())
+    plan["terminal_finalization"]["receipt_sha256"] = _sha(path)
+    auth = _authority(
+        root,
+        "duplicate-receipt",
+        plan,
+        limits=dict(aggregate_worker_invocations=3, terminal_worker_finalizations=1),
+    )
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
 
 
@@ -1093,4 +1138,148 @@ def test_admission_replay_preserves_complete_histories_and_bytes(tmp_path):
         )
         == first
     )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("stage", ["finalize", "terminal_replay", "admit", "admission_replay"])
+@pytest.mark.parametrize(
+    "mutation", ["missing", "substituted", "duplicate", "outer", "extra_outer", "history"]
+)
+def test_original_charge_graph_is_immutable(tmp_path, stage, mutation):
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    if stage != "finalize":
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    if stage in ("admit", "admission_replay"):
+        auth, trust = _recovery(root, queue, ledger, path)
+        if stage == "admission_replay":
+            queue.admit_authenticated_recovery(
+                ledger=ledger, authority=auth, policy_trust_context=trust
+            )
+    raw = json.loads(ledger._path.read_bytes())
+    key = next(k for k, r in raw["reservations"].items() if r["bucket"] == "INITIAL_INVOCATION")
+    if mutation in ("missing", "substituted"):
+        row = raw["reservations"].pop(key)
+        raw["event_to_reservation"].pop(row["event_id"])
+        if mutation == "substituted":
+            row["reservation_id"] = "replacement"
+            raw["reservations"]["replacement"] = row
+            raw["event_to_reservation"][row["event_id"]] = "replacement"
+    elif mutation == "duplicate":
+        row = dict(raw["reservations"][key], reservation_id="duplicate", event_id="duplicate")
+        raw["reservations"]["duplicate"] = row
+        raw["event_to_reservation"]["duplicate"] = "duplicate"
+    elif mutation == "outer":
+        outer = next(r for r in raw["reservations"].values() if r["bucket"] == "INITIAL_DISPATCH")
+        outer["operation_id"] = "substituted"
+    elif mutation == "extra_outer":
+        outer = next(r for r in raw["reservations"].values() if r["bucket"] == "INITIAL_DISPATCH")
+        row = dict(
+            outer, reservation_id="extra-outer", event_id="extra-outer", operation_id="extra"
+        )
+        raw["reservations"]["extra-outer"] = row
+        raw["event_to_reservation"]["extra-outer"] = "extra-outer"
+    else:
+        raw["authority_history"] = [dict(approval_id="fabricated-history")]
+    raw["state_digest"] = _compute_ledger_state_digest(raw)
+    _write(ledger._path, raw)
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises((ControllerError, RepairBudgetError, ValueError)):
+        if stage in ("admit", "admission_replay"):
+            queue.admit_authenticated_recovery(
+                ledger=ledger, authority=auth, policy_trust_context=trust
+            )
+        else:
+            queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("conflict", [None, "provider", "pass", "operation", "queue_worker"])
+def test_admission_replay_accepts_later_authorized_consumption_within_original_ceiling(
+    tmp_path, conflict
+):
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    auth, trust = _recovery(root, queue, ledger, path)
+    plan = json.loads(auth.approved_plan_path.read_bytes())
+    plan["recovery_admission"].update(
+        dispatch_operation_id="recovery-operation",
+        dispatch_binding=dict(worker_id="worker", provider_id="gemini-antigravity"),
+    )
+    auth = _authority(
+        root,
+        "recovery",
+        plan,
+        source="b" * 40,
+        limits=json.loads(auth.record_path.read_bytes())["budget_limits"],
+    )
+    trust, policy = _policy(root, "recovery", auth, 1)
+    queue.admit_authenticated_recovery(ledger=ledger, authority=auth, policy_trust_context=trust)
+    queue = PersistentTaskQueue(
+        queue.path,
+        repair_budget_path=ledger._path,
+        policy_trust_context=trust,
+        milestone_trust_context=auth,
+    )
+    queue.reserve_and_begin_dispatch(
+        "task",
+        ledger=ledger,
+        worker_id="worker",
+        provider="gemini-antigravity",
+        operation_id="recovery-operation",
+        candidate_sha="b" * 40,
+        route="VERIFICATION_FAILURE",
+        target_paths=("src/native.py",),
+    )
+    for index in (0, 1):
+        row = ledger.reserve_worker_invocation(
+            loaded_policy=policy,
+            trust_context=trust,
+            event_id=f"later-{index}",
+            task_id="task",
+            outer_attempt=2,
+            inner_pass_index=index,
+            candidate_sha="b" * 40,
+            target_paths=("src/native.py",),
+        ).reservation
+        ledger.consume_worker_invocation(
+            reservation_id=row.reservation_id,
+            dispatch_claim_id=row.dispatch_claim_id,
+            attempt_id=f"att-02-pass-{index:02d}",
+            worker_id="worker",
+            provider="google",
+            loaded_policy=policy,
+            trust_context=trust,
+        )
+    if conflict is not None:
+        if conflict == "queue_worker":
+            snap = queue.load()
+            task = snap.tasks[0]
+            changed = task.attempts[-1].model_copy(update=dict(worker_id="wrong-worker"))
+            queue._replace_task(
+                snap, task.model_copy(update=dict(attempts=(task.attempts[0], changed)))
+            )
+        else:
+            raw = json.loads(ledger._path.read_bytes())
+            entry = raw["reservations"][row.reservation_id]
+            field = {
+                "provider": "consumed_provider",
+                "pass": "consumed_attempt_id",
+                "operation": "operation_id",
+            }[conflict]
+            entry[field] = "wrong-identity"
+            raw["state_digest"] = _compute_ledger_state_digest(raw)
+            _write(ledger._path, raw)
+        before = queue.path.read_bytes(), ledger._path.read_bytes()
+        with pytest.raises((ControllerError, RepairBudgetError)):
+            queue.admit_authenticated_recovery(
+                ledger=ledger, authority=auth, policy_trust_context=trust
+            )
+        assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+        return
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    result = queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=trust
+    )
+    assert result.status == "RUNNING" and result.current_attempt == 2
+    assert ledger.load().milestone_worker_invocations_consumed == 3
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before

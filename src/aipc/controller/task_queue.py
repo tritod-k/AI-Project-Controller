@@ -1937,6 +1937,132 @@ class PersistentTaskQueue:
             self._replace_task(snap, updated_target)
             return updated_target
 
+    def capture_consumption_provenance(self, *, ledger, task_id):
+        """Return read-only original bindings for a Controller-authenticated plan."""
+        snap = self.load()
+        task = self._get_task(snap, task_id)
+        state = ledger.load()
+        attempt = task.attempts[-1]
+        fields = (
+            "attempt",
+            "attempt_id",
+            "operation_id",
+            "reservation_id",
+            "worker_id",
+            "provider",
+            "started_at",
+        )
+        rows = {}
+        for key, row in state.reservations.items():
+            if row.task_id == task_id and row.attempt == attempt.attempt:
+                value = row.model_dump(mode="json")
+                if key == attempt.reservation_id:
+                    for field in (
+                        "status",
+                        "consumed_at",
+                        "consumed_attempt_id",
+                        "consumed_worker_id",
+                        "consumed_provider",
+                    ):
+                        value.pop(field)
+                elif row.bucket not in ("INITIAL_INVOCATION", "INNER_CORRECTION"):
+                    continue
+                elif row.status == "RELEASED":
+                    continue
+                rows[key] = value
+        authority_path = Path(task.contract.approval_evidence_path)
+        outer = state.reservations[attempt.reservation_id]
+        binding = dict(
+            project_id=snap.project_id,
+            milestone_id=snap.milestone_id,
+            task_id=task_id,
+            attempt={k: attempt.model_dump(mode="json")[k] for k in fields},
+            terminal_attempt=(
+                attempt.model_dump(mode="json") if attempt.dispatch_stage == "TERMINAL" else None
+            ),
+            contract=task.contract.model_dump(mode="json"),
+            contract_history=[c.model_dump(mode="json") for c in task.contract_history],
+            authority_history=list(state.authority_history),
+            original_authority_sha256=hashlib.sha256(authority_path.read_bytes()).hexdigest(),
+            approval_id=state.approval_id,
+            policy_id=state.policy_id,
+            policy_sha256=state.policy_sha256,
+            reservations=rows,
+            outer_completion=(
+                dict(
+                    consumed_at=outer.model_dump(mode="json")["consumed_at"],
+                    consumed_attempt_id=outer.consumed_attempt_id,
+                    consumed_worker_id=outer.consumed_worker_id,
+                    consumed_provider=outer.consumed_provider,
+                )
+                if outer.status == "CONSUMED"
+                else None
+            ),
+        )
+        self._validate_consumption_provenance(ledger, snap, task, binding)
+        return binding
+
+    def _validate_consumption_provenance(self, ledger, snap, task, binding, authority=None):
+        from aipc.controller.milestone_authorization import (
+            _matches_prefix,
+            verify_approval_record_hmac,
+        )
+        from aipc.controller.repair_budget import RepairBudgetError
+
+        try:
+            state = ledger.validate_consumption_provenance(binding)
+            identity = binding["attempt"]
+            prior = task.attempts[identity["attempt"] - 1]
+            contract = ApprovedTaskContract.model_validate(binding["contract"])
+            row = state.reservations[identity["reservation_id"]]
+            original_bytes = Path(contract.approval_evidence_path).read_bytes()
+            original = json.loads(original_bytes)
+            if authority is not None:
+                verify_approval_record_hmac(
+                    original,
+                    authority.hmac_key_path,
+                    forbidden_roots=authority.excluded_roots,
+                    now=prior.started_at,
+                )
+            if (
+                snap.project_id != binding["project_id"]
+                or snap.milestone_id != binding["milestone_id"]
+                or task.contract.task_id != binding["task_id"]
+                or any(prior.model_dump(mode="json")[k] != v for k, v in identity.items())
+                or contract.task_id != binding["task_id"]
+                or contract.milestone_id != snap.milestone_id
+                or contract.approval_id != binding["approval_id"]
+                or row.approval_id != binding["approval_id"]
+                or row.policy_sha256 != binding["policy_sha256"]
+                or original["approval_id"] != binding["approval_id"]
+                or original["project_id"] != snap.project_id
+                or original["milestone_id"] != snap.milestone_id
+                or original["decision"] != "APPROVED"
+                or datetime.fromisoformat(original["issued_at"].replace("Z", "+00:00"))
+                > prior.started_at
+                or contract.task_id not in original["approved_scope"]["task_ids"]
+                or contract.phase_id not in original["approved_scope"]["workstreams"]
+                or any(
+                    not any(
+                        _matches_prefix(p, allowed)
+                        for allowed in original["approved_scope"]["allowed_path_prefixes"]
+                    )
+                    for p in contract.in_scope
+                )
+                or row.candidate_sha != original["approved_scope"]["baseline_commit_sha"]
+                or (
+                    binding.get("terminal_attempt") is not None
+                    and prior.model_dump(mode="json") != binding["terminal_attempt"]
+                )
+                or set(row.target_paths or ()) != set(contract.in_scope)
+                or hashlib.sha256(original_bytes).hexdigest()
+                != binding["original_authority_sha256"]
+            ):
+                raise ControllerError("Queue/original consumption provenance conflict")
+            return prior
+        except (RepairBudgetError, KeyError, TypeError, ValueError, IndexError, OSError) as exc:
+            raise ControllerError("Invalid original consumption provenance") from exc
+
     def admit_authenticated_recovery(self, *, ledger, authority, policy_trust_context):
         """Revise one failed contract under HMAC authority, preserving its lineage."""
         from aipc.adapters.subscription_worker import WorkerAutomationReceipt
@@ -1976,14 +2102,20 @@ class PersistentTaskQueue:
         with _acquire_queue_ledger_lock(self, ledger):
             snap = self.load()
             task = self._get_task(snap, contract.task_id)
-            prior = task.attempts[-1] if task.attempts else None
+            binding = plan.get("consumption_provenance")
+            prior = self._validate_consumption_provenance(ledger, snap, task, binding, authority)
             receipt_sha = plan.get("worker_receipt_sha256")
             if (
                 prior is None
                 or prior.dispatch_stage != "TERMINAL"
                 or prior.completed_at is None
                 or prior.completed_at < prior.started_at
-                or prior.attempt != task.current_attempt
+                or binding["contract"] != plan["previous_contract"]
+                or binding["contract_history"] != plan["previous_contract_history"]
+                or binding["authority_history"] != plan["previous_authority_history"]
+                or binding["approval_id"] != plan["previous_approval_id"]
+                or binding["policy_id"] != plan["previous_policy_id"]
+                or binding["policy_sha256"] != plan["previous_policy_sha256"]
                 or prior.failure_reason != "SCOPE_VIOLATION_BLOCKED"
                 or prior.review_id is not None
                 or prior.review_verdict is not None
@@ -2014,6 +2146,11 @@ class PersistentTaskQueue:
                 or not receipt.forbidden_paths_violated
                 or receipt.base_commit_sha != prior.candidate_sha
                 or receipt.candidate_commit_sha != prior.candidate_sha
+                or len(receipt.inner_reservation_ids) != receipt.worker_invocations_count
+                or set(receipt.inner_reservation_ids)
+                != set(binding["reservations"]) - {prior.reservation_id}
+                or len(set(receipt.inner_reservation_ids)) != receipt.worker_invocations_count
+                or receipt.inner_passes_attempted != receipt.worker_invocations_count - 1
             ):
                 raise ControllerError("Recovery terminal receipt binding mismatch")
             if (
@@ -2023,21 +2160,31 @@ class PersistentTaskQueue:
                 or task.reconciliation_required
             ):
                 raise ControllerError("Recovery requires native quiescent reconciliation")
-            if (
-                task.recovery_authority_sha256 == grant.record_sha256
-                and task.status == QueuedTaskStatus.ELIGIBLE
-                and task.contract == contract
-            ):
+            if task.recovery_authority_sha256 == grant.record_sha256 and task.contract == contract:
                 if (
                     task.contract_history != (*previous_history, previous_contract)
                     or snap.approval_id != grant.approval_id
                     or Path(snap.approval_evidence_path).resolve()
                     != authority.record_path.resolve()
-                    or task.blocker_reason is not None
-                    or task.active_attempt_id is not None
-                    or contract.max_attempts != task.current_attempt + 1
+                    or contract.max_attempts != prior.attempt + 1
+                    or task.current_attempt > contract.max_attempts
                 ):
                     raise ControllerError("Recovery replay history/authority mismatch")
+                for later in task.attempts[prior.attempt :]:
+                    row = ledger.load().reservations.get(later.reservation_id or "")
+                    dispatch = plan.get("dispatch_binding", {})
+                    if (
+                        row is None
+                        or row.operation_id != later.operation_id
+                        or row.attempt_id != later.attempt_id
+                        or row.attempt != later.attempt
+                        or later.worker_id != dispatch.get("worker_id")
+                        or later.provider != dispatch.get("provider_id")
+                        or later.candidate_sha
+                        not in (None, grant.record.approved_scope.baseline_commit_sha)
+                        or task.operation_id != later.operation_id
+                    ):
+                        raise ControllerError("Recovery replay later attempt binding conflict")
                 ledger.adopt_recovery_authority(
                     task_id=contract.task_id,
                     authority=authority,
@@ -2157,7 +2304,19 @@ class PersistentTaskQueue:
             ):
                 raise ControllerError("Terminal failure receipt authority/binding mismatch")
             attempt = task.attempts[-1]
+            binding = plan.get("consumption_provenance")
+            self._validate_consumption_provenance(ledger, snap, task, binding, authority)
             state = ledger.load()
+            if (
+                binding["contract"] != task.contract.model_dump(mode="json")
+                or binding["contract_history"]
+                != [c.model_dump(mode="json") for c in task.contract_history]
+                or binding["authority_history"] != list(state.authority_history)
+                or binding["approval_id"] != state.approval_id
+                or binding["policy_id"] != state.policy_id
+                or binding["policy_sha256"] != state.policy_sha256
+            ):
+                raise ControllerError("Terminal original authority/contract history conflict")
             reservation = state.reservations.get(attempt.reservation_id or "")
             if (
                 state.project_id != snap.project_id
@@ -2175,6 +2334,7 @@ class PersistentTaskQueue:
                 or task.operation_id != attempt.operation_id
                 or receipt.provider_id != attempt.provider
                 or plan.get("operation_id") != attempt.operation_id
+                or len(receipt.inner_reservation_ids) != receipt.worker_invocations_count
                 or len(set(receipt.inner_reservation_ids)) != receipt.worker_invocations_count
                 or not receipt.inner_reservation_ids
             ):
@@ -2250,6 +2410,7 @@ class PersistentTaskQueue:
                     or any(getattr(task, key) != value for key, value in expected_task.items())
                     or attempt.completed_at is None
                     or attempt.completed_at < attempt.started_at
+                    or attempt.completed_at != reservation.consumed_at
                     or reservation.status != "CONSUMED"
                 ):
                     raise ControllerError("Terminal failure replay mismatch")
@@ -2270,7 +2431,7 @@ class PersistentTaskQueue:
                 raise ControllerError(
                     "Unrelated reconciliation blockers require separate authority"
                 )
-            ledger.finalize_attempt_budget(
+            consumed = ledger.finalize_attempt_budget(
                 operation_id=attempt.operation_id,
                 reservation_id=attempt.reservation_id,
                 attempt_id=attempt.attempt_id,
@@ -2282,7 +2443,7 @@ class PersistentTaskQueue:
                     dispatch_stage="TERMINAL",
                     candidate_sha=receipt.candidate_commit_sha,
                     evidence_root=str(path.parent),
-                    completed_at=self._clock(),
+                    completed_at=consumed.consumed_at,
                     worker_receipt_sha256=receipt_sha,
                     worker_receipt_path=str(path),
                     failure_reason=receipt.inner_halt_reason,
