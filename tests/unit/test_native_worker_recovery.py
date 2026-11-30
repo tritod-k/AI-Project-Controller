@@ -438,7 +438,9 @@ def test_native_receipt_only_cli_never_qualifies_or_invokes_worker(tmp_path, mon
         "qualify_antigravity_subscription_runtime",
         lambda: (_ for _ in ()).throw(AssertionError("Must not qualify or invoke a Worker")),
     )
-    assert worker.run_cli_worker_job(job_path) == 0
+    controller = json.loads(job_path.read_bytes())
+    controller["controller_lock_path"] = str(root.parent / "controller.lock")
+    assert worker.run_cli_worker_job(job_path, recovery_controller_context=controller) == 0
     assert queue.load().tasks[0].status == "BLOCKED"
 
 
@@ -551,6 +553,8 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
     monkeypatch.setattr(
         worker, "select_preferred_worker_model", lambda _, preferred_model: preferred_model
     )
+    controller = json.loads(json.dumps(job))
+    controller["controller_lock_path"] = str(root.parent / "controller.lock")
     if tamper in ("agent_name", "provider_id", "prompt"):
         if tamper == "prompt":
             job["task_request"]["prompt"] = "unapproved task"
@@ -560,7 +564,7 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
         job_path = root / "invalid-dispatch.json"
         _write(job_path, job)
         with pytest.raises(ControllerError, match="dispatch binding"):
-            worker.run_cli_worker_job(job_path)
+            worker.run_cli_worker_job(job_path, recovery_controller_context=controller)
         assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
         return
     if tamper == "checkout":
@@ -589,7 +593,7 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
         )
         before = queue.path.read_bytes(), ledger._path.read_bytes()
         with pytest.raises(ControllerError, match="checkout changed"):
-            worker._run_native_recovery_operation(job)
+            worker._run_native_recovery_operation(job, controller_context=controller)
         assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
         return
     if tamper == "startup":
@@ -599,7 +603,7 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
 
         monkeypatch.setattr(worker, "run_cli_worker_job", denied)
         with pytest.raises(ControllerError, match="startup binding rejected"):
-            worker._run_native_recovery_operation(job)
+            worker._run_native_recovery_operation(job, controller_context=controller)
         assert queue.load().reconciliation_required
         assert queue.load().tasks[0].status == "RECONCILIATION_REQUIRED"
         assert ledger.load().milestone_worker_invocations_consumed == 1
@@ -609,7 +613,7 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
     monkeypatch.setattr(
         worker, "run_cli_worker_job", lambda *args, **kwargs: returned.append(kwargs) or 0
     )
-    assert worker._run_native_recovery_operation(job) == 0
+    assert worker._run_native_recovery_operation(job, controller_context=controller) == 0
     assert returned[0]["_job_data"]["worker_config"] == config
     assert returned[0]["_job_data"]["preferred_model"] == config["model_requested"]
     assert "queue_path" not in returned[0]["_job_data"]
@@ -708,4 +712,34 @@ def test_receipt_must_account_for_every_charged_invocation_in_attempt(tmp_path):
     before = queue.path.read_bytes(), ledger._path.read_bytes()
     with pytest.raises(ControllerError, match="invocation"):
         queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("substitution", ["authority", "policy", "queue", "missing"])
+def test_recovery_cli_rejects_job_supplied_controller_trust(tmp_path, substitution):
+    import aipc.adapters.subscription_worker as worker
+
+    root, queue, ledger, path, auth = _failed(tmp_path)
+    job = dict(
+        operation="finalize_failure",
+        queue_path=str(queue.path),
+        ledger_path=str(ledger._path),
+        receipt_path=str(path),
+        recovery_authority=auth.model_dump(mode="json"),
+    )
+    controller = json.loads(json.dumps(job))
+    controller["controller_lock_path"] = str(root.parent / "controller.lock")
+    if substitution == "authority":
+        alternate = root.parent / "substituted-key"
+        alternate.write_bytes((root.parent / "key").read_bytes())
+        job["recovery_authority"]["hmac_key_path"] = str(alternate)
+    elif substitution == "policy":
+        job["recovery_policy_trust_context"] = dict(policy_path=str(root / "forged"))
+    elif substitution == "queue":
+        job["queue_path"] = str(root / "other-queue.json")
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError, match="controller trust"):
+        worker._run_native_recovery_operation(
+            job, controller_context=None if substitution == "missing" else controller
+        )
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before

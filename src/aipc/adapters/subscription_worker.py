@@ -3092,7 +3092,7 @@ def _agent_result_matches_worker_output(
 
 
 def _run_native_recovery_operation(
-    job: dict[str, Any], *, qualification_report=None, worker_invoker=None
+    job: dict[str, Any], *, controller_context=None, qualification_report=None, worker_invoker=None
 ) -> int:
     """Bounded native recovery operations; no replacement queue or recovery journal."""
     from aipc.controller.milestone_authorization import (
@@ -3104,7 +3104,21 @@ def _run_native_recovery_operation(
     from aipc.project.workspace_git_checkpoint import acquire_controller_lock
     from aipc.review.context import digest
 
-    authority = MilestoneAuthorizationTrustContext.model_validate(job["recovery_authority"])
+    # Trust is supplied by the invoking controller independently of the job. A
+    # job cannot select its own HMAC key, approval pin, policy or canonical files.
+    trust_fields = (
+        "recovery_authority",
+        "recovery_policy_trust_context",
+        "queue_path",
+        "ledger_path",
+    )
+    if controller_context is None or any(
+        job.get(key) != controller_context.get(key) for key in trust_fields
+    ):
+        raise ControllerError("Recovery job differs from independent controller trust")
+    authority = MilestoneAuthorizationTrustContext.model_validate(
+        controller_context["recovery_authority"]
+    )
     verified = load_and_verify_milestone_authorization(
         authority,
         phase_id=authority.required_phase_id,
@@ -3114,6 +3128,8 @@ def _run_native_recovery_operation(
     if hashlib.sha256(plan_bytes).hexdigest() != verified.record.approved_scope.plan_sha256:
         raise ControllerError("Recovery CLI plan binding mismatch")
     plan = json.loads(plan_bytes)
+    if plan.get("controller_lock_path") != controller_context.get("controller_lock_path"):
+        raise ControllerError("Recovery lock differs from independent controller trust")
     paths = {}
     for name in ("queue_path", "ledger_path"):
         paths[name] = _resolve_trusted_record_path(
@@ -3260,6 +3276,7 @@ def run_cli_worker_job(
     qualification_report: ProviderRuntimeQualificationReport | None = None,
     worker_invoker: WorkerInvokerCallable | None = None,
     _job_data: dict[str, Any] | None = None,
+    recovery_controller_context: dict[str, Any] | None = None,
 ) -> int:
     """Execute a bounded CLI worker job with queue recovery and gate verification."""
     from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
@@ -3284,6 +3301,7 @@ def run_cli_worker_job(
     if job.get("operation") in ("finalize_failure", "admit_recovery", "dispatch_recovery"):
         return _run_native_recovery_operation(
             job,
+            controller_context=recovery_controller_context,
             qualification_report=qualification_report,
             worker_invoker=worker_invoker,
         )
@@ -3617,6 +3635,17 @@ def run_cli_worker_job(
 
 
 if __name__ == "__main__":
-    import sys
+    import argparse
 
-    raise SystemExit(run_cli_worker_job(Path(sys.argv[1])))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("job", type=Path)
+    parser.add_argument("--recovery-trust-context", type=Path)
+    parser.add_argument("--recovery-trust-sha256")
+    args = parser.parse_args()
+    controller_context = None
+    if args.recovery_trust_context is not None:
+        trust_bytes = args.recovery_trust_context.read_bytes()
+        if hashlib.sha256(trust_bytes).hexdigest() != args.recovery_trust_sha256:
+            raise ControllerError("Recovery controller trust digest mismatch")
+        controller_context = json.loads(trust_bytes)
+    raise SystemExit(run_cli_worker_job(args.job, recovery_controller_context=controller_context))
