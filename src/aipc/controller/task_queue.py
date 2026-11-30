@@ -1435,6 +1435,24 @@ class PersistentTaskQueue:
                     candidate_sha=candidate_sha,
                     expected_approval_id=target.contract.approval_id,
                 )
+            if target.recovery_authority_sha256 is not None:
+                if not strict_runtime or self._policy_trust_context is None:
+                    raise ControllerError("Recovery dispatch requires its signed runtime authority")
+                self.admit_authenticated_recovery(
+                    ledger=ledger,
+                    authority=runtime_ctx,
+                    policy_trust_context=self._policy_trust_context,
+                )
+                recovery = json.loads(runtime_ctx.approved_plan_path.read_bytes())[
+                    "recovery_admission"
+                ]
+                binding = recovery.get("dispatch_binding", {})
+                if (
+                    binding.get("worker_id") != worker_id
+                    or binding.get("provider_id") != provider
+                    or recovery.get("dispatch_operation_id") != operation_id
+                ):
+                    raise ControllerError("Recovery dispatch differs from signed operation/actor")
             next_attempt_num = target.current_attempt + 1
             expected_attempt_id = f"att-{next_attempt_num:02d}-{task_id}"
 
@@ -2002,7 +2020,17 @@ class PersistentTaskQueue:
         self._validate_consumption_provenance(ledger, snap, task, binding)
         return binding
 
-    def _validate_consumption_provenance(self, ledger, snap, task, binding, authority=None):
+    def _validate_consumption_provenance(
+        self,
+        ledger,
+        snap,
+        task,
+        binding,
+        authority=None,
+        recovery=None,
+        source_sha=None,
+        approval_id=None,
+    ):
         from aipc.controller.milestone_authorization import (
             _matches_prefix,
             verify_approval_record_hmac,
@@ -2010,7 +2038,13 @@ class PersistentTaskQueue:
         from aipc.controller.repair_budget import RepairBudgetError
 
         try:
-            state = ledger.validate_consumption_provenance(binding)
+            state = ledger.validate_consumption_provenance(
+                binding,
+                recovery=recovery,
+                source_sha=source_sha,
+                approval_id=approval_id,
+                queue_task=task,
+            )
             identity = binding["attempt"]
             prior = task.attempts[identity["attempt"] - 1]
             contract = ApprovedTaskContract.model_validate(binding["contract"])
@@ -2103,7 +2137,16 @@ class PersistentTaskQueue:
             snap = self.load()
             task = self._get_task(snap, contract.task_id)
             binding = plan.get("consumption_provenance")
-            prior = self._validate_consumption_provenance(ledger, snap, task, binding, authority)
+            prior = self._validate_consumption_provenance(
+                ledger,
+                snap,
+                task,
+                binding,
+                authority,
+                recovery=plan,
+                source_sha=grant.record.approved_scope.baseline_commit_sha,
+                approval_id=grant.approval_id,
+            )
             receipt_sha = plan.get("worker_receipt_sha256")
             if (
                 prior is None
@@ -2170,25 +2213,11 @@ class PersistentTaskQueue:
                     or task.current_attempt > contract.max_attempts
                 ):
                     raise ControllerError("Recovery replay history/authority mismatch")
-                for later in task.attempts[prior.attempt :]:
-                    row = ledger.load().reservations.get(later.reservation_id or "")
-                    dispatch = plan.get("dispatch_binding", {})
-                    if (
-                        row is None
-                        or row.operation_id != later.operation_id
-                        or row.attempt_id != later.attempt_id
-                        or row.attempt != later.attempt
-                        or later.worker_id != dispatch.get("worker_id")
-                        or later.provider != dispatch.get("provider_id")
-                        or later.candidate_sha
-                        not in (None, grant.record.approved_scope.baseline_commit_sha)
-                        or task.operation_id != later.operation_id
-                    ):
-                        raise ControllerError("Recovery replay later attempt binding conflict")
                 ledger.adopt_recovery_authority(
                     task_id=contract.task_id,
                     authority=authority,
                     policy_trust_context=policy_trust_context,
+                    queue_task=task,
                 )
                 return task
             if (
@@ -2223,6 +2252,7 @@ class PersistentTaskQueue:
                 task_id=contract.task_id,
                 authority=authority,
                 policy_trust_context=policy_trust_context,
+                queue_task=task,
             )
             updated = task.model_copy(
                 update=dict(

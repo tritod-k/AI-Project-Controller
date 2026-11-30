@@ -2468,7 +2468,7 @@ class DurableRepairBudgetLedger:
             return record
 
     def validate_consumption_provenance(
-        self, binding, *, recovery=None, source_sha=None, approval_id=None
+        self, binding, *, recovery=None, source_sha=None, approval_id=None, queue_task=None
     ):
         """Read-only validation of a signed, immutable original charge graph.
 
@@ -2669,13 +2669,14 @@ class DurableRepairBudgetLedger:
                             not invocation
                             and (
                                 row.bucket != "OUTER_REPAIR"
+                                or row.inner_pass_index != 0
                                 or row.operation_id != recovery["dispatch_operation_id"]
                                 or row.attempt_id != expected_attempt
                                 or row.route != "VERIFICATION_FAILURE"
                             )
                         )
                         or (
-                            row.status == "CONSUMED"
+                            row.status in ("CONSUMED", "INTERRUPTED")
                             and (
                                 row.consumed_attempt_id != expected_attempt
                                 or row.consumed_worker_id != dispatch["worker_id"]
@@ -2687,6 +2688,100 @@ class DurableRepairBudgetLedger:
                         )
                     ):
                         raise RepairBudgetError("Later recovery consumption binding conflict")
+                if queue_task is None or queue_task.contract.task_id != task:
+                    raise RepairBudgetError("Recovery requires its canonical Queue task")
+                queued = queue_task.attempts[outer.attempt :]
+                outers = [r for r in later if r.bucket == "OUTER_REPAIR"]
+                # The only unmatched legal vertex is the native pre-start crash:
+                # Ledger RESERVED, Queue not yet written, no Worker reservation.
+                pending = bool(later and not queued)
+                if pending:
+                    if (
+                        len(later) != 1
+                        or outers[0].status != "RESERVED"
+                        or queue_task.status != "ELIGIBLE"
+                        or queue_task.current_attempt != outer.attempt
+                        or queue_task.active_attempt_id is not None
+                        or queue_task.operation_id != attempt["operation_id"]
+                        or queue_task.blocker_reason is not None
+                        or queue_task.contract.model_dump(mode="json") != recovery["contract"]
+                        or any(
+                            r.attempt != outer.attempt
+                            and r.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                            for r in state.reservations.values()
+                        )
+                    ):
+                        raise RepairBudgetError("RECONCILIATION_REQUIRED: orphan recovery charges")
+                elif len(queued) != len(outers):
+                    raise RepairBudgetError("Queue/Ledger recovery graph is not bidirectional")
+                if (
+                    not later
+                    and queue_task.contract.model_dump(mode="json") == recovery["contract"]
+                ):
+                    if (
+                        queue_task.status != "ELIGIBLE"
+                        or queue_task.active_attempt_id is not None
+                        or queue_task.blocker_reason is not None
+                        or queue_task.operation_id != attempt["operation_id"]
+                    ):
+                        raise RepairBudgetError("Recovery admission replay lifecycle conflict")
+                for att, row in zip(queued, outers, strict=not pending):
+                    running = att.dispatch_stage in ("DISPATCHED", "VERIFIED", "REVIEWED")
+                    terminal = att.dispatch_stage == "TERMINAL"
+                    if (
+                        att.reservation_id != row.reservation_id
+                        or att.operation_id != row.operation_id
+                        or att.attempt_id != row.attempt_id
+                        or att.attempt != row.attempt
+                        or att.worker_id != dispatch.get("worker_id")
+                        or att.provider != dispatch.get("provider_id")
+                        or queue_task.operation_id != att.operation_id
+                        or (running and queue_task.status != "RUNNING")
+                        or (not running and queue_task.status in ("RUNNING", "ELIGIBLE", "PENDING"))
+                        or (
+                            not running
+                            and (att.completed_at is None or att.completed_at < att.started_at)
+                        )
+                        or (
+                            terminal
+                            and (
+                                row.status != "CONSUMED"
+                                or att.candidate_sha is None
+                                or not att.evidence_root
+                                or queue_task.last_candidate_sha != att.candidate_sha
+                                or queue_task.last_evidence_root != att.evidence_root
+                            )
+                        )
+                        or (
+                            att.dispatch_stage == "DISPATCHED"
+                            and (
+                                att.candidate_sha not in (None, row.candidate_sha)
+                                or att.completed_at is not None
+                            )
+                        )
+                        or (
+                            att.candidate_sha not in (None, row.candidate_sha)
+                            and (
+                                queue_task.last_candidate_sha != att.candidate_sha
+                                or not att.evidence_root
+                                or queue_task.last_evidence_root != att.evidence_root
+                            )
+                        )
+                        or (
+                            queue_task.status == "RUNNING"
+                            and queue_task.active_attempt_id != att.attempt_id
+                        )
+                        or (
+                            queue_task.status != "RUNNING"
+                            and queue_task.active_attempt_id is not None
+                        )
+                    ):
+                        raise RepairBudgetError("Recovery Queue attempt/charge binding conflict")
+            elif any(
+                r.attempt != outer.attempt and r.status != "RELEASED"
+                for r in state.reservations.values()
+            ):
+                raise RepairBudgetError("Unsigned later consumption in original finalization")
             counter = state.registered_roots[task]
             repairs = sum(
                 r.bucket == "OUTER_REPAIR" and r.status != "RELEASED"
@@ -2714,7 +2809,7 @@ class DurableRepairBudgetLedger:
             raise RepairBudgetError("Invalid consumption provenance binding") from exc
         return state
 
-    def adopt_recovery_authority(self, *, task_id, authority, policy_trust_context):
+    def adopt_recovery_authority(self, *, task_id, authority, policy_trust_context, queue_task):
         """Adopt one signed recovery revision without replacing history or counters."""
         from aipc.controller.milestone_authorization import load_and_verify_milestone_authorization
 
@@ -2768,6 +2863,7 @@ class DurableRepairBudgetLedger:
                 recovery=plan,
                 source_sha=grant.record.approved_scope.baseline_commit_sha,
                 approval_id=grant.approval_id,
+                queue_task=queue_task,
             )
             if (
                 state.authority_history
