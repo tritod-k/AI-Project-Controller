@@ -3201,6 +3201,17 @@ def _run_native_recovery_operation(
             task = next(t for t in queue.load().tasks if t.contract.task_id == admission["task_id"])
             if task.recovery_authority_sha256 != verified.record_sha256:
                 raise ControllerError("Recovery dispatch has not been admitted")
+            # Qualification can wait on another controller. Re-observe checkout facts
+            # under the owning lock before reserving any recovery capacity.
+            head = _run_git(checkout, ["rev-parse", "HEAD"], env)
+            dirty = _run_git(checkout, ["status", "--porcelain"], env)
+            if (
+                head.returncode != 0
+                or dirty.returncode != 0
+                or dirty.stdout.strip()
+                or head.stdout.strip() != verified.record.approved_scope.baseline_commit_sha
+            ):
+                raise ControllerError("Recovery checkout changed before native admission")
             queue.reserve_and_begin_dispatch(
                 task.contract.task_id,
                 ledger=ledger,
@@ -3227,12 +3238,20 @@ def _run_native_recovery_operation(
     # Return to the existing Worker implementation in its native pre-admitted mode.
     native_job = {k: v for k, v in job.items() if k not in ("operation", "queue_path")}
     native_job["preferred_model"] = config.model_requested
-    return run_cli_worker_job(
-        Path("."),
-        qualification_report=dispatch_report,
-        worker_invoker=worker_invoker,
-        _job_data=native_job,
-    )
+    try:
+        return run_cli_worker_job(
+            Path("."),
+            qualification_report=dispatch_report,
+            worker_invoker=worker_invoker,
+            _job_data=native_job,
+        )
+    except Exception:
+        # A startup denial has no terminal Worker receipt. Preserve charges and
+        # use the existing native crash boundary rather than inventing an outcome.
+        from aipc.controller.task_queue import reconcile_queue_and_budget_consistency
+
+        reconcile_queue_and_budget_consistency(queue, ledger)
+        raise
 
 
 def run_cli_worker_job(

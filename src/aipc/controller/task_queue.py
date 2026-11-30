@@ -2106,6 +2106,21 @@ class PersistentTaskQueue:
                 or not receipt.inner_reservation_ids
             ):
                 raise ControllerError("Terminal failure operation binding mismatch")
+            attempt_invocations = {
+                key: entry
+                for key, entry in state.reservations.items()
+                if entry.task_id == receipt.task_id
+                and entry.attempt == attempt.attempt
+                and entry.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                and entry.status != "RELEASED"
+            }
+            if (
+                set(receipt.inner_reservation_ids) != set(attempt_invocations)
+                or sum(r.bucket == "INITIAL_INVOCATION" for r in attempt_invocations.values()) != 1
+                or sum(r.bucket == "INNER_CORRECTION" for r in attempt_invocations.values())
+                != receipt.inner_passes_attempted
+            ):
+                raise ControllerError("Terminal receipt invocation accounting is incomplete")
             for inv_id in receipt.inner_reservation_ids:
                 inv = state.reservations.get(inv_id)
                 if (
@@ -2113,6 +2128,7 @@ class PersistentTaskQueue:
                     or inv.status != "CONSUMED"
                     or inv.bucket not in ("INITIAL_INVOCATION", "INNER_CORRECTION")
                     or inv.task_id != receipt.task_id
+                    or inv.root_task != reservation.root_task
                     or inv.attempt != attempt.attempt
                     or inv.candidate_sha != receipt.base_commit_sha
                     or inv.consumed_worker_id != attempt.worker_id

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -450,7 +451,9 @@ def test_failure_finalizer_resolves_native_crash_escalation(tmp_path):
     assert ledger.load().milestone_worker_invocations_consumed == 1
 
 
-@pytest.mark.parametrize("tamper", [None, "agent_name", "provider_id", "prompt"])
+@pytest.mark.parametrize(
+    "tamper", [None, "agent_name", "provider_id", "prompt", "checkout", "startup"]
+)
 def test_native_dispatch_returns_to_existing_worker_after_authenticated_admission(
     tmp_path, monkeypatch, tamper
 ):
@@ -548,7 +551,7 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
     monkeypatch.setattr(
         worker, "select_preferred_worker_model", lambda _, preferred_model: preferred_model
     )
-    if tamper is not None:
+    if tamper in ("agent_name", "provider_id", "prompt"):
         if tamper == "prompt":
             job["task_request"]["prompt"] = "unapproved task"
         else:
@@ -559,6 +562,48 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
         with pytest.raises(ControllerError, match="dispatch binding"):
             worker.run_cli_worker_job(job_path)
         assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+        return
+    if tamper == "checkout":
+        import aipc.project.workspace_git_checkpoint as checkpoint
+
+        original_lock = checkpoint.acquire_controller_lock
+        locked = False
+
+        @contextmanager
+        def changed_while_waiting(path):
+            nonlocal locked
+            with original_lock(path):
+                locked = True
+                yield
+
+        monkeypatch.setattr(checkpoint, "acquire_controller_lock", changed_while_waiting)
+        monkeypatch.setattr(
+            worker,
+            "_run_git",
+            lambda _, args, __: subprocess.CompletedProcess(
+                args,
+                0,
+                stdout=(("c" if locked else "b") * 40) if args[0] == "rev-parse" else "",
+                stderr="",
+            ),
+        )
+        before = queue.path.read_bytes(), ledger._path.read_bytes()
+        with pytest.raises(ControllerError, match="checkout changed"):
+            worker._run_native_recovery_operation(job)
+        assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+        return
+    if tamper == "startup":
+
+        def denied(*args, **kwargs):
+            raise ControllerError("startup binding rejected")
+
+        monkeypatch.setattr(worker, "run_cli_worker_job", denied)
+        with pytest.raises(ControllerError, match="startup binding rejected"):
+            worker._run_native_recovery_operation(job)
+        assert queue.load().reconciliation_required
+        assert queue.load().tasks[0].status == "RECONCILIATION_REQUIRED"
+        assert ledger.load().milestone_worker_invocations_consumed == 1
+        assert ledger.load().milestone_consumed == 1
         return
     returned = []
     monkeypatch.setattr(
@@ -634,4 +679,33 @@ def test_bounded_recovery_rejects_higher_existing_and_signed_aggregate(tmp_path)
         queue.admit_authenticated_recovery(
             ledger=ledger, authority=auth, policy_trust_context=policy_trust
         )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_receipt_must_account_for_every_charged_invocation_in_attempt(tmp_path):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    trust = queue.policy_trust_context
+    policy = load_policy_trust_context(trust)
+    inv = ledger.reserve_worker_invocation(
+        loaded_policy=policy,
+        trust_context=trust,
+        event_id="additional-correction",
+        task_id="task",
+        outer_attempt=1,
+        inner_pass_index=1,
+        candidate_sha="a" * 40,
+        target_paths=("src/native.py",),
+    ).reservation
+    ledger.consume_worker_invocation(
+        reservation_id=inv.reservation_id,
+        dispatch_claim_id=inv.dispatch_claim_id,
+        attempt_id="att-01-pass-01",
+        worker_id="worker",
+        provider="google",
+        loaded_policy=policy,
+        trust_context=trust,
+    )
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError, match="invocation"):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
