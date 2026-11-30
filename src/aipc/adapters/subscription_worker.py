@@ -3173,6 +3173,7 @@ def _run_native_recovery_operation(
         dirty = _run_git(checkout, ["status", "--porcelain"], env)
         if (
             task_request.project_id != verified.project_id
+            or task_request.metadata.get("milestone_id") != verified.milestone_id
             or task_request.phase_id != task.contract.phase_id
             or task_request.attempt != task.current_attempt + 1
             or Path(task_request.workspace).resolve() != checkout
@@ -3238,7 +3239,25 @@ def _run_native_recovery_operation(
                 route="VERIFICATION_FAILURE",
                 target_paths=task.contract.in_scope,
             )
-            result = None
+            # Keep the owning controller lock through the real Worker handoff.
+            # The existing Worker revalidates the signed source before invoking
+            # its provider; it must see Milestone D metadata for that boundary.
+            native_job = {k: v for k, v in job.items() if k not in ("operation", "queue_path")}
+            native_job["preferred_model"] = config.model_requested
+            try:
+                return run_cli_worker_job(
+                    Path("."),
+                    qualification_report=dispatch_report,
+                    worker_invoker=worker_invoker,
+                    _job_data=native_job,
+                )
+            except Exception:
+                # A startup denial has no terminal Worker receipt. Preserve all
+                # charges through the existing native crash boundary.
+                from aipc.controller.task_queue import reconcile_queue_and_budget_consistency
+
+                reconcile_queue_and_budget_consistency(queue, ledger)
+                raise
     if result is not None:
         print(
             json.dumps(
@@ -3251,23 +3270,6 @@ def _run_native_recovery_operation(
             )
         )
         return 0
-    # Return to the existing Worker implementation in its native pre-admitted mode.
-    native_job = {k: v for k, v in job.items() if k not in ("operation", "queue_path")}
-    native_job["preferred_model"] = config.model_requested
-    try:
-        return run_cli_worker_job(
-            Path("."),
-            qualification_report=dispatch_report,
-            worker_invoker=worker_invoker,
-            _job_data=native_job,
-        )
-    except Exception:
-        # A startup denial has no terminal Worker receipt. Preserve charges and
-        # use the existing native crash boundary rather than inventing an outcome.
-        from aipc.controller.task_queue import reconcile_queue_and_budget_consistency
-
-        reconcile_queue_and_budget_consistency(queue, ledger)
-        raise
 
 
 def run_cli_worker_job(

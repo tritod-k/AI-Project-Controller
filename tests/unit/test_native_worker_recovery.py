@@ -508,6 +508,7 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
             allowed_tools=["filesystem"],
             forbidden_actions=["network", "shell", "git"],
             timeout_seconds=60,
+            metadata=dict(milestone_id="milestone-d"),
         ),
     )
     from aipc.domain.models import TaskRequest
@@ -597,12 +598,42 @@ def test_native_dispatch_returns_to_existing_worker_after_authenticated_admissio
         assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
         return
     if tamper == "startup":
+        import aipc.project.workspace_git_checkpoint as checkpoint
 
-        def denied(*args, **kwargs):
-            raise ControllerError("startup binding rejected")
+        native_entrypoint = worker.run_cli_worker_job
+        original_lock = checkpoint.acquire_controller_lock
+        locked = False
+        started = False
 
-        monkeypatch.setattr(worker, "run_cli_worker_job", denied)
-        with pytest.raises(ControllerError, match="startup binding rejected"):
+        @contextmanager
+        def owning_lock(path):
+            nonlocal locked
+            with original_lock(path):
+                locked = True
+                try:
+                    yield
+                finally:
+                    locked = False
+
+        def drift_at_startup(*args, **kwargs):
+            nonlocal started
+            assert locked, "Native controller lock must protect the real Worker handoff"
+            started = True
+            return native_entrypoint(*args, **kwargs)
+
+        monkeypatch.setattr(checkpoint, "acquire_controller_lock", owning_lock)
+        monkeypatch.setattr(worker, "run_cli_worker_job", drift_at_startup)
+        monkeypatch.setattr(
+            worker,
+            "_run_git",
+            lambda _, args, __: subprocess.CompletedProcess(
+                args,
+                0,
+                stdout=(("c" if started else "b") * 40) if args[0] == "rev-parse" else "",
+                stderr="",
+            ),
+        )
+        with pytest.raises(MilestoneAuthorizationError, match="source|baseline|SHA"):
             worker._run_native_recovery_operation(job, controller_context=controller)
         assert queue.load().reconciliation_required
         assert queue.load().tasks[0].status == "RECONCILIATION_REQUIRED"
