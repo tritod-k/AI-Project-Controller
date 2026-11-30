@@ -2492,6 +2492,15 @@ class DurableRepairBudgetLedger:
         if hashlib.sha256(authority_bytes).hexdigest() != grant.record_sha256:
             raise RepairBudgetError("Recovery authority drift")
         limits = json.loads(authority_bytes)["budget_limits"]
+        if not isinstance(plan.get("previous_authority_history"), list):
+            raise RepairBudgetError("Recovery requires pinned authority history")
+        expected_history = dict(
+            approval_id=plan["previous_approval_id"],
+            policy_id=plan["previous_policy_id"],
+            policy_sha256=plan["previous_policy_sha256"],
+            previous_ledger_sha256=plan["previous_ledger_sha256"],
+            recovery_authority_sha256=grant.record_sha256,
+        )
         with _acquire_ledger_lock(self._path):
             state = self.load()
             if (
@@ -2499,6 +2508,20 @@ class DurableRepairBudgetLedger:
                 and state.authority_history[-1].get("recovery_authority_sha256")
                 == grant.record_sha256
             ):
+                if (
+                    state.authority_history
+                    != (*tuple(plan["previous_authority_history"]), expected_history)
+                    or state.approval_id != grant.approval_id
+                    or state.milestone_worker_invocations_limit != 3
+                    or limits.get("aggregate_worker_invocations") != 3
+                    or not limits["worker_invocations_already_consumed"]
+                    <= state.milestone_worker_invocations_consumed
+                    <= 3
+                    or set(state.registered_roots) != {task_id}
+                    or state.child_to_root
+                    or state.policy_sha256 != plan.get("policy_sha256")
+                ):
+                    raise RepairBudgetError("Recovery replay authority history/budget mismatch")
                 self._verify_policy_binding(state, policy)
                 return state
             aggregate = limits.get("aggregate_worker_invocations")
@@ -2510,6 +2533,9 @@ class DurableRepairBudgetLedger:
                 or grant.project_id != state.project_id
                 or grant.milestone_id != state.milestone_id
                 or plan.get("previous_approval_id") != state.approval_id
+                or state.authority_history != tuple(plan["previous_authority_history"])
+                or state.policy_id != plan["previous_policy_id"]
+                or state.policy_sha256 != plan["previous_policy_sha256"]
                 or plan.get("previous_ledger_sha256")
                 != hashlib.sha256(self._path.read_bytes()).hexdigest()
                 or type(aggregate) is not int

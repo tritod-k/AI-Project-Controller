@@ -1959,6 +1959,12 @@ class PersistentTaskQueue:
             raise ControllerError("Recovery plan drift")
         plan = json.loads(plan_bytes)["recovery_admission"]
         contract = ApprovedTaskContract.model_validate(plan["contract"])
+        if not isinstance(plan.get("previous_contract_history"), list):
+            raise ControllerError("Recovery requires pinned contract history")
+        previous_contract = ApprovedTaskContract.model_validate(plan["previous_contract"])
+        previous_history = tuple(
+            ApprovedTaskContract.model_validate(item) for item in plan["previous_contract_history"]
+        )
         load_and_verify_milestone_authorization(
             authority,
             phase_id=contract.phase_id,
@@ -1976,7 +1982,10 @@ class PersistentTaskQueue:
                 prior is None
                 or prior.dispatch_stage != "TERMINAL"
                 or prior.completed_at is None
+                or prior.completed_at < prior.started_at
+                or prior.attempt != task.current_attempt
                 or prior.failure_reason != "SCOPE_VIOLATION_BLOCKED"
+                or prior.review_id is not None
                 or prior.review_verdict is not None
                 or prior.gate_verdict is not None
                 or not isinstance(receipt_sha, str)
@@ -2000,6 +2009,7 @@ class PersistentTaskQueue:
             if (
                 hashlib.sha256(receipt_bytes).hexdigest() != receipt_sha
                 or receipt.task_id != task.contract.task_id
+                or receipt.provider_id != prior.provider
                 or receipt.inner_halt_reason != prior.failure_reason
                 or not receipt.forbidden_paths_violated
                 or receipt.base_commit_sha != prior.candidate_sha
@@ -2007,10 +2017,27 @@ class PersistentTaskQueue:
             ):
                 raise ControllerError("Recovery terminal receipt binding mismatch")
             if (
+                len(snap.tasks) != 1
+                or snap.reconciliation_required
+                or snap.unresolved_reservation_ids
+                or task.reconciliation_required
+            ):
+                raise ControllerError("Recovery requires native quiescent reconciliation")
+            if (
                 task.recovery_authority_sha256 == grant.record_sha256
                 and task.status == QueuedTaskStatus.ELIGIBLE
                 and task.contract == contract
             ):
+                if (
+                    task.contract_history != (*previous_history, previous_contract)
+                    or snap.approval_id != grant.approval_id
+                    or Path(snap.approval_evidence_path).resolve()
+                    != authority.record_path.resolve()
+                    or task.blocker_reason is not None
+                    or task.active_attempt_id is not None
+                    or contract.max_attempts != task.current_attempt + 1
+                ):
+                    raise ControllerError("Recovery replay history/authority mismatch")
                 ledger.adopt_recovery_authority(
                     task_id=contract.task_id,
                     authority=authority,
@@ -2029,6 +2056,7 @@ class PersistentTaskQueue:
                 or plan.get("previous_queue_sha256")
                 != hashlib.sha256(self.path.read_bytes()).hexdigest()
                 or plan.get("previous_contract") != task.contract.model_dump(mode="json")
+                or task.contract_history != previous_history
                 or plan.get("worker_receipt_sha256") != task.attempts[-1].worker_receipt_sha256
                 or plan.get("previous_approval_id") != snap.approval_id
                 or plan.get("task_id") != contract.task_id
@@ -2142,12 +2170,36 @@ class PersistentTaskQueue:
                 or reservation.task_id != receipt.task_id
                 or reservation.candidate_sha != receipt.base_commit_sha
                 or attempt.candidate_sha not in (None, receipt.base_commit_sha)
-                or task.last_candidate_sha not in (None, receipt.base_commit_sha)
+                or attempt.attempt != task.current_attempt
+                or reservation.attempt != attempt.attempt
+                or task.operation_id != attempt.operation_id
+                or receipt.provider_id != attempt.provider
                 or plan.get("operation_id") != attempt.operation_id
                 or len(set(receipt.inner_reservation_ids)) != receipt.worker_invocations_count
                 or not receipt.inner_reservation_ids
             ):
                 raise ControllerError("Terminal failure operation binding mismatch")
+            if (
+                attempt.review_id is not None
+                or attempt.review_verdict is not None
+                or attempt.gate_verdict is not None
+                or attempt.failure_reason not in (None, receipt.inner_halt_reason)
+                or attempt.worker_receipt_sha256 not in (None, receipt_sha)
+                or (
+                    attempt.worker_receipt_path is not None
+                    and Path(attempt.worker_receipt_path).resolve() != path
+                )
+                or (
+                    reservation.status == "CONSUMED"
+                    and (
+                        reservation.consumed_attempt_id != attempt.attempt_id
+                        or reservation.consumed_worker_id != attempt.worker_id
+                        or reservation.consumed_provider != attempt.provider
+                        or reservation.consumed_at is None
+                    )
+                )
+            ):
+                raise ControllerError("Terminal failure provenance conflicts with retained facts")
             attempt_invocations = {
                 key: entry
                 for key, entry in state.reservations.items()
@@ -2177,7 +2229,29 @@ class PersistentTaskQueue:
                 ):
                     raise ControllerError("Terminal receipt has no matching consumed invocation")
             if task.status == QueuedTaskStatus.BLOCKED:
-                if attempt.worker_receipt_sha256 != receipt_sha or reservation.status != "CONSUMED":
+                expected_attempt = dict(
+                    dispatch_stage="TERMINAL",
+                    candidate_sha=receipt.candidate_commit_sha,
+                    evidence_root=str(path.parent),
+                    worker_receipt_sha256=receipt_sha,
+                    worker_receipt_path=str(path),
+                    failure_reason=receipt.inner_halt_reason,
+                )
+                expected_task = dict(
+                    active_attempt_id=None,
+                    last_candidate_sha=receipt.candidate_commit_sha,
+                    last_evidence_root=str(path.parent),
+                    blocker_reason="WORKER_TERMINAL_FAILURE:" + receipt.inner_halt_reason,
+                    reconciliation_required=False,
+                    reconciliation_reason=None,
+                )
+                if (
+                    any(getattr(attempt, key) != value for key, value in expected_attempt.items())
+                    or any(getattr(task, key) != value for key, value in expected_task.items())
+                    or attempt.completed_at is None
+                    or attempt.completed_at < attempt.started_at
+                    or reservation.status != "CONSUMED"
+                ):
                     raise ControllerError("Terminal failure replay mismatch")
                 return task
             if task.status not in (
@@ -2185,6 +2259,8 @@ class PersistentTaskQueue:
                 QueuedTaskStatus.RECONCILIATION_REQUIRED,
             ):
                 raise ControllerError("Task is not awaiting terminal failure reconciliation")
+            if attempt.dispatch_stage != "DISPATCHED" or attempt.completed_at is not None:
+                raise ControllerError("Terminal failure has conflicting prior completion state")
             if snap.reconciliation_required and any(
                 not reason.startswith(
                     f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{task.contract.task_id}' "

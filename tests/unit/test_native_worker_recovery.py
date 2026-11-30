@@ -310,6 +310,12 @@ def _recovery(root, queue, ledger, path, aggregate=3, consumed=1):
             previous_queue_sha256=_sha(queue.path),
             previous_ledger_sha256=_sha(ledger._path),
             previous_contract=previous.contract.model_dump(mode="json"),
+            previous_contract_history=[
+                c.model_dump(mode="json") for c in previous.contract_history
+            ],
+            previous_authority_history=list(ledger.load().authority_history),
+            previous_policy_id=ledger.load().policy_id,
+            previous_policy_sha256=ledger.load().policy_sha256,
             worker_receipt_sha256=_sha(path),
             contract=contract.model_dump(mode="json"),
             policy_sha256=_sha(root / "recovery-policy.json"),
@@ -947,4 +953,144 @@ def test_native_cli_job_cannot_replace_controller_trust_file_and_pin(tmp_path):
     )
     assert result.returncode != 0
     assert "independent controller trust" in result.stderr
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("dispatch_stage", "DISPATCHED"),
+        ("completed_at", None),
+        ("worker_receipt_path", "different-receipt"),
+        ("failure_reason", "other-failure"),
+        ("review_id", "unrelated-review"),
+        ("review_verdict", "PASS"),
+        ("gate_verdict", "PASS"),
+        ("candidate_sha", None),
+        ("evidence_root", "different-root"),
+    ],
+)
+def test_terminal_replay_requires_complete_review_free_failure(tmp_path, field, value):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    snap = queue.load()
+    task = snap.tasks[0]
+    attempt = task.attempts[-1].model_copy(update={field: value})
+    queue._replace_task(snap, task.model_copy(update=dict(attempts=(attempt,))))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("last_candidate_sha", None),
+        ("last_evidence_root", None),
+        ("blocker_reason", "other-failure"),
+    ],
+)
+def test_terminal_replay_requires_consistent_task_summary(tmp_path, field, value):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    snap = queue.load()
+    queue._replace_task(snap, snap.tasks[0].model_copy(update={field: value}))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("review_id", "unrelated-review"),
+        ("review_verdict", "PASS"),
+        ("gate_verdict", "PASS"),
+        ("failure_reason", "other-failure"),
+        ("worker_receipt_sha256", "b" * 64),
+        ("worker_receipt_path", "different-receipt"),
+    ],
+)
+def test_initial_finalization_does_not_overwrite_conflicting_facts(tmp_path, field, value):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    snap = queue.load()
+    task = snap.tasks[0]
+    attempt = task.attempts[-1].model_copy(update={field: value})
+    queue._replace_task(snap, task.model_copy(update=dict(attempts=(attempt,))))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("field", ["consumed_worker_id", "consumed_provider"])
+def test_terminal_replay_rejects_conflicting_ledger_actor(tmp_path, field):
+    _, queue, ledger, path, auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    raw = json.loads(ledger._path.read_bytes())
+    reservation = queue.load().tasks[0].attempts[-1].reservation_id
+    raw["reservations"][reservation][field] = "other-actor"
+    raw["state_digest"] = _compute_ledger_state_digest(raw)
+    _write(ledger._path, raw)
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError):
+        queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=auth)
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("target", ["contract_history", "approval"])
+def test_admission_replay_rejects_conflicting_queue_history(tmp_path, target):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy = _recovery(root, queue, ledger, path)
+    queue.admit_authenticated_recovery(ledger=ledger, authority=auth, policy_trust_context=policy)
+    snap = queue.load()
+    if target == "contract_history":
+        queue._replace_task(snap, snap.tasks[0].model_copy(update=dict(contract_history=())))
+    else:
+        queue._save(snap.model_copy(update=dict(approval_id="other-approval")))
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(ControllerError):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy
+        )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("field", ["approval_id", "policy_sha256", "previous_ledger_sha256"])
+def test_admission_replay_rejects_conflicting_authority_history(tmp_path, field):
+    from aipc.controller.repair_budget import RepairBudgetError
+
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy = _recovery(root, queue, ledger, path)
+    queue.admit_authenticated_recovery(ledger=ledger, authority=auth, policy_trust_context=policy)
+    raw = json.loads(ledger._path.read_bytes())
+    raw["authority_history"][-1][field] = "b" * 64
+    raw["state_digest"] = _compute_ledger_state_digest(raw)
+    _write(ledger._path, raw)
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    with pytest.raises(RepairBudgetError):
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy
+        )
+    assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_admission_replay_preserves_complete_histories_and_bytes(tmp_path):
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy = _recovery(root, queue, ledger, path)
+    first = queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy
+    )
+    before = queue.path.read_bytes(), ledger._path.read_bytes()
+    assert (
+        queue.admit_authenticated_recovery(
+            ledger=ledger, authority=auth, policy_trust_context=policy
+        )
+        == first
+    )
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
