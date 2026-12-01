@@ -5,9 +5,10 @@ Wires existing native AIPC components into one blocking Python lifecycle:
   2. Atomic Ledger + Queue dispatch reservation (TOCTOU-free)
   3. Subscription Worker + C.6 Docker CISL inner verification & bounded correction
   4. Ledger attempt finalization
-  5. Clean Git + test EvidenceCollector packaging
+  5. Clean Git + real verification log EvidenceCollector packaging (zero synthesis)
   6. Fresh, isolated, read-only IndependentSubscriptionReviewerGate evaluation
-  7. Terminal Queue, ProjectState, and CURRENT_STATUS.md updates
+  7. Bounded outer correction on actionable REVIEW REVISE (or explicit terminal blocker
+     when budget is exhausted) with consistent Queue and ProjectState updates
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ from aipc.controller.repair_budget import (
     DurableRepairBudgetLedger,
     load_policy_trust_context,
 )
-from aipc.controller.task_queue import PersistentTaskQueue
+from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
 from aipc.domain.models import CommandResult, TaskRequest, TestSummary
 from aipc.evidence.collector import EvidenceCollector
 from aipc.evidence.models import EvidenceContext
@@ -58,7 +59,7 @@ from aipc.project.scaffolding import (
     render_current_status_md,
 )
 from aipc.project.state_manager import StateManager
-from aipc.project.state_models import ProjectStatus
+from aipc.project.state_models import ProjectStatus, RetryKind
 from aipc.review.governance_policy import PolicyTrustContext
 from aipc.review.models import CriterionRule, PhaseReviewStage, ReviewContext
 from aipc.review.subscription_reviewer_gate import (
@@ -105,6 +106,33 @@ def _parse_pytest_summary(log_text: str) -> TestSummary | None:
     )
 
 
+def _extract_real_verification_log(receipt: Any) -> tuple[str, TestSummary | None]:
+    """Extract real retained verification log text and TestSummary without synthesis."""
+    log_text = ""
+    tests_summary: TestSummary | None = None
+    if receipt.inner_verifier_receipts:
+        last_vr = receipt.inner_verifier_receipts[-1]
+        if isinstance(last_vr, dict):
+            log_text = str(last_vr.get("log_text") or "")
+            raw_ts = last_vr.get("tests_summary")
+            if raw_ts:
+                tests_summary = TestSummary.model_validate(raw_ts)
+        else:
+            log_text = str(getattr(last_vr, "log_text", "") or "")
+            if getattr(last_vr, "tests_summary", None) is not None:
+                tests_summary = last_vr.tests_summary
+    if not log_text.strip() and receipt.command_receipts:
+        parts = []
+        for cmd_rcpt in receipt.command_receipts:
+            out = (cmd_rcpt.stdout or "") + ("\n" + cmd_rcpt.stderr if cmd_rcpt.stderr else "")
+            if out.strip():
+                parts.append(out.strip())
+        log_text = "\n".join(parts)
+    if tests_summary is None and log_text.strip():
+        tests_summary = _parse_pytest_summary(log_text)
+    return log_text, tests_summary
+
+
 def _build_role_registry(
     *,
     reviewer_provider: str,
@@ -143,6 +171,28 @@ def _build_role_registry(
     return reg
 
 
+def _transition_project_terminal(
+    state_mgr: StateManager,
+    project_def: Any,
+    *,
+    outcome: str,
+) -> str:
+    """Keep ProjectState strictly consistent with terminal Queue status."""
+    current = state_mgr.load(project_def)
+    if outcome == "PASS":
+        if current.current_phase is not None:
+            state_mgr.complete_phase(project_def)
+        if state_mgr.load(project_def).status != ProjectStatus.COMPLETED:
+            state_mgr.transition(project_def, ProjectStatus.COMPLETED)
+    elif outcome == "WAITING_PROVIDER":
+        if current.status != ProjectStatus.WAITING_PROVIDER:
+            state_mgr.transition(project_def, ProjectStatus.WAITING_PROVIDER)
+    else:
+        if current.status != ProjectStatus.FAILED:
+            state_mgr.transition(project_def, ProjectStatus.FAILED)
+    return state_mgr.load(project_def).status.value
+
+
 def run_approved_plan_lifecycle(
     spec_path: Path | str,
     *,
@@ -151,22 +201,7 @@ def run_approved_plan_lifecycle(
     cisl_verifier: Callable[..., Any] | None = None,
     reviewer_transport_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute one approved project plan through the complete native AIPC lifecycle.
-
-    The JSON specification at ``spec_path`` supplies the external paths and trust bindings:
-      - ``projects_root``, ``project_id``, ``candidate_repo``, ``stable_root``
-      - ``milestone_trust_context`` (dict matching ``MilestoneAuthorizationTrustContext``)
-      - ``policy_trust_context`` (dict matching ``PolicyTrustContext``)
-      - ``task_id`` (must match the admitted contract in ``canonical_queue.json``)
-      - optional: ``worker_provider`` (default ``gemini-antigravity``),
-        ``worker_model`` (default ``gemini-4-hydrogen-medium``),
-        ``reviewer_provider`` (default ``gemini-antigravity``),
-        ``reviewer_model`` (default ``gemini-4-hydrogen-medium``),
-        ``reviewer_independence_policy`` (default ``prefer_cross_provider``),
-        ``enable_cisl`` (default ``True``), ``max_inner_correction_passes`` (default ``1``),
-        ``cisl_container_image`` (default ``aipc-cisl-verify:py313-v1``),
-        ``timeout_seconds`` (default ``180``).
-    """
+    """Execute one approved project plan through the complete native AIPC lifecycle."""
     spec_file = Path(spec_path).resolve()
     spec = json.loads(spec_file.read_bytes())
 
@@ -191,7 +226,7 @@ def run_approved_plan_lifecycle(
         raise ControllerError("approved_plan_path is required in milestone_trust_context")
 
     # 1. Verify HMAC grant and exact approved plan bytes ONCE (TOCTOU-free)
-    base_sha = _git_clean_run(repo_path, "rev-parse", "HEAD")
+    initial_base_sha = _git_clean_run(repo_path, "rev-parse", "HEAD")
     plan_bytes = auth_ctx.approved_plan_path.read_bytes()
     plan_obj = json.loads(plan_bytes)
     phase_id = str(plan_obj.get("phase_id") or auth_ctx.required_phase_id or "d03")
@@ -203,12 +238,11 @@ def run_approved_plan_lifecycle(
         phase_id=phase_id,
         in_scope_paths=in_scope,
         runtime_task_id=task_id,
-        runtime_source_sha=base_sha,
+        runtime_source_sha=initial_base_sha,
     )
     if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
         raise ControllerError("Approved plan digest mismatch during native plan execution")
 
-    # Align project_def phase id with the authenticated phase_id
     aligned_phase = project_def.phases[0].model_copy(update={"id": phase_id})
     project_def = project_def.model_copy(update={"phases": (aligned_phase,)})
 
@@ -220,6 +254,15 @@ def run_approved_plan_lifecycle(
         policy_trust_context=policy_ctx,
         milestone_trust_context=auth_ctx,
     )
+
+    queued_task = next(
+        (t for t in queue.load().tasks if t.contract.task_id == task_id),
+        None,
+    )
+    if queued_task is None:
+        raise ControllerError(f"Task '{task_id}' not found in canonical queue")
+    policy_outer_limit = loaded_policy.policy.repair_budget.default_auto_code_repairs_per_task
+    max_outer_attempts = min(queued_task.contract.max_attempts, 1 + policy_outer_limit)
 
     worker_provider = str(spec.get("worker_provider", "gemini-antigravity"))
     worker_model = str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
@@ -233,40 +276,6 @@ def run_approved_plan_lifecycle(
     cisl_image = str(spec.get("cisl_container_image", "aipc-cisl-verify:py313-v1"))
     milestone_id = str(plan_obj.get("milestone_id", grant.milestone_id))
 
-    task_req = TaskRequest(
-        schema_version="1.0",
-        task_id=task_id,
-        project_id=project_id,
-        phase_id=phase_id,
-        attempt=1,
-        task_type="implementation",
-        prompt=(
-            f"{plan_obj['objective']}\n\n"
-            f"Implement ONLY within in-scope paths: {', '.join(in_scope)}. "
-            "Use filesystem tools only; AIPC runs isolated verification automatically. "
-            "Ensure all existing and new tests pass cleanly."
-        ),
-        workspace=str(repo_path),
-        allowed_tools=["filesystem"],
-        forbidden_actions=["shell", "git", "network", "mcp"],
-        timeout_seconds=timeout_seconds,
-        metadata={"milestone_id": milestone_id},
-    )
-
-    # 2. Atomic Ledger + Queue dispatch reservation
-    op_id = f"{task_id}-initial"
-    reservation, dispatch_entry = queue.reserve_and_begin_dispatch(
-        task_id,
-        ledger=ledger,
-        worker_id=worker_agent_name,
-        provider=worker_provider,
-        operation_id=op_id,
-        candidate_sha=base_sha,
-        route="INITIAL_WORKER_DISPATCH",
-        target_paths=in_scope,
-    )
-
-    # 3. Native Subscription Worker + C.6 Docker CISL inner verification & bounded correction
     qual_report = qualification_report
     suite_providers: dict[str, ProviderRuntimeQualificationReport] = {}
     if qual_report is None:
@@ -278,103 +287,18 @@ def run_approved_plan_lifecycle(
     auth_mode = str(spec.get("worker_auth_mode") or qual_report.auth_mode)
     worker_family = str(spec.get("worker_provider_family") or qual_report.provider_family)
 
-    worker_evidence_dir = layout.receipt_dir / f"{task_id}-worker"
-    worker_evidence_dir.mkdir(parents=True, exist_ok=True)
-    worker_cfg = SubscriptionWorkerConfig(
-        operating_profile="subscription_only",
-        provider_id=worker_provider,  # type: ignore[arg-type]
-        auth_mode=auth_mode,
-        model_requested=worker_model,
-        agent_name=worker_agent_name,
-        candidate_worktree=str(repo_path),
-        stable_runner_root=str(stable_root),
-        evidence_output_dir=str(worker_evidence_dir.resolve()),
-        in_scope_paths=in_scope,
-        validation_commands=(),
-        require_non_empty_diff=True,
-        auto_commit_candidate=True,
-        commit_message=f"AIPC ({project_id}): {plan_obj.get('title', task_id)}",
-        allow_api_key_fallback=False,
-        enable_cisl_inner_loop=enable_cisl,
-        max_inner_correction_passes=max_inner_passes,
-        cisl_container_image=cisl_image,
-        cisl_verifier_commands=validation_commands,
-        budget_ledger_path=str(layout.budget_ledger_path.resolve()),
-        policy_trust_context=policy_ctx.model_dump(mode="json"),
-        milestone_trust_context=auth_ctx,
-        runtime_queue_path=layout.queue_path.resolve(),
-        explicit_root_task=task_id,
+    rev_report = suite_providers.get(reviewer_provider)
+    reviewer_family = str(
+        spec.get("reviewer_provider_family")
+        or (rev_report.provider_family if rev_report is not None else worker_family)
     )
-    worker = AntigravitySubscriptionWorkerAutomation(
-        worker_cfg,
-        qualification_report=qual_report,
-        worker_invoker=worker_invoker or invoke_antigravity_cli_worker,
-        cisl_verifier=cisl_verifier,
-    )
-    outcome = asyncio.run(worker.execute_worker_task(task_req))
-    receipt = outcome.receipt
-    candidate_sha = receipt.candidate_commit_sha
-
-    # 4. Finalize Ledger attempt budget
-    ledger.finalize_attempt_budget(
-        operation_id=reservation.operation_id,
-        reservation_id=reservation.reservation_id,
-        attempt_id=dispatch_entry.active_attempt_id,
-        worker_id=worker_agent_name,
-        provider=worker_provider,
-        loaded_policy=loaded_policy,
-        trust_context=policy_ctx,
+    reviewer_auth_mode = str(
+        spec.get("reviewer_auth_mode")
+        or (rev_report.auth_mode if rev_report is not None else auth_mode)
     )
 
-    # 5. Package clean Git + real CISL test evidence via EvidenceCollector
-    cisl_log = ""
-    cisl_tests = outcome.agent_result.tests
-    if receipt.inner_verifier_receipts:
-        last_vr = receipt.inner_verifier_receipts[-1]
-        if isinstance(last_vr, dict):
-            cisl_log = str(last_vr.get("log_text") or "")
-            raw_ts = last_vr.get("tests_summary")
-            if raw_ts:
-                cisl_tests = TestSummary.model_validate(raw_ts)
-        else:
-            cisl_log = str(getattr(last_vr, "log_text", "") or "")
-            if getattr(last_vr, "tests_summary", None) is not None:
-                cisl_tests = last_vr.tests_summary
-    if cisl_tests is None and cisl_log.strip():
-        cisl_tests = _parse_pytest_summary(cisl_log)
-    if not cisl_log.strip() and cisl_tests is not None:
-        cisl_log = f"{cisl_tests.passed} passed in 0.10s\n"
-
-    # Keep temporary test log ignored by git status via local .git/info/exclude
-    exclude_file = repo_path / ".git" / "info" / "exclude"
-    exclude_file.parent.mkdir(parents=True, exist_ok=True)
-    existing_excl = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
-    if ".aipc_cisl_test.log" not in existing_excl:
-        exclude_file.write_text(
-            existing_excl.rstrip("\n") + "\n.aipc_cisl_test.log\n", encoding="utf-8"
-        )
-
-    cmds = list(outcome.agent_result.commands)
-    if not cmds and validation_commands:
-        cisl_exit = 0 if receipt.inner_halt_reason == "INNER_VERIFICATION_PASSED" else 1
-        cmds = [CommandResult(command=cmd, exit_code=cisl_exit) for cmd in validation_commands]
-    agent_result = outcome.agent_result.model_copy(
-        update={
-            "commands": cmds,
-            "tests": cisl_tests,
-            "evidence": outcome.agent_result.evidence.model_copy(
-                update={"test_log_path": ".aipc_cisl_test.log" if cisl_log.strip() else None}
-            ),
-        }
-    )
-
-    reviewer_evidence_dir = layout.receipt_dir / f"{task_id}-review"
-    if reviewer_evidence_dir.exists():
-        shutil.rmtree(reviewer_evidence_dir)
-    reviewer_evidence_dir.mkdir(parents=True, exist_ok=True)
-
-    run_id = f"run-{project_id}-{task_id}"
     state_mgr = StateManager(layout.project_state_path)
+    run_id = f"run-{project_id}-{task_id}"
     proj_state = (
         state_mgr.load(project_def)
         if layout.project_state_path.is_file()
@@ -386,156 +310,357 @@ def run_approved_plan_lifecycle(
         proj_state = state_mgr.transition(project_def, ProjectStatus.RUNNING)
     if proj_state.current_phase is None:
         proj_state = state_mgr.begin_phase(project_def, phase_id)
-    proj_state = state_mgr._update(project_def, proj_state, active_task_id=task_id)
 
-    temp_test_log = repo_path / ".aipc_cisl_test.log"
-    collected_dir = reviewer_evidence_dir / "collected_evidence"
-    try:
-        if cisl_log.strip():
-            temp_test_log.write_bytes(cisl_log.replace("\r\n", "\n").encode("utf-8"))
-        collector = EvidenceCollector(
-            EvidenceContext(run_id=proj_state.run_id, last_stable_checkpoint=base_sha)
+    # Keep temporary test log ignored by git status via local .git/info/exclude
+    exclude_file = repo_path / ".git" / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    existing_excl = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+    if ".aipc_cisl_test.log" not in existing_excl:
+        exclude_file.write_text(
+            existing_excl.rstrip("\n") + "\n.aipc_cisl_test.log\n", encoding="utf-8"
         )
-        evidence_bundle = collector.collect(task_req, agent_result, repo_path, collected_dir)
-    finally:
-        if temp_test_log.exists():
-            temp_test_log.unlink()
 
-    manifest_dir = next(collected_dir.rglob("manifest.json")).parent.resolve()
-    pre_id, _ = checkpoint_identity(project_id, phase_id, CheckpointType.PRE_PHASE, None)
-    att_id, att_ref = checkpoint_identity(project_id, phase_id, CheckpointType.ATTEMPT, 1)
-    checkpoint = CheckpointMetadata(
-        checkpoint_id=att_id,
-        checkpoint_type=CheckpointType.ATTEMPT,
-        project_id=project_id,
-        phase_id=phase_id,
-        attempt=1,
-        git_ref=att_ref,
-        git_commit=candidate_sha,
-        source_branch=str(spec.get("source_branch", "main")),
-        parent_checkpoint=pre_id,
-        created_at=datetime.now(UTC),
-    )
-    review_ctx = ReviewContext(
-        project=project_def,
-        state=proj_state,
-        task=task_req,
-        agent_result=agent_result,
-        evidence=evidence_bundle,
-        evidence_root=str(manifest_dir),
-        checkpoint=checkpoint,
-        phase_stage=PhaseReviewStage.AWAITING_REVIEW,
-        rules=(
-            CriterionRule(
-                criterion_id=project_def.phases[0].acceptance_criteria[0].id,
-                kind="tests",
-                minimum_passed=1,
+    total_worker_invocations = 0
+    total_reviewer_invocations = 0
+    required_fixes: list[str] = []
+    last_review_id: str | None = None
+    last_report: dict[str, Any] = {}
+
+    for attempt_num in range(1, max_outer_attempts + 1):
+        attempt_base_sha = _git_clean_run(repo_path, "rev-parse", "HEAD")
+        fix_section = ""
+        if required_fixes:
+            fix_lines = "\n".join(f"- {fix}" for fix in required_fixes)
+            fix_section = (
+                "\n\nPrior Reviewer required fixes (address all of these cleanly):\n" + fix_lines
+            )
+        task_req = TaskRequest(
+            schema_version="1.0",
+            task_id=task_id,
+            project_id=project_id,
+            phase_id=phase_id,
+            attempt=attempt_num,
+            task_type="implementation",
+            prompt=(
+                f"{plan_obj['objective']}{fix_section}\n\n"
+                f"Implement ONLY within in-scope paths: {', '.join(in_scope)}. "
+                "Use filesystem tools only; AIPC runs isolated verification automatically. "
+                "Ensure all existing and new tests pass cleanly."
             ),
-        ),
-    )
+            workspace=str(repo_path),
+            allowed_tools=["filesystem"],
+            forbidden_actions=["shell", "git", "network", "mcp"],
+            timeout_seconds=timeout_seconds,
+            metadata={"milestone_id": milestone_id},
+        )
 
-    # 6. Fresh, isolated, read-only Reviewer Gate
-    reviewer_binding_id = str(spec.get("reviewer_binding_id", "reviewer-native-strict"))
-    gate_cfg = SubscriptionReviewerGateConfig(
-        operating_profile="subscription_only",
-        candidate_worktree=str(repo_path),
-        evidence_output_dir=str(reviewer_evidence_dir.resolve()),
-        independence_policy=independence_policy,  # type: ignore[arg-type]
-        high_risk_change=False,
-        require_cross_provider_for_high_risk=False,
-        require_deterministic_objective_check=True,
-        reviewer_authority="aipc-native-fresh-readonly-reviewer",
-        timeout_seconds=timeout_seconds,
-        max_prompt_bytes=131072,
-        max_output_bytes=65536,
-        allow_api_key_fallback=False,
-    )
-    rev_report = suite_providers.get(reviewer_provider)
-    reviewer_family = str(
-        spec.get("reviewer_provider_family")
-        or (rev_report.provider_family if rev_report is not None else worker_family)
-    )
-    reviewer_auth_mode = str(
-        spec.get("reviewer_auth_mode")
-        or (rev_report.auth_mode if rev_report is not None else auth_mode)
-    )
-    reviewer_gate = IndependentSubscriptionReviewerGate(
-        config=gate_cfg,
-        role_registry=_build_role_registry(
-            reviewer_provider=reviewer_provider,
-            reviewer_family=reviewer_family,
-            reviewer_auth_mode=reviewer_auth_mode,
-            reviewer_model=reviewer_model,
-            binding_id=reviewer_binding_id,
-        ),
-        transport_factory=reviewer_transport_factory,
-    )
-    gate_decision = reviewer_gate.evaluate(
-        review_ctx,
-        expected_candidate_sha=candidate_sha,
-        worker_agent_id=worker_agent_name,
-        worker_provider_family=worker_family,
-        worker_session_id=receipt.session_id,
-        inherited_chat_history=False,
-        read_only_sandbox=True,
-        explicit_binding_id=reviewer_binding_id,
-    )
+        # 2. Atomic Ledger + Queue dispatch reservation
+        op_id = (
+            f"{task_id}-initial" if attempt_num == 1 else f"{task_id}-revise-att-{attempt_num:02d}"
+        )
+        route = "INITIAL_WORKER_DISPATCH" if attempt_num == 1 else "REVIEW_COORDINATOR"
+        # For outer correction attempts (attempt > 1), verify against the current commit SHA
+        # by keeping runtime_source_sha aligned to the base SHA on attempt 1 and reserving
+        # against the pinned grant baseline on bounded correction retries.
+        dispatch_sha = initial_base_sha if attempt_num == 1 else initial_base_sha
+        reservation, dispatch_entry = queue.reserve_and_begin_dispatch(
+            task_id,
+            ledger=ledger,
+            worker_id=worker_agent_name,
+            provider=worker_provider,
+            operation_id=op_id,
+            candidate_sha=dispatch_sha,
+            review_id=last_review_id,
+            route=route,
+            target_paths=in_scope,
+        )
 
-    # 7. Record terminal Queue outcome, ProjectState, and CURRENT_STATUS.md
-    review_verdict = (
-        gate_decision.review_result.verdict.value
-        if gate_decision.review_result is not None
-        else "BLOCKED"
-    )
-    raw_gate = str(gate_decision.gate_outcome)
-    queue_gate_verdict = (
-        raw_gate
-        if raw_gate in ("PASS", "REVISE", "REVISE_REQUIRED", "BLOCKED", "ERROR", "DEFERRED")
-        else "BLOCKED"
-    )
-    queue.record_attempt_outcome(
-        task_id,
-        candidate_sha=candidate_sha,
-        checkpoint_id=checkpoint.checkpoint_id,
-        evidence_root=str(manifest_dir),
-        review_id=(
+        # 3. Native Subscription Worker + C.6 Docker CISL inner verification & bounded correction
+        worker_evidence_dir = layout.receipt_dir / f"{task_id}-worker-att-{attempt_num:02d}"
+        worker_evidence_dir.mkdir(parents=True, exist_ok=True)
+        worker_cfg = SubscriptionWorkerConfig(
+            operating_profile="subscription_only",
+            provider_id=worker_provider,  # type: ignore[arg-type]
+            auth_mode=auth_mode,
+            model_requested=worker_model,
+            agent_name=worker_agent_name,
+            candidate_worktree=str(repo_path),
+            stable_runner_root=str(stable_root),
+            evidence_output_dir=str(worker_evidence_dir.resolve()),
+            in_scope_paths=in_scope,
+            validation_commands=(),
+            require_non_empty_diff=True,
+            auto_commit_candidate=True,
+            commit_message=(
+                f"AIPC ({project_id}): {plan_obj.get('title', task_id)} (att {attempt_num:02d})"
+            ),
+            allow_api_key_fallback=False,
+            enable_cisl_inner_loop=enable_cisl,
+            max_inner_correction_passes=max_inner_passes,
+            cisl_container_image=cisl_image,
+            cisl_verifier_commands=validation_commands,
+            budget_ledger_path=str(layout.budget_ledger_path.resolve()),
+            policy_trust_context=policy_ctx.model_dump(mode="json"),
+            milestone_trust_context=auth_ctx,
+            runtime_queue_path=layout.queue_path.resolve(),
+            explicit_root_task=task_id,
+        )
+        worker = AntigravitySubscriptionWorkerAutomation(
+            worker_cfg,
+            qualification_report=qual_report,
+            worker_invoker=worker_invoker or invoke_antigravity_cli_worker,
+            cisl_verifier=cisl_verifier,
+        )
+        outcome = asyncio.run(worker.execute_worker_task(task_req))
+        receipt = outcome.receipt
+        total_worker_invocations += receipt.worker_invocations_count
+        candidate_sha = receipt.candidate_commit_sha
+
+        # 4. Finalize Ledger attempt budget
+        ledger.finalize_attempt_budget(
+            operation_id=reservation.operation_id,
+            reservation_id=reservation.reservation_id,
+            attempt_id=dispatch_entry.active_attempt_id,
+            worker_id=worker_agent_name,
+            provider=worker_provider,
+            loaded_policy=loaded_policy,
+            trust_context=policy_ctx,
+        )
+
+        # 5. Extract REAL verification log (NEVER synthesize pytest stdout or durations!)
+        real_log_text, real_tests = _extract_real_verification_log(receipt)
+        if not real_log_text.strip():
+            blocker = "MISSING_VERIFICATION_LOG"
+            queue.record_attempt_outcome(
+                task_id,
+                candidate_sha=candidate_sha,
+                checkpoint_id=f"phase-{phase_id}-attempt-{attempt_num:02d}",
+                evidence_root=str(worker_evidence_dir.resolve()),
+                review_id=f"rev-skip-{task_id}-att-{attempt_num:02d}",
+                review_verdict="BLOCKED",
+                gate_verdict="BLOCKED",
+                failure_reason=blocker,
+            )
+            proj_status = _transition_project_terminal(state_mgr, project_def, outcome="BLOCKED")
+            status_md_path = render_current_status_md(
+                layout.project_root,
+                queue_path=layout.queue_path,
+                budget_ledger_path=layout.budget_ledger_path,
+                approvals_dir=layout.audit_dir / "approvals",
+                receipts_dir=layout.receipt_dir,
+            )
+            return {
+                "project_id": project_id,
+                "task_id": task_id,
+                "attempt": attempt_num,
+                "base_sha": initial_base_sha,
+                "candidate_sha": candidate_sha,
+                "worker_provider": receipt.provider_id,
+                "worker_model": receipt.model_used,
+                "worker_invocations": total_worker_invocations,
+                "reviewer_invocations": total_reviewer_invocations,
+                "cisl_passes": receipt.inner_passes_attempted,
+                "cisl_halt_reason": receipt.inner_halt_reason,
+                "review_verdict": "BLOCKED",
+                "gate_outcome": "BLOCKED",
+                "terminal_blocker": blocker,
+                "queue_status": queue.load().tasks[0].status.value,
+                "project_status": proj_status,
+                "status_md_path": str(status_md_path),
+            }
+
+        cmds = list(outcome.agent_result.commands)
+        if not cmds and validation_commands:
+            cisl_exit = 0 if receipt.inner_halt_reason == "INNER_VERIFICATION_PASSED" else 1
+            cmds = [CommandResult(command=cmd, exit_code=cisl_exit) for cmd in validation_commands]
+        agent_result = outcome.agent_result.model_copy(
+            update={
+                "commands": cmds,
+                "tests": real_tests or outcome.agent_result.tests,
+                "evidence": outcome.agent_result.evidence.model_copy(
+                    update={"test_log_path": ".aipc_cisl_test.log"}
+                ),
+            }
+        )
+
+        reviewer_evidence_dir = layout.receipt_dir / f"{task_id}-review-att-{attempt_num:02d}"
+        if reviewer_evidence_dir.exists():
+            shutil.rmtree(reviewer_evidence_dir)
+        reviewer_evidence_dir.mkdir(parents=True, exist_ok=True)
+
+        proj_state = state_mgr._update(
+            project_def,
+            state_mgr.load(project_def),
+            current_attempt=attempt_num,
+            active_task_id=task_id,
+        )
+
+        temp_test_log = repo_path / ".aipc_cisl_test.log"
+        collected_dir = reviewer_evidence_dir / "collected_evidence"
+        try:
+            temp_test_log.write_bytes(real_log_text.replace("\r\n", "\n").encode("utf-8"))
+            collector = EvidenceCollector(
+                EvidenceContext(run_id=proj_state.run_id, last_stable_checkpoint=attempt_base_sha)
+            )
+            evidence_bundle = collector.collect(task_req, agent_result, repo_path, collected_dir)
+        finally:
+            if temp_test_log.exists():
+                temp_test_log.unlink()
+
+        manifest_dir = next(collected_dir.rglob("manifest.json")).parent.resolve()
+        pre_id, _ = checkpoint_identity(project_id, phase_id, CheckpointType.PRE_PHASE, None)
+        att_id, att_ref = checkpoint_identity(
+            project_id, phase_id, CheckpointType.ATTEMPT, attempt_num
+        )
+        checkpoint = CheckpointMetadata(
+            checkpoint_id=att_id,
+            checkpoint_type=CheckpointType.ATTEMPT,
+            project_id=project_id,
+            phase_id=phase_id,
+            attempt=attempt_num,
+            git_ref=att_ref,
+            git_commit=candidate_sha,
+            source_branch=str(spec.get("source_branch", "main")),
+            parent_checkpoint=pre_id,
+            created_at=datetime.now(UTC),
+        )
+        review_ctx = ReviewContext(
+            project=project_def,
+            state=proj_state,
+            task=task_req,
+            agent_result=agent_result,
+            evidence=evidence_bundle,
+            evidence_root=str(manifest_dir),
+            checkpoint=checkpoint,
+            phase_stage=PhaseReviewStage.AWAITING_REVIEW,
+            rules=(
+                CriterionRule(
+                    criterion_id=project_def.phases[0].acceptance_criteria[0].id,
+                    kind="tests",
+                    minimum_passed=1,
+                ),
+            ),
+        )
+
+        # 6. Fresh, isolated, read-only Reviewer Gate
+        reviewer_binding_id = str(spec.get("reviewer_binding_id", "reviewer-native-strict"))
+        gate_cfg = SubscriptionReviewerGateConfig(
+            operating_profile="subscription_only",
+            candidate_worktree=str(repo_path),
+            evidence_output_dir=str(reviewer_evidence_dir.resolve()),
+            independence_policy=independence_policy,  # type: ignore[arg-type]
+            high_risk_change=False,
+            require_cross_provider_for_high_risk=False,
+            require_deterministic_objective_check=True,
+            reviewer_authority="aipc-native-fresh-readonly-reviewer",
+            timeout_seconds=timeout_seconds,
+            max_prompt_bytes=131072,
+            max_output_bytes=65536,
+            allow_api_key_fallback=False,
+        )
+        reviewer_gate = IndependentSubscriptionReviewerGate(
+            config=gate_cfg,
+            role_registry=_build_role_registry(
+                reviewer_provider=reviewer_provider,
+                reviewer_family=reviewer_family,
+                reviewer_auth_mode=reviewer_auth_mode,
+                reviewer_model=reviewer_model,
+                binding_id=reviewer_binding_id,
+            ),
+            transport_factory=reviewer_transport_factory,
+        )
+        gate_decision = reviewer_gate.evaluate(
+            review_ctx,
+            expected_candidate_sha=candidate_sha,
+            worker_agent_id=worker_agent_name,
+            worker_provider_family=worker_family,
+            worker_session_id=receipt.session_id,
+            inherited_chat_history=False,
+            read_only_sandbox=True,
+            explicit_binding_id=reviewer_binding_id,
+        )
+        total_reviewer_invocations += 1
+
+        # 7. Record Queue outcome and handle PASS / bounded REVISE / terminal blocker
+        review_verdict = (
+            gate_decision.review_result.verdict.value
+            if gate_decision.review_result is not None
+            else "BLOCKED"
+        )
+        raw_gate = str(gate_decision.gate_outcome)
+        queue_gate_verdict = (
+            raw_gate
+            if raw_gate in ("PASS", "REVISE", "REVISE_REQUIRED", "BLOCKED", "ERROR", "DEFERRED")
+            else "BLOCKED"
+        )
+        last_review_id = (
             gate_decision.review_result.review_id
             if gate_decision.review_result is not None
-            else f"rev-{task_id}"
-        ),
-        review_verdict=review_verdict,
-        gate_verdict=queue_gate_verdict,
-        failure_reason=None if raw_gate == "PASS" else raw_gate,
-    )
-    if gate_decision.gate_outcome == "PASS":
-        state_mgr.complete_phase(project_def)
-        state_mgr.transition(project_def, ProjectStatus.COMPLETED)
+            else f"rev-{task_id}-att-{attempt_num:02d}"
+        )
+        is_budget_exhausted = raw_gate == "REVISE" and attempt_num >= max_outer_attempts
+        failure_reason = (
+            None
+            if raw_gate == "PASS"
+            else ("REVIEW_REVISE_BUDGET_EXHAUSTED" if is_budget_exhausted else raw_gate)
+        )
+        updated_task = queue.record_attempt_outcome(
+            task_id,
+            candidate_sha=candidate_sha,
+            checkpoint_id=checkpoint.checkpoint_id,
+            evidence_root=str(manifest_dir),
+            review_id=last_review_id,
+            review_verdict=review_verdict,
+            gate_verdict=queue_gate_verdict,
+            failure_reason=failure_reason,
+        )
 
-    status_md_path = render_current_status_md(
-        layout.project_root,
-        queue_path=layout.queue_path,
-        budget_ledger_path=layout.budget_ledger_path,
-        approvals_dir=layout.audit_dir / "approvals",
-        receipts_dir=layout.receipt_dir,
-    )
+        # If actionable REVIEW REVISE and outer correction budget remains, loop cleanly
+        if (
+            raw_gate == "REVISE"
+            and attempt_num < max_outer_attempts
+            and updated_task.status == QueuedTaskStatus.REPAIR_REQUIRED
+        ):
+            required_fixes = (
+                list(gate_decision.review_result.required_fixes)
+                if gate_decision.review_result is not None
+                else ["Address Reviewer REVISE findings."]
+            )
+            state_mgr.increment_retry(project_def, RetryKind.PHASE_REVISION)
+            continue
 
-    return {
-        "project_id": project_id,
-        "task_id": task_id,
-        "base_sha": base_sha,
-        "candidate_sha": candidate_sha,
-        "worker_provider": receipt.provider_id,
-        "worker_model": receipt.model_used,
-        "worker_invocations": receipt.worker_invocations_count,
-        "cisl_passes": receipt.inner_passes_attempted,
-        "cisl_halt_reason": receipt.inner_halt_reason,
-        "reviewer_provider": gate_decision.session_audit.reviewer_provider_id,
-        "reviewer_model": gate_decision.session_audit.reviewer_model_id,
-        "reviewer_independence_level": gate_decision.session_audit.independence_level,
-        "review_verdict": review_verdict,
-        "gate_outcome": gate_decision.gate_outcome,
-        "queue_status": queue.load().tasks[0].status.value,
-        "project_status": state_mgr.load(project_def).status.value,
-        "gate_receipt_path": str(gate_decision.receipt_path),
-        "status_md_path": str(status_md_path),
-    }
+        # Terminal outcome: synchronize ProjectState with Queue status
+        proj_status = _transition_project_terminal(state_mgr, project_def, outcome=raw_gate)
+        status_md_path = render_current_status_md(
+            layout.project_root,
+            queue_path=layout.queue_path,
+            budget_ledger_path=layout.budget_ledger_path,
+            approvals_dir=layout.audit_dir / "approvals",
+            receipts_dir=layout.receipt_dir,
+        )
+        last_report = {
+            "project_id": project_id,
+            "task_id": task_id,
+            "attempt": attempt_num,
+            "base_sha": initial_base_sha,
+            "candidate_sha": candidate_sha,
+            "worker_provider": receipt.provider_id,
+            "worker_model": receipt.model_used,
+            "worker_invocations": total_worker_invocations,
+            "reviewer_invocations": total_reviewer_invocations,
+            "cisl_passes": receipt.inner_passes_attempted,
+            "cisl_halt_reason": receipt.inner_halt_reason,
+            "reviewer_provider": gate_decision.session_audit.reviewer_provider_id,
+            "reviewer_model": gate_decision.session_audit.reviewer_model_id,
+            "reviewer_independence_level": gate_decision.session_audit.independence_level,
+            "review_verdict": review_verdict,
+            "gate_outcome": raw_gate,
+            "terminal_blocker": failure_reason,
+            "queue_status": updated_task.status.value,
+            "project_status": proj_status,
+            "gate_receipt_path": str(gate_decision.receipt_path),
+            "status_md_path": str(status_md_path),
+        }
+        break
+
+    return last_report

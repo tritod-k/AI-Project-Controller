@@ -113,7 +113,7 @@ def _make_fake_qual_report() -> ProviderRuntimeQualificationReport:
     )
 
 
-def _setup_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path, Path]:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -287,7 +287,7 @@ def _setup_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
                 objective="Add multiply(a, b) to src/app.py and test it.",
                 in_scope=in_scope,
                 validation_commands=("python3 -m pytest -q",),
-                max_attempts=1,
+                max_attempts=max_attempts,
                 approval_id=approval_id,
                 approval_evidence_path=str(record_path.resolve()),
             ),
@@ -422,3 +422,239 @@ def test_run_approved_plan_rejects_tampered_plan_bytes(tmp_path: Path) -> None:
             spec_path,
             qualification_report=_make_fake_qual_report(),
         )
+
+
+def test_run_approved_plan_handles_revise_with_bounded_correction_then_pass(
+    tmp_path: Path,
+) -> None:
+    """Actionable REVIEW REVISE triggers bounded attempt 2 correction and reaches PASS."""
+    spec_path, repo, _ = _setup_fixture(tmp_path, max_attempts=2)
+    prompts_seen: list[str] = []
+
+    async def _worker(task, config, env, resolved_model):
+        prompts_seen.append(task.prompt)
+        if task.attempt == 1:
+            _write_lf(
+                repo / "src" / "app.py",
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            )
+        else:
+            _write_lf(
+                repo / "src" / "app.py",
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                'def multiply(a: int, b: int) -> int:\n    """Multiply two ints."""\n'
+                "    return a * b\n",
+            )
+            _write_lf(
+                repo / "tests" / "test_app.py",
+                "from src.app import add, multiply\n\n"
+                "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+                "def test_multiply() -> None:\n    assert multiply(3, 4) == 12\n",
+            )
+        return WorkerInvocationResponse(
+            session_id=f"sess-worker-{task.attempt:02d}",
+            model_used=resolved_model,
+            summary=f"Attempt {task.attempt} edit.",
+        )
+
+    def _cisl(*_args, **kwargs):
+        return ContainerSnapshotVerificationReceipt(
+            container_image=kwargs.get("container_image", "aipc-cisl-verify:py313-v1"),
+            container_runtime=kwargs.get("container_runtime", "docker"),
+            commands_executed=tuple(kwargs.get("commands", ("python3 -m pytest -q",))),
+            exit_codes=(0,),
+            passed=True,
+            log_text="2 passed in 0.04s\n",
+            tests_summary=DomainTestSummary(total=2, passed=2, failed=0, skipped=0),
+            host_git_diff_check_passed=True,
+            host_git_diff_output="",
+            pre_snapshot_hashes={},
+            post_snapshot_hashes={},
+            snapshot_immutable=True,
+        )
+
+    review_calls = 0
+
+    class _ReviseThenPassTransport:
+        async def review(self, request):
+            nonlocal review_calls
+            review_calls += 1
+            if review_calls == 1:
+                payload = {
+                    "request_id": request.request_id,
+                    "verdict": "REVISE",
+                    "criteria": [
+                        {
+                            "criterion_id": "ac-01",
+                            "status": "FAIL",
+                            "reason": "Missing multiply unit test.",
+                            "evidence_ids": ["test_log"],
+                            "required_fix": "Add test_multiply in tests/test_app.py.",
+                        }
+                    ],
+                    "risks": [],
+                    "blocker": None,
+                }
+            else:
+                payload = {
+                    "request_id": request.request_id,
+                    "verdict": "PASS",
+                    "criteria": [
+                        {
+                            "criterion_id": "ac-01",
+                            "status": "PASS",
+                            "reason": "All 2 tests pass.",
+                            "evidence_ids": ["test_log"],
+                            "required_fix": None,
+                        }
+                    ],
+                    "risks": [],
+                    "blocker": None,
+                }
+            return LLMReviewRawResult(
+                request_id=request.request_id,
+                provider="gemini",
+                response_id=f"resp-{review_calls:02d}",
+                model="gemini-4-hydrogen-medium",
+                status="completed",
+                payload=json.dumps(payload),
+                usage={},
+            )
+
+    report = run_approved_plan_lifecycle(
+        spec_path,
+        qualification_report=_make_fake_qual_report(),
+        worker_invoker=_worker,
+        cisl_verifier=_cisl,
+        reviewer_transport_factory=lambda *a, **kw: _ReviseThenPassTransport(),
+    )
+    assert report["gate_outcome"] == "PASS"
+    assert report["attempt"] == 2
+    assert report["worker_invocations"] == 2
+    assert report["reviewer_invocations"] == 2
+    assert report["queue_status"] == "COMPLETED"
+    assert report["project_status"] == "COMPLETED"
+    assert len(prompts_seen) == 2
+    assert "Add test_multiply in tests/test_app.py." in prompts_seen[1]
+
+
+def test_run_approved_plan_revise_budget_exhausted_keeps_queue_and_state_consistent(
+    tmp_path: Path,
+) -> None:
+    """When REVISE exhausts outer budget, Queue is BLOCKED and ProjectState is FAILED."""
+    spec_path, repo, _ = _setup_fixture(tmp_path, max_attempts=1)
+
+    async def _worker(task, config, env, resolved_model):
+        _write_lf(
+            repo / "src" / "app.py",
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+        )
+        return WorkerInvocationResponse(
+            session_id="sess-exhaust-01",
+            model_used=resolved_model,
+            summary="Edited app.py only.",
+        )
+
+    def _cisl(*_args, **kwargs):
+        return ContainerSnapshotVerificationReceipt(
+            container_image=kwargs.get("container_image", "aipc-cisl-verify:py313-v1"),
+            container_runtime=kwargs.get("container_runtime", "docker"),
+            commands_executed=tuple(kwargs.get("commands", ("python3 -m pytest -q",))),
+            exit_codes=(0,),
+            passed=True,
+            log_text="1 passed in 0.03s\n",
+            tests_summary=DomainTestSummary(total=1, passed=1, failed=0, skipped=0),
+            host_git_diff_check_passed=True,
+            host_git_diff_output="",
+            pre_snapshot_hashes={},
+            post_snapshot_hashes={},
+            snapshot_immutable=True,
+        )
+
+    class _AlwaysReviseTransport:
+        async def review(self, request):
+            payload = {
+                "request_id": request.request_id,
+                "verdict": "REVISE",
+                "criteria": [
+                    {
+                        "criterion_id": "ac-01",
+                        "status": "FAIL",
+                        "reason": "Missing multiply unit test.",
+                        "evidence_ids": ["test_log"],
+                        "required_fix": "Add test_multiply.",
+                    }
+                ],
+                "risks": [],
+                "blocker": None,
+            }
+            return LLMReviewRawResult(
+                request_id=request.request_id,
+                provider="gemini",
+                response_id="resp-revise-01",
+                model="gemini-4-hydrogen-medium",
+                status="completed",
+                payload=json.dumps(payload),
+                usage={},
+            )
+
+    report = run_approved_plan_lifecycle(
+        spec_path,
+        qualification_report=_make_fake_qual_report(),
+        worker_invoker=_worker,
+        cisl_verifier=_cisl,
+        reviewer_transport_factory=lambda *a, **kw: _AlwaysReviseTransport(),
+    )
+    assert report["gate_outcome"] == "REVISE"
+    assert report["terminal_blocker"] == "REVIEW_REVISE_BUDGET_EXHAUSTED"
+    assert report["queue_status"] == "BLOCKED"
+    assert report["project_status"] == "FAILED"
+
+
+def test_run_approved_plan_fails_closed_when_real_verification_log_missing(
+    tmp_path: Path,
+) -> None:
+    """Missing real verification log fails closed without synthesizing pytest stdout."""
+    spec_path, repo, _ = _setup_fixture(tmp_path, max_attempts=1)
+
+    async def _worker(task, config, env, resolved_model):
+        _write_lf(
+            repo / "src" / "app.py",
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+        )
+        return WorkerInvocationResponse(
+            session_id="sess-nolog-01",
+            model_used=resolved_model,
+            summary="Edited app.py.",
+        )
+
+    def _empty_log_cisl(*_args, **kwargs):
+        return ContainerSnapshotVerificationReceipt(
+            container_image=kwargs.get("container_image", "aipc-cisl-verify:py313-v1"),
+            container_runtime=kwargs.get("container_runtime", "docker"),
+            commands_executed=tuple(kwargs.get("commands", ("python3 -m pytest -q",))),
+            exit_codes=(0,),
+            passed=True,
+            log_text="",
+            tests_summary=DomainTestSummary(total=2, passed=2, failed=0, skipped=0),
+            host_git_diff_check_passed=True,
+            host_git_diff_output="",
+            pre_snapshot_hashes={},
+            post_snapshot_hashes={},
+            snapshot_immutable=True,
+        )
+
+    report = run_approved_plan_lifecycle(
+        spec_path,
+        qualification_report=_make_fake_qual_report(),
+        worker_invoker=_worker,
+        cisl_verifier=_empty_log_cisl,
+    )
+    assert report["gate_outcome"] == "BLOCKED"
+    assert report["terminal_blocker"] == "MISSING_VERIFICATION_LOG"
+    assert report["reviewer_invocations"] == 0
+    assert report["queue_status"] == "BLOCKED"
+    assert report["project_status"] == "FAILED"

@@ -3026,6 +3026,130 @@ class PersistentTaskQueue:
             self._replace_task(snap, updated)
             return updated
 
+    def reconcile_verified_review_pass(self, task_id: str) -> QueuedTaskRecord:
+        """Reconcile a blocked/deferred Queue task to COMPLETED from a signed PASS Gate receipt.
+
+        Preserves all prior attempts, reservations, and Ledger consumption counts untouched.
+        """
+        from aipc.controller.milestone_authorization import (
+            _resolve_trusted_record_path,
+            load_and_verify_milestone_authorization,
+        )
+        from aipc.controller.repair_budget import DurableRepairBudgetLedger
+        from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateDecision
+
+        auth, ledger_path = self._milestone_trust_context, self._repair_budget_path
+        if auth is None or auth.approved_plan_path is None or ledger_path is None:
+            raise ControllerError(
+                "Review-pass reconciliation requires signed authority and its Ledger"
+            )
+        with _acquire_queue_ledger_lock(self, ledger_path):
+            snap = self.load()
+            task = self._get_task(snap, task_id)
+            if not task.attempts or snap.reconciliation_required or task.reconciliation_required:
+                raise ControllerError("Attempt is missing or requires crash reconciliation")
+            attempt = task.attempts[-1]
+            plan_bytes = auth.approved_plan_path.read_bytes()
+            plan = json.loads(plan_bytes)
+            cand_sha = str(plan.get("candidate_commit_sha") or attempt.candidate_sha or "")
+            grant = load_and_verify_milestone_authorization(
+                auth,
+                phase_id=task.contract.phase_id,
+                in_scope_paths=task.contract.in_scope,
+                runtime_task_id=task_id,
+                runtime_source_sha=cand_sha,
+            )
+            if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
+                raise ControllerError("Reconciliation plan digest mismatch")
+            if (
+                plan.get("action") != "reconcile_verified_review_pass"
+                or plan.get("governance_version") != "1.4"
+                or (grant.project_id, grant.milestone_id) != (snap.project_id, snap.milestone_id)
+                or (plan.get("attempt_id"), plan.get("operation_id"), plan.get("reservation_id"))
+                != (attempt.attempt_id, attempt.operation_id, attempt.reservation_id)
+                or hashlib.sha256(ledger_path.read_bytes()).hexdigest() != plan.get("ledger_sha256")
+            ):
+                raise ControllerError("Reconciliation authority or operation binding mismatch")
+            reservation = (
+                DurableRepairBudgetLedger(ledger_path)
+                .load()
+                .reservations.get(attempt.reservation_id or "")
+            )
+            if (
+                reservation is None
+                or reservation.status != "CONSUMED"
+                or (reservation.task_id, reservation.operation_id, reservation.consumed_attempt_id)
+                != (task_id, attempt.operation_id, attempt.attempt_id)
+            ):
+                raise ControllerError("Reconciliation requires the original consumed reservation")
+            receipt_path = _resolve_trusted_record_path(
+                Path(plan["gate_receipt_path"]),
+                trusted_external_root=auth.trusted_external_root,
+                excluded_roots=auth.excluded_roots,
+            )
+            receipt_bytes = receipt_path.read_bytes()
+            if hashlib.sha256(receipt_bytes).hexdigest() != plan.get("gate_receipt_sha256"):
+                raise ControllerError("Reconciliation review receipt digest mismatch")
+            receipt = SubscriptionReviewerGateDecision.model_validate_json(receipt_bytes)
+            review, gate, audit = (
+                receipt.review_result,
+                receipt.phase_gate_decision,
+                receipt.session_audit,
+            )
+            if (
+                receipt.gate_outcome != "PASS"
+                or receipt.task_id != task_id
+                or receipt.candidate_commit_sha != cand_sha
+                or review is None
+                or gate is None
+                or (gate.project_id, gate.phase_id, gate.attempt)
+                != (snap.project_id, task.contract.phase_id, attempt.attempt)
+                or audit.worker_agent_id != attempt.worker_id
+            ):
+                raise ControllerError("Reconciliation receipt is not a bound PASS decision")
+            if (
+                task.status == QueuedTaskStatus.COMPLETED
+                and attempt.review_id == review.review_id
+                and attempt.review_verdict == attempt.gate_verdict == "PASS"
+                and attempt.candidate_sha == cand_sha
+                and attempt.evidence_root == str(receipt_path.parent)
+            ):
+                return task
+            if (
+                task.status
+                not in (
+                    QueuedTaskStatus.BLOCKED,
+                    QueuedTaskStatus.DEFERRED,
+                    QueuedTaskStatus.REPAIR_REQUIRED,
+                )
+                or not attempt.operation_id
+                or not attempt.reservation_id
+                or hashlib.sha256(self.path.read_bytes()).hexdigest() != plan.get("queue_sha256")
+            ):
+                raise ControllerError("Reconciliation Queue checkpoint mismatch")
+            finished = attempt.model_copy(
+                update=dict(
+                    candidate_sha=cand_sha,
+                    review_id=review.review_id,
+                    review_verdict="PASS",
+                    gate_verdict="PASS",
+                    evidence_root=str(receipt_path.parent),
+                    failure_reason=None,
+                    completed_at=self._clock(),
+                )
+            )
+            updated = task.model_copy(
+                update=dict(
+                    status=QueuedTaskStatus.COMPLETED,
+                    blocker_reason=None,
+                    last_candidate_sha=cand_sha,
+                    last_evidence_root=finished.evidence_root,
+                    attempts=(*task.attempts[:-1], finished),
+                )
+            )
+            self._replace_task(snap, updated)
+            return updated
+
     def clear_reconciliation_blocker(
         self,
         *,

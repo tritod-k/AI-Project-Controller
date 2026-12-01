@@ -1751,12 +1751,36 @@ class AntigravitySubscriptionWorkerAutomation:
                     f"External milestone_trust_context is required for phase {task.phase_id!r}"
                 )
         else:
+            head_sha = self._read_head_sha(worktree, sanitized_env)
             if runtime_d:
                 admitted_sha = (
-                    terminal.receipt.base_commit_sha
-                    if terminal is not None
-                    else self._read_head_sha(worktree, sanitized_env)
+                    terminal.receipt.base_commit_sha if terminal is not None else head_sha
                 )
+                if task.attempt > 1 and terminal is None:
+                    # Bounded outer correction attempts build on prior attempt commits descending
+                    # from the signed baseline_commit_sha.
+                    rec_obj = json.loads(
+                        self._config.milestone_trust_context.record_path.read_bytes()
+                    )
+                    baseline = rec_obj.get("approved_scope", {}).get("baseline_commit_sha")
+                    if isinstance(baseline, str) and baseline and baseline != head_sha:
+                        anc = subprocess.run(
+                            [
+                                "git",
+                                "-C",
+                                str(worktree),
+                                "merge-base",
+                                "--is-ancestor",
+                                baseline,
+                                head_sha,
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            check=False,
+                            env=sanitized_env,
+                        )
+                        if anc.returncode == 0:
+                            admitted_sha = baseline
             verified_auth = load_and_verify_milestone_authorization(
                 self._config.milestone_trust_context,
                 phase_id=task.phase_id,
@@ -1843,7 +1867,9 @@ class AntigravitySubscriptionWorkerAutomation:
         pre_changes, _ = self._collect_git_changes_and_diff(worktree, sanitized_env)
         worktree_is_clean = not bool(pre_changes)
         base_sha = self._read_head_sha(worktree, sanitized_env)
-        if runtime_d and (base_sha != admitted_sha or not worktree_is_clean):
+        if runtime_d and (
+            (task.attempt == 1 and base_sha != admitted_sha) or not worktree_is_clean
+        ):
             raise MilestoneAuthorizationError("Runtime checkout drifted from the approved baseline")
         resolved_model = self._verify_runtime_qualification(worktree_is_clean=worktree_is_clean)
         started_at = datetime.now(UTC)
