@@ -1,5 +1,11 @@
 ## C.7 final local verification checkpoint (authoritative; supersedes older pending items below)
 
+# AIPC 2.0 Universal Subscription Orchestration Roadmap
+
+**Milestone D Status** AWAITING_REVIEW. Cycle 28 of 28 (bounded Grant d32 NUL target_paths + closeout ancestor exclusion + bounded evidence-only recovery authority) verified at `8b2dc0ffadeb3d8ff198dbfe8b06ee7c42a93adf`. The Cycle #29 review and exact-SHA CI bind to `frozenSHA_d_r29`. Ratified posture remains supervised and experimental.
+
+---
+
 Status: AWAITING_REVIEW. Phase Gate: PENDING. Current phase: Milestone C.7 RCE01-RCE03; attempt history and counters remain in the canonical queue/ledger. All three implementations are committed and locally verified. Freeze/push, exact-SHA CI, exactly one independent CLI review and PR remain pending. No merge, auto-merge or Milestone D is authorized.
 
 Candidate: H:/000ProjectCode/AI_Project_Controller, branch gemini/aipc-2.0-milestone-c7. Source checkpoints: RCE01 68afc4c946ed498754f5d01d3fd29251adf0bf0f; RCE02 3056a103c3d367873dc68a2e9676b5c3e0022433; RCE03 0e4ea401f6db4a28fbd1efe33f7dae5a84cca397. Last Stable remains f98846e8639b3ab846afe49454a6f79f6b236c36. The subsequent documentation freeze SHA is recorded externally, avoiding a self-referential commit identifier.

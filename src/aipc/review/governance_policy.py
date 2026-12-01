@@ -19,12 +19,17 @@ from pydantic import (
     model_validator,
 )
 
+from aipc.controller.milestone_authorization import (
+    MilestoneAuthorizationError,
+    MilestoneAuthorizationTrustContext,
+    load_and_verify_milestone_authorization,
+)
 from aipc.controller.task_queue import (
     _normalize_c5_milestone_id,
     load_milestone_authorization_evidence,
 )
 from aipc.domain.errors import StateError
-from aipc.domain.models import CanonicalRecord, NonBlank, NonNegativeInt
+from aipc.domain.models import CanonicalRecord, NonBlank, NonNegativeInt, PositiveInt
 from aipc.hardening.errors import SecretExposureError
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.review.errors import ReviewContextError
@@ -176,6 +181,7 @@ class PolicyTrustContext(CanonicalRecord):
     expected_owner: NonBlank
     expected_project_id: NonBlank
     expected_milestone_id: NonBlank
+    milestone_trust_context: MilestoneAuthorizationTrustContext | None = None
 
     @field_validator("policy_path", "trusted_external_root", "approval_path")
     @classmethod
@@ -207,6 +213,7 @@ class LoadedReviewGovernancePolicy(CanonicalRecord):
     authorized_by: NonBlank
     project_id: NonBlank
     milestone_id: NonBlank
+    aggregate_worker_invocations: PositiveInt | None = None
 
 
 class _UniqueKeySafeLoader(yaml.SafeLoader):
@@ -363,22 +370,46 @@ def load_review_governance_policy(
     if not hmac.compare_digest(actual_sha256, ctx.expected_sha256):
         raise ReviewGovernancePolicyError("external policy SHA256 digest mismatch")
 
+    aggregate = None
     try:
-        approval = load_milestone_authorization_evidence(resolved_approval)
-    except (SecretExposureError, StateError, ValueError) as exc:
+        if ctx.milestone_trust_context is None:
+            approval = load_milestone_authorization_evidence(resolved_approval)
+            if approval.decision != "APPROVED":
+                raise ReviewGovernancePolicyError(
+                    "milestone authorization decision is not APPROVED"
+                )
+            approval_id = approval.approval_id
+            operator = approval.authorized_by
+            project_id = approval.project_id
+            milestone_id = approval.milestone_id
+            evidence_digest = approval.evidence_digest
+        else:
+            trust = ctx.milestone_trust_context
+            if trust.hmac_key_path is None or trust.expected_revision is None:
+                raise ReviewGovernancePolicyError("Budget policy requires signed runtime authority")
+            grant = load_and_verify_milestone_authorization(trust)
+            if grant.record_path != resolved_approval or not set(ctx.excluded_roots).issubset(
+                trust.excluded_roots
+            ):
+                raise ReviewGovernancePolicyError("Budget policy trust contexts disagree")
+            approval_id = grant.approval_id
+            operator = grant.commander_id
+            project_id = grant.project_id
+            milestone_id = grant.milestone_id
+            evidence_digest = grant.record_sha256
+            aggregate = grant.aggregate_worker_invocations
+    except (SecretExposureError, StateError, ValueError, MilestoneAuthorizationError) as exc:
         raise ReviewGovernancePolicyError(
             "invalid or tampered milestone authorization evidence"
         ) from exc
 
-    if approval.decision != "APPROVED":
-        raise ReviewGovernancePolicyError("milestone authorization decision is not APPROVED")
-    if approval.approval_id != ctx.expected_approval_id:
+    if approval_id != ctx.expected_approval_id:
         raise ReviewGovernancePolicyError("approval_id mismatch against trust context")
-    if approval.authorized_by != ctx.expected_owner:
+    if operator != ctx.expected_owner:
         raise ReviewGovernancePolicyError("approval authorized_by mismatch against expected_owner")
-    if approval.project_id != ctx.expected_project_id:
+    if project_id != ctx.expected_project_id:
         raise ReviewGovernancePolicyError("approval project_id mismatch against trust context")
-    if _normalize_c5_milestone_id(approval.milestone_id) != _normalize_c5_milestone_id(
+    if _normalize_c5_milestone_id(milestone_id) != _normalize_c5_milestone_id(
         ctx.expected_milestone_id
     ):
         raise ReviewGovernancePolicyError("approval milestone_id mismatch against trust context")
@@ -407,10 +438,10 @@ def load_review_governance_policy(
     except (SecretExposureError, ValidationError, ValueError) as exc:
         raise ReviewGovernancePolicyError("external policy failed v1.0 schema validation") from exc
 
-    if policy.owner != ctx.expected_owner or policy.owner != approval.authorized_by:
+    if policy.owner != operator:
         raise ReviewGovernancePolicyError("policy owner does not match authorized operator")
 
-    if approval.evidence_digest is None:
+    if evidence_digest is None:
         raise ReviewGovernancePolicyError("approval evidence_digest is required")
 
     return LoadedReviewGovernancePolicy(
@@ -418,9 +449,10 @@ def load_review_governance_policy(
         policy_path=resolved_policy,
         policy_sha256=actual_sha256,
         approval_path=resolved_approval,
-        approval_id=approval.approval_id,
-        approval_evidence_digest=approval.evidence_digest,
-        authorized_by=approval.authorized_by,
-        project_id=approval.project_id,
-        milestone_id=approval.milestone_id,
+        approval_id=approval_id,
+        approval_evidence_digest=evidence_digest,
+        authorized_by=operator,
+        project_id=project_id,
+        milestone_id=milestone_id,
+        aggregate_worker_invocations=aggregate,
     )

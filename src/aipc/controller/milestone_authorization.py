@@ -16,17 +16,18 @@ import hmac
 import json
 import os
 import re
+import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aipc.controller.errors import ControllerError
-from aipc.domain.models import CanonicalRecord, NonBlank
+from aipc.domain.models import CanonicalRecord, NonBlank, PositiveInt
 from aipc.hardening.secrets import assert_no_secrets
 
 Sha256Hex = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
@@ -34,6 +35,17 @@ _HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _FORBIDDEN_D_RE = re.compile(
     r"(?<![a-z0-9])(?:milestone[-_]d|workstream[-_]d|d0[1-9]|d[1-9]\d|"
     r"phase[-_]?25|aipc[-_.]?2\.?0[-_.]?d)(?![a-z0-9])"
+)
+_FORBIDDEN_E_PLUS_RE = re.compile(
+    r"(?<![a-z0-9])(?:milestone[-_][e-z]|workstream[-_][e-z]|"
+    r"aipc[-_.]?2\.?0[-_.]?[e-z]|"
+    r"(?!p(?:0[0-9]|1\d|2[0-4])(?![a-z0-9])|r0[1-9](?![a-z0-9]))(?:[e-z]0[1-9]|[e-z][1-9]\d)|"
+    r"phase[-_]?(?:2[6-9]|[3-9]\d|[1-9]\d{2,}))(?![a-z0-9])"
+)
+_FORBIDDEN_D_EXTRA_RE = re.compile(r"(?<![a-z0-9])(?:d0[4-9]|d[1-9]\d|phase[-_]?25)(?![0-9])")
+_MILESTONE_D_WORKSTREAMS: frozenset[str] = frozenset({"d01", "d02", "d03"})
+_MILESTONE_D_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9])(?:milestone[-_]?d|workstream[-_]?d|aipc[-_.]?2\.?0[-_.]?d|d0[1-3])(?![0-9])"
 )
 _MILESTONE_ALIASES: dict[str, str] = {
     "milestone-c5": "milestone-c5",
@@ -53,6 +65,11 @@ _MILESTONE_ALIASES: dict[str, str] = {
     "c.7": "milestone-c7",
     "milestone-c": "milestone-c",
     "aipc-2.0-milestone-c": "milestone-c",
+    "milestone-d": "milestone-d",
+    "milestone_d": "milestone-d",
+    "workstream-d": "milestone-d",
+    "workstream_d": "milestone-d",
+    "aipc-2.0-milestone-d": "milestone-d",
 }
 _COMPOSITE_C_PHASES: frozenset[str] = frozenset(
     {"milestone-c-repair", "milestone-c-docs", "milestone-c-hydrogen"}
@@ -130,6 +147,15 @@ def _contains_forbidden_milestone_d(value: str) -> bool:
     return bool(_FORBIDDEN_D_RE.search(value.strip().lower()))
 
 
+def _contains_forbidden_future_e_plus(value: str) -> bool:
+    low = value.strip().lower()
+    return bool(_FORBIDDEN_E_PLUS_RE.search(low) or _FORBIDDEN_D_EXTRA_RE.search(low))
+
+
+def _is_milestone_d_token(value: str) -> bool:
+    return bool(_MILESTONE_D_TOKEN_RE.search(value.strip().lower()))
+
+
 def _is_pre_c7_historical_milestone(value: str) -> bool:
     low = value.strip().lower()
     if _contains_forbidden_milestone_d(low) or _C7_TOKEN_RE.search(low):
@@ -161,7 +187,11 @@ def requires_external_milestone_trust(
     for raw in (milestone_id, phase_id, task_id, phase_name):
         if isinstance(raw, str) and raw.strip():
             low = raw.strip().lower()
-            if _contains_forbidden_milestone_d(low) or _C7_TOKEN_RE.search(low):
+            if (
+                _contains_forbidden_milestone_d(low)
+                or _contains_forbidden_future_e_plus(low)
+                or _C7_TOKEN_RE.search(low)
+            ):
                 return True
     if isinstance(milestone_id, str) and milestone_id.strip():
         if not _is_pre_c7_historical_milestone(milestone_id):
@@ -186,9 +216,9 @@ def _normalize_rel_path(raw_path: str, *, label: str) -> str:
         or ".." in norm.split("/")
     ):
         raise MilestoneAuthorizationError(f"Unsafe or non-relative path in {label}: {raw_path!r}")
-    if _contains_forbidden_milestone_d(norm):
+    if _contains_forbidden_future_e_plus(norm):
         raise MilestoneAuthorizationError(
-            f"Path {raw_path!r} references forbidden Milestone D scope"
+            f"Path {raw_path!r} references forbidden future milestone scope"
         )
     return norm
 
@@ -295,14 +325,16 @@ class ApprovedMilestoneScope(CanonicalRecord):
     allowed_path_prefixes: tuple[NonBlank, ...] = Field(min_length=1)
     out_of_scope_paths: tuple[NonBlank, ...] = ()
     baseline_commit_sha: str | None = None
+    task_ids: tuple[NonBlank, ...] = ()
+    plan_sha256: Sha256Hex | None = None
 
     @model_validator(mode="after")
     def validate_scope(self) -> Self:
         norm_ws: list[str] = []
         for ws in self.workstreams:
             low = ws.strip().lower()
-            if _contains_forbidden_milestone_d(low):
-                raise ValueError(f"Workstream {ws!r} references forbidden Milestone D scope")
+            if _contains_forbidden_future_e_plus(low):
+                raise ValueError(f"Workstream {ws!r} references forbidden future milestone scope")
             if low not in norm_ws:
                 norm_ws.append(low)
         object.__setattr__(self, "workstreams", tuple(norm_ws))
@@ -362,8 +394,26 @@ class ControllerMilestoneAuthorizationRecord(CanonicalRecord):
             ("project_id", self.project_id),
             ("milestone_id", self.milestone_id),
         ):
-            if _contains_forbidden_milestone_d(val):
-                raise ValueError(f"{field_name} references forbidden Milestone D scope: {val!r}")
+            if _contains_forbidden_future_e_plus(val):
+                raise ValueError(
+                    f"{field_name} references forbidden future milestone scope: {val!r}"
+                )
+        norm_ms = _normalize_milestone_id(self.milestone_id)
+        if norm_ms == "milestone-d":
+            invalid_ws = [
+                ws for ws in self.approved_scope.workstreams if ws not in _MILESTONE_D_WORKSTREAMS
+            ]
+            if invalid_ws:
+                raise ValueError(
+                    f"milestone-d record workstreams must be within d01-d03, got {invalid_ws!r}"
+                )
+        else:
+            d_ws = [ws for ws in self.approved_scope.workstreams if _is_milestone_d_token(ws)]
+            if d_ws:
+                raise ValueError(
+                    f"Non-milestone-d record {self.milestone_id!r} cannot authorize "
+                    f"Milestone D workstreams {d_ws!r}"
+                )
         if self.expires_at is not None:
             issued = (
                 self.issued_at
@@ -395,12 +445,22 @@ class MilestoneAuthorizationTrustContext(CanonicalRecord):
     expected_approval_id: NonBlank | None = None
     required_phase_id: NonBlank | None = None
     required_in_scope_paths: tuple[NonBlank, ...] = ()
+    hmac_key_path: Path | None = None
+    approved_plan_path: Path | None = None
+    expected_revision: PositiveInt | None = None
 
     @field_validator("record_path", "trusted_external_root")
     @classmethod
     def _require_abs_path(cls, value: Path) -> Path:
         if not value.is_absolute():
             raise ValueError("Trust context paths must be absolute")
+        return value
+
+    @field_validator("hmac_key_path")
+    @classmethod
+    def _require_abs_hmac_key_path(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError("Trust context hmac_key_path must be absolute")
         return value
 
     @field_validator("excluded_roots")
@@ -415,16 +475,16 @@ class MilestoneAuthorizationTrustContext(CanonicalRecord):
 
     @model_validator(mode="after")
     def validate_context(self) -> Self:
-        if _contains_forbidden_milestone_d(self.expected_milestone_id):
+        if _contains_forbidden_future_e_plus(self.expected_milestone_id):
             raise ValueError(
-                f"expected_milestone_id references forbidden Milestone D scope: "
+                f"expected_milestone_id references forbidden future milestone scope: "
                 f"{self.expected_milestone_id!r}"
             )
-        if self.required_phase_id is not None and _contains_forbidden_milestone_d(
+        if self.required_phase_id is not None and _contains_forbidden_future_e_plus(
             self.required_phase_id
         ):
             raise ValueError(
-                f"required_phase_id references forbidden Milestone D scope: "
+                f"required_phase_id references forbidden future milestone scope: "
                 f"{self.required_phase_id!r}"
             )
         assert_no_secrets(self.model_dump(mode="json"))
@@ -443,11 +503,198 @@ class VerifiedMilestoneGrant(CanonicalRecord):
     commander_id: NonBlank
     approval_id: NonBlank
     approval_digest: Sha256Hex
+    aggregate_worker_invocations: PositiveInt | None = None
 
 
 def get_milestone_authorization_record_json_schema() -> dict[str, Any]:
     """Generate JSON Schema dynamically from ControllerMilestoneAuthorizationRecord."""
     return ControllerMilestoneAuthorizationRecord.model_json_schema()
+
+
+_HMAC_CANONICAL_FIELDS: tuple[str, ...] = (
+    "approval_id",
+    "commander_id",
+    "project_id",
+    "milestone_id",
+    "approved_scope",
+    "budget_limits",
+    "expires_at",
+    "revision",
+)
+
+
+def _canonicalize_hmac_value(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, datetime):
+        dt = value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.isoformat().replace("+00:00", "Z")
+    if isinstance(value, Mapping):
+        return {str(k): _canonicalize_hmac_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_hmac_value(item) for item in value]
+    return value
+
+
+def _coerce_payload_mapping(payload: Mapping[str, Any] | BaseModel) -> dict[str, Any]:
+    if isinstance(payload, BaseModel):
+        return dict(payload.model_dump(mode="json"))
+    if isinstance(payload, Mapping):
+        return dict(payload)
+    raise MilestoneAuthorizationError("Approval HMAC payload must be a mapping or record model")
+
+
+def _assert_no_symlink_in_path(raw_path: Path) -> None:
+    """Reject any symlink at the leaf path or any ancestor directory before root/anchor."""
+    paths_to_check = [raw_path]
+    if not raw_path.is_absolute():
+        paths_to_check.append(Path.cwd() / raw_path)
+
+    for target in paths_to_check:
+        for candidate in (target, *target.parents):
+            if candidate == candidate.parent:
+                break
+            if candidate.is_symlink():
+                raise MilestoneAuthorizationError(
+                    f"Operator HMAC key path must not contain a symlink: {candidate}"
+                )
+            try:
+                st = os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise MilestoneAuthorizationError(
+                    f"Cannot inspect operator HMAC key path '{candidate}': {exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise MilestoneAuthorizationError(
+                    f"Operator HMAC key path must not contain a symlink: {candidate}"
+                )
+
+
+def load_operator_hmac_key(
+    key_path: Path | str,
+    *,
+    forbidden_roots: Sequence[Path | str] = (),
+) -> bytes:
+    """Load operator HMAC key bytes, failing closed on forbidden roots, symlinks, or empty."""
+    path = Path(key_path)
+    _assert_no_symlink_in_path(path)
+    for raw_root in forbidden_roots:
+        root_path = Path(raw_root)
+        res_root = root_path.resolve()
+        if path.is_absolute() and root_path.is_absolute() and path.is_relative_to(root_path):
+            raise MilestoneAuthorizationError(
+                "Operator HMAC key path cannot reside inside a forbidden root"
+            )
+        if path.resolve(strict=False).is_relative_to(res_root):
+            raise MilestoneAuthorizationError(
+                "Operator HMAC key path cannot reside inside a forbidden root"
+            )
+    if not path.exists():
+        raise MilestoneAuthorizationError(f"Operator HMAC key file not found: {path}")
+    if path.is_symlink():
+        raise MilestoneAuthorizationError(f"Operator HMAC key path must not be a symlink: {path}")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise MilestoneAuthorizationError(f"Cannot resolve operator HMAC key path: {exc}") from exc
+    for raw_root in forbidden_roots:
+        res_root = Path(raw_root).resolve()
+        if resolved.is_relative_to(res_root):
+            raise MilestoneAuthorizationError(
+                "Resolved operator HMAC key path points into a forbidden root"
+            )
+    if not resolved.is_file():
+        raise MilestoneAuthorizationError("Operator HMAC key path must be a regular file")
+    try:
+        raw_bytes = resolved.read_bytes()
+    except OSError as exc:
+        raise MilestoneAuthorizationError(f"Failed reading operator HMAC key: {exc}") from exc
+    if not raw_bytes or not raw_bytes.strip():
+        raise MilestoneAuthorizationError("Operator HMAC key file is empty")
+    return raw_bytes
+
+
+def compute_approval_hmac_sha256(
+    payload: Mapping[str, Any] | BaseModel,
+    secret_bytes: bytes,
+) -> str:
+    """Compute canonical HMAC-SHA256 over the approval record's canonical fields."""
+    if not isinstance(secret_bytes, (bytes, bytearray)) or not secret_bytes:
+        raise MilestoneAuthorizationError("HMAC secret_bytes must be non-empty bytes")
+    payload_dict = _coerce_payload_mapping(payload)
+    canonical = {
+        field: _canonicalize_hmac_value(payload_dict.get(field)) for field in _HMAC_CANONICAL_FIELDS
+    }
+    canonical_bytes = json.dumps(
+        canonical,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hmac.new(bytes(secret_bytes), canonical_bytes, hashlib.sha256).hexdigest()
+
+
+def sign_approval_record_hmac(
+    payload: Mapping[str, Any] | BaseModel,
+    key_path: Path | str,
+    *,
+    forbidden_roots: Sequence[Path | str] = (),
+) -> dict[str, Any]:
+    """Sign an approval payload with the operator HMAC key and attach `hmac_sha256`."""
+    secret_bytes = load_operator_hmac_key(key_path, forbidden_roots=forbidden_roots)
+    signed = _coerce_payload_mapping(payload)
+    signed["hmac_sha256"] = compute_approval_hmac_sha256(signed, secret_bytes)
+    return signed
+
+
+def verify_approval_record_hmac(
+    payload: Mapping[str, Any] | BaseModel,
+    key_path: Path | str,
+    *,
+    forbidden_roots: Sequence[Path | str] = (),
+    now: datetime | None = None,
+) -> bool:
+    """Verify approval record HMAC signature and expiration, failing closed on any mismatch."""
+    secret_bytes = load_operator_hmac_key(key_path, forbidden_roots=forbidden_roots)
+    payload_dict = _coerce_payload_mapping(payload)
+    raw_sig = (
+        payload_dict.get("hmac_sha256")
+        or payload_dict.get("hmac_signature")
+        or payload_dict.get("signature")
+    )
+    if not isinstance(raw_sig, str) or not raw_sig.strip():
+        raise MilestoneAuthorizationError("Missing approval HMAC signature")
+    sig_clean = raw_sig.strip().lower()
+
+    raw_exp = payload_dict.get("expires_at")
+    if raw_exp is not None:
+        if isinstance(raw_exp, datetime):
+            exp_dt = raw_exp
+        elif isinstance(raw_exp, str) and raw_exp.strip():
+            try:
+                exp_dt = datetime.fromisoformat(raw_exp.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise MilestoneAuthorizationError(
+                    f"Malformed expires_at in approval record: {exc}"
+                ) from exc
+        else:
+            raise MilestoneAuthorizationError("Malformed expires_at in approval record")
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=UTC)
+        current_time = now or _utc_now()
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=UTC)
+        if current_time >= exp_dt:
+            raise MilestoneAuthorizationError("External milestone authorization record is expired")
+
+    expected = compute_approval_hmac_sha256(payload_dict, secret_bytes)
+    if not hmac.compare_digest(sig_clean, expected):
+        raise MilestoneAuthorizationError(
+            "Approval record HMAC signature mismatch (tampered or invalid key)"
+        )
+    return True
 
 
 def compute_approval_digest(raw_grant_bytes: bytes) -> str:
@@ -568,12 +815,23 @@ def migrate_legacy_approval_evidence(
 
 def _is_phase_allowed(phase_id: str, record: ControllerMilestoneAuthorizationRecord) -> bool:
     p_low = phase_id.strip().lower()
-    if _contains_forbidden_milestone_d(p_low):
+    if _contains_forbidden_future_e_plus(p_low):
+        return False
+    norm_ms = _normalize_milestone_id(record.milestone_id)
+    if _is_milestone_d_token(p_low) and norm_ms != "milestone-d":
+        return False
+    if (
+        norm_ms == "milestone-d"
+        and p_low not in _MILESTONE_D_WORKSTREAMS
+        and not any(
+            p_low.startswith(f"{w}-") or p_low.endswith(f"-{w}") for w in _MILESTONE_D_WORKSTREAMS
+        )
+    ):
         return False
     ws_set = {w.strip().lower() for w in record.approved_scope.workstreams}
     if any(p_low == w or p_low.startswith(f"{w}-") or p_low.endswith(f"-{w}") for w in ws_set):
         return True
-    if _normalize_milestone_id(record.milestone_id) == "milestone-c":
+    if norm_ms == "milestone-c":
         mapped = _C_PHASE_ALIASES.get(p_low)
         if mapped is not None and mapped in ws_set:
             return True
@@ -582,11 +840,20 @@ def _is_phase_allowed(phase_id: str, record: ControllerMilestoneAuthorizationRec
     return False
 
 
+def _authorization_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the record from its operator signature envelope without verifying it."""
+    envelope = {"hmac_sha256", "hmac_signature", "signature", "budget_limits", "revision"}
+    return {key: value for key, value in raw.items() if key not in envelope}
+
+
 def load_and_verify_milestone_authorization(
     trust_ctx: MilestoneAuthorizationTrustContext,
     *,
     phase_id: str | None = None,
     in_scope_paths: Sequence[str] = (),
+    planned_task_id: str | None = None,
+    runtime_task_id: str | None = None,
+    runtime_source_sha: str | None = None,
     now: datetime | None = None,
 ) -> VerifiedMilestoneGrant:
     """Load and fail-closed verify an external milestone authorization record."""
@@ -627,8 +894,22 @@ def load_and_verify_milestone_authorization(
         )
 
     assert_no_secrets(raw_obj)
+    current_time = now or _utc_now()
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=UTC)
+
+    record_obj: dict[str, Any] = raw_obj
+    if ctx.hmac_key_path is not None:
+        verify_approval_record_hmac(
+            raw_obj,
+            ctx.hmac_key_path,
+            forbidden_roots=ctx.excluded_roots,
+            now=current_time,
+        )
+        record_obj = _authorization_payload(raw_obj)
+
     try:
-        record = ControllerMilestoneAuthorizationRecord.model_validate(raw_obj)
+        record = ControllerMilestoneAuthorizationRecord.model_validate(record_obj)
     except Exception as exc:
         raise MilestoneAuthorizationError(
             f"Malformed ControllerMilestoneAuthorizationRecord: {exc}"
@@ -639,9 +920,6 @@ def load_and_verify_milestone_authorization(
             f"Milestone authorization record is not APPROVED (decision={record.decision})"
         )
 
-    current_time = now or _utc_now()
-    if current_time.tzinfo is None:
-        current_time = current_time.replace(tzinfo=UTC)
     if record.expires_at is not None:
         exp_time = (
             record.expires_at
@@ -705,6 +983,52 @@ def load_and_verify_milestone_authorization(
                 f"{list(record.approved_scope.allowed_path_prefixes)}"
             )
 
+    runtime = runtime_task_id is not None or runtime_source_sha is not None
+    if ctx.expected_revision is not None:
+        revision = raw_obj.get("revision")
+        if (
+            ctx.hmac_key_path is None
+            or type(revision) is not int
+            or revision != ctx.expected_revision
+        ):
+            raise MilestoneAuthorizationError("Runtime grant revision mismatch")
+    if planned_task_id is not None or runtime:
+        if planned_task_id is not None and runtime:
+            raise MilestoneAuthorizationError("Provide either a planned task or a runtime task")
+        scope = record.approved_scope
+        if ctx.hmac_key_path is None or record.expires_at is None:
+            raise MilestoneAuthorizationError("Runtime admission requires an expiring HMAC grant")
+        if ctx.expected_revision is None:
+            raise MilestoneAuthorizationError("Runtime grant revision mismatch")
+        task_id = runtime_task_id if runtime else planned_task_id
+        if task_id not in scope.task_ids or not phase_id or not in_scope_paths:
+            raise MilestoneAuthorizationError("Runtime task or execution scope is not approved")
+        if ctx.required_phase_id is not None and phase_id != ctx.required_phase_id:
+            raise MilestoneAuthorizationError("Runtime phase differs from the pinned phase")
+        if not scope.baseline_commit_sha or (
+            runtime and runtime_source_sha != scope.baseline_commit_sha
+        ):
+            raise MilestoneAuthorizationError("Runtime source SHA differs from approved baseline")
+        if ctx.approved_plan_path is None or scope.plan_sha256 is None:
+            raise MilestoneAuthorizationError("Runtime admission requires an approved plan")
+        plan = _resolve_trusted_record_path(
+            ctx.approved_plan_path,
+            trusted_external_root=ctx.trusted_external_root,
+            excluded_roots=ctx.excluded_roots,
+        )
+        try:
+            plan_sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise MilestoneAuthorizationError("Cannot read approved runtime plan") from exc
+        if not hmac.compare_digest(plan_sha, scope.plan_sha256):
+            raise MilestoneAuthorizationError("Approved runtime plan digest mismatch")
+
+    limits = raw_obj.get("budget_limits", {}) if ctx.hmac_key_path is not None else {}
+    if not isinstance(limits, dict):
+        raise MilestoneAuthorizationError("Invalid signed budget limits")
+    aggregate = limits.get("aggregate_worker_invocations")
+    if "aggregate_worker_invocations" in limits and (type(aggregate) is not int or aggregate < 1):
+        raise MilestoneAuthorizationError("Invalid signed aggregate Worker limit")
     return VerifiedMilestoneGrant(
         record=record,
         record_path=resolved_path,
@@ -715,6 +1039,23 @@ def load_and_verify_milestone_authorization(
         commander_id=record.commander_id,
         approval_id=record.approval_id,
         approval_digest=record.approval_digest,
+        aggregate_worker_invocations=aggregate,
+    )
+
+
+def verify_milestone_authorization_record(
+    trust_ctx: MilestoneAuthorizationTrustContext,
+    *,
+    phase_id: str | None = None,
+    in_scope_paths: Sequence[str] = (),
+    now: datetime | None = None,
+) -> VerifiedMilestoneGrant:
+    """Verify a milestone authorization record using the supplied trust context."""
+    return load_and_verify_milestone_authorization(
+        trust_ctx,
+        phase_id=phase_id,
+        in_scope_paths=in_scope_paths,
+        now=now,
     )
 
 
@@ -816,10 +1157,15 @@ __all__ = [
     "MilestoneAuthorizationTrustContext",
     "VerifiedMilestoneGrant",
     "compute_approval_digest",
+    "compute_approval_hmac_sha256",
     "get_milestone_authorization_record_json_schema",
     "issue_milestone_authorization_record",
     "load_and_verify_milestone_authorization",
+    "load_operator_hmac_key",
     "main",
     "migrate_legacy_approval_evidence",
     "requires_external_milestone_trust",
+    "sign_approval_record_hmac",
+    "verify_approval_record_hmac",
+    "verify_milestone_authorization_record",
 ]

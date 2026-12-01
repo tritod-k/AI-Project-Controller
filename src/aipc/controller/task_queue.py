@@ -7,10 +7,15 @@ quota-exhaustion preservation, bounded retries, and secret-free atomic persisten
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
-from collections.abc import Sequence
+import sys
+import threading
+import time
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -47,6 +52,21 @@ _PROHIBITED_MILESTONE_PREFIXES: tuple[str, ...] = (
     "d02",
     "d03",
 )
+_STRICTLY_BLOCKED_FUTURE_PREFIXES: tuple[str, ...] = (
+    "phase-25",
+    "phase_25",
+    "phase25",
+    "aipc-2.0",
+    "aipc-2-",
+    "aipc_2_0",
+    "aipc2",
+)
+_STRICTLY_BLOCKED_FUTURE_RE = re.compile(
+    r"(?<![a-z0-9])(?:milestone[-_][e-z]|workstream[-_][e-z]|"
+    r"aipc[-_.]?2\.?0[-_.]?[e-z]|"
+    r"(?!p(?:0[0-9]|1\d|2[0-4])(?![a-z0-9])|r0[1-9](?![a-z0-9]))(?:[e-z]0[1-9]|[e-z][1-9]\d)|"
+    r"d0[4-9]|d[1-9]\d|phase[-_]?(?:2[5-9]|[3-9]\d|[1-9]\d{2,}))(?![a-z0-9])"
+)
 
 
 _MILESTONE_C_BASELINE_SHA = "849c86684867487f6f0ad8eb54c603cba240dd34"
@@ -61,6 +81,7 @@ _AUTHORIZED_MILESTONE_C_WORKSTREAMS: frozenset[str] = frozenset({"c01", "c02", "
 _AUTHORIZED_MILESTONE_C5_WORKSTREAMS: frozenset[str] = frozenset({"rg01", "rg02", "rg03", "rg04"})
 _AUTHORIZED_MILESTONE_C6_WORKSTREAMS: frozenset[str] = frozenset({"cisl01", "cisl02", "cisl03"})
 _AUTHORIZED_MILESTONE_C7_WORKSTREAMS: frozenset[str] = frozenset({"rce01", "rce02", "rce03"})
+_AUTHORIZED_MILESTONE_D_WORKSTREAMS: frozenset[str] = frozenset({"d01", "d02", "d03"})
 _AUTHORIZED_MILESTONE_C_IDS: frozenset[str] = frozenset({"milestone-c", "aipc-2.0-milestone-c"})
 _AUTHORIZED_MILESTONE_C5_IDS: frozenset[str] = frozenset(
     {"milestone-c5", "milestone_c5", "milestone-c.5", "milestone_c.5", "c.5"}
@@ -70,6 +91,9 @@ _AUTHORIZED_MILESTONE_C6_IDS: frozenset[str] = frozenset(
 )
 _AUTHORIZED_MILESTONE_C7_IDS: frozenset[str] = frozenset(
     {"milestone-c7", "milestone_c7", "milestone-c.7", "milestone_c.7", "c.7"}
+)
+_AUTHORIZED_MILESTONE_D_IDS: frozenset[str] = frozenset(
+    {"milestone-d", "milestone_d", "workstream-d", "workstream_d"}
 )
 _AUTHORIZED_MILESTONE_C_COMPOSITE_PHASES: frozenset[str] = frozenset(
     {"milestone-c-repair", "milestone-c-docs", "milestone-c-hydrogen"}
@@ -106,6 +130,9 @@ _MILESTONE_C6_TOKEN_RE = re.compile(
 _MILESTONE_C7_TOKEN_RE = re.compile(
     r"(?<![a-z0-9])(?:milestone[-_]c\.?7|workstream[-_]c\.?7|c\.7|rce0[1-3])(?![0-9])"
 )
+_MILESTONE_D_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9])(?:milestone[-_]?d|workstream[-_]?d|d0[1-3])(?![0-9])"
+)
 _FORBIDDEN_WORKSTREAM_RE = re.compile(
     r"(?<![a-z0-9])(?:c(?:0[4-9]|[1-9]\d)|d(?:0[1-9]|[1-9]\d)|rg(?:00|0[5-9]|[1-9]\d)|"
     r"cisl(?:00|0[4-9]|[1-9]\d)|rce(?:00|0[4-9]|[1-9]\d))(?![0-9])"
@@ -118,9 +145,30 @@ def _utc_now() -> datetime:
 
 def _is_unapproved_future_scope(text: str) -> bool:
     lowered = text.strip().lower()
+    if _STRICTLY_BLOCKED_FUTURE_RE.search(lowered):
+        return True
     return any(
         lowered.startswith(prefix) or prefix in lowered for prefix in _PROHIBITED_MILESTONE_PREFIXES
     )
+
+
+def _is_strictly_blocked_future_scope(text: str) -> bool:
+    lowered = text.strip().lower()
+    if _STRICTLY_BLOCKED_FUTURE_RE.search(lowered):
+        return True
+    return any(
+        lowered.startswith(prefix) or prefix in lowered
+        for prefix in _STRICTLY_BLOCKED_FUTURE_PREFIXES
+    )
+
+
+def _is_milestone_d_scope(text: str) -> bool:
+    lowered = text.strip().lower()
+    if _is_strictly_blocked_future_scope(lowered):
+        return False
+    if lowered in _AUTHORIZED_MILESTONE_D_IDS:
+        return True
+    return bool(_MILESTONE_D_TOKEN_RE.search(lowered))
 
 
 def _is_milestone_c5_scope(text: str) -> bool:
@@ -170,7 +218,7 @@ def _normalize_c5_milestone_id(milestone_id: str) -> str:
 
 def _is_authorized_milestone_identifier(milestone_id: str) -> bool:
     low = milestone_id.strip().lower()
-    if _is_unapproved_future_scope(low) and low not in _AUTHORIZED_MILESTONE_C_IDS:
+    if _is_strictly_blocked_future_scope(low) and low not in _AUTHORIZED_MILESTONE_C_IDS:
         return False
     return (
         low in _AUTHORIZED_LEGACY_MILESTONE_IDS
@@ -178,6 +226,7 @@ def _is_authorized_milestone_identifier(milestone_id: str) -> bool:
         or low in _AUTHORIZED_MILESTONE_C5_IDS
         or low in _AUTHORIZED_MILESTONE_C6_IDS
         or low in _AUTHORIZED_MILESTONE_C7_IDS
+        or low in _AUTHORIZED_MILESTONE_D_IDS
     )
 
 
@@ -335,13 +384,14 @@ def _is_phase_in_workstreams(
     is_c5: bool = False,
     is_c6: bool = False,
     is_c7: bool = False,
+    is_d: bool = False,
 ) -> bool:
     if any(
         phase_low == w or phase_low.startswith(f"{w}-") or phase_low.endswith(f"-{w}")
         for w in workstreams
     ):
         return True
-    if is_c5 or is_c6 or is_c7:
+    if is_c5 or is_c6 or is_c7 or is_d:
         return False
     mapped = _MILESTONE_C_PHASE_ALIASES.get(phase_low)
     if mapped is not None:
@@ -495,6 +545,7 @@ class QueuedTaskStatus(StrEnum):
     WAITING_PROVIDER = "WAITING_PROVIDER"
     WAITING_HUMAN = "WAITING_HUMAN"
     REPAIR_REQUIRED = "REPAIR_REQUIRED"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
     COMPLETED = "COMPLETED"
     BLOCKED = "BLOCKED"
     DEFERRED = "DEFERRED"
@@ -525,7 +576,7 @@ class ApprovedTaskContract(CanonicalRecord):
             ("milestone_id", self.milestone_id),
             ("title", self.title),
         ):
-            if _is_unapproved_future_scope(val):
+            if _is_strictly_blocked_future_scope(val):
                 raise ValueError(
                     f"{field_name} references unapproved future roadmap scope: '{val}'"
                 )
@@ -545,7 +596,94 @@ class ApprovedTaskContract(CanonicalRecord):
         is_c = any(
             _is_milestone_c_scope(val) for val in (self.milestone_id, self.phase_id, self.task_id)
         )
-        if is_c5:
+        is_d = any(
+            _is_milestone_d_scope(val) for val in (self.milestone_id, self.phase_id, self.task_id)
+        )
+        if is_d:
+            if self.milestone_id.strip().lower() not in _AUTHORIZED_MILESTONE_D_IDS:
+                raise ValueError(
+                    f"milestone_id {self.milestone_id!r} cannot host Milestone D task/phase scope"
+                )
+            if self.approval_id is None:
+                raise ValueError(
+                    "Milestone D task contract requires an explicit approval_id "
+                    "reference to an external Controller-owned authorization record"
+                )
+            p_low = self.phase_id.strip().lower()
+            if _is_strictly_blocked_future_scope(p_low) or not _is_phase_in_workstreams(
+                p_low, set(_AUTHORIZED_MILESTONE_D_WORKSTREAMS), is_d=True
+            ):
+                raise ValueError(
+                    f"phase_id {self.phase_id!r} is outside authorized Milestone D D01-D03 scope"
+                )
+            if self.approval_evidence_path is None or not self.approval_evidence_path.strip():
+                raise ValueError(
+                    "Milestone D task contract requires an explicit approval_evidence_path "
+                    "to persisted authorization evidence"
+                )
+            from aipc.controller.milestone_authorization import (
+                ControllerMilestoneAuthorizationRecord,
+                _authorization_payload,
+                _is_phase_allowed,
+                _matches_prefix,
+                _normalize_milestone_id,
+                _normalize_rel_path,
+            )
+
+            evidence_path = Path(self.approval_evidence_path.strip())
+            if not evidence_path.is_file():
+                raise ValueError(
+                    f"Milestone authorization evidence file not found: {evidence_path}"
+                )
+            if evidence_path.suffix.lower() in (".yaml", ".yml"):
+                raise ValueError("YAML-only milestone authorization records are prohibited")
+            try:
+                raw_obj = load_json(evidence_path)
+                assert_no_secrets(raw_obj)
+                record = ControllerMilestoneAuthorizationRecord.model_validate(
+                    _authorization_payload(raw_obj)
+                )
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(f"Invalid Milestone D authorization evidence: {exc}") from exc
+            if record.decision != "APPROVED":
+                raise ValueError(
+                    f"Milestone D authorization is not APPROVED (decision={record.decision})"
+                )
+            if record.approval_id != self.approval_id:
+                raise ValueError(
+                    f"approval_id mismatch: expected {self.approval_id!r}, "
+                    f"got {record.approval_id!r}"
+                )
+            if _normalize_milestone_id(record.milestone_id) != _normalize_milestone_id(
+                self.milestone_id
+            ):
+                raise ValueError(
+                    f"milestone_id mismatch: expected {self.milestone_id!r}, "
+                    f"got {record.milestone_id!r}"
+                )
+            if not _is_phase_allowed(self.phase_id, record):
+                raise ValueError(
+                    f"phase_id {self.phase_id!r} is outside authorized Milestone D workstream scope"
+                )
+            for raw_path in self.in_scope:
+                norm = _normalize_rel_path(raw_path, label="in_scope")
+                if any(
+                    _matches_prefix(norm, out_p)
+                    for out_p in record.approved_scope.out_of_scope_paths
+                ):
+                    raise ValueError(
+                        f"Path {raw_path!r} is explicitly out_of_scope in Milestone D authorization"
+                    )
+                if not any(
+                    _matches_prefix(norm, allowed_p)
+                    for allowed_p in record.approved_scope.allowed_path_prefixes
+                ):
+                    raise ValueError(
+                        f"Path {raw_path!r} is outside authorized Milestone D path prefixes"
+                    )
+        elif is_c5:
             if self.milestone_id.strip().lower() not in _AUTHORIZED_MILESTONE_C5_IDS:
                 raise ValueError(
                     f"milestone_id {self.milestone_id!r} cannot host Milestone C.5 task/phase scope"
@@ -674,6 +812,8 @@ class TaskAttemptLedger(CanonicalRecord):
 
     attempt: StrictInt = Field(ge=1)
     attempt_id: Identifier
+    operation_id: NonEmptyStr | None = None
+    reservation_id: NonEmptyStr | None = None
     worker_id: Identifier
     provider: Identifier
     dispatch_stage: Literal[
@@ -695,6 +835,8 @@ class TaskAttemptLedger(CanonicalRecord):
     failure_reason: NonEmptyStr | None = None
     started_at: datetime
     completed_at: datetime | None = None
+    worker_receipt_sha256: NonEmptyStr | None = None
+    worker_receipt_path: NonEmptyStr | None = None
 
     @model_validator(mode="after")
     def validate_no_secrets(self) -> Self:
@@ -709,12 +851,17 @@ class QueuedTaskRecord(CanonicalRecord):
     status: QueuedTaskStatus = QueuedTaskStatus.PENDING
     current_attempt: StrictInt = Field(default=0, ge=0)
     active_attempt_id: Identifier | None = None
+    operation_id: NonEmptyStr | None = None
     last_candidate_sha: Commit | None = None
     last_evidence_root: NonEmptyStr | None = None
     attempts: tuple[TaskAttemptLedger, ...] = ()
     interruption_reason: NonEmptyStr | None = None
     blocker_reason: NonEmptyStr | None = None
+    reconciliation_required: StrictBool = False
+    reconciliation_reason: NonEmptyStr | None = None
     recovery_cleared_for_attempt: StrictInt | None = None
+    contract_history: tuple[ApprovedTaskContract, ...] = ()
+    recovery_authority_sha256: NonEmptyStr | None = None
 
     @model_validator(mode="after")
     def validate_record_invariants(self) -> Self:
@@ -747,12 +894,15 @@ class TaskQueueSnapshot(CanonicalRecord):
     stop_at_milestone_boundary: Literal[True] = True
     approval_id: Identifier | None = None
     approval_evidence_path: str | None = None
+    reconciliation_required: StrictBool = False
+    reconciliation_reasons: tuple[NonEmptyStr, ...] = ()
+    unresolved_reservation_ids: tuple[NonEmptyStr, ...] = ()
     tasks: tuple[QueuedTaskRecord, ...] = Field(min_length=1)
     updated_at: datetime
 
     @model_validator(mode="after")
     def validate_queue_graph(self) -> Self:
-        if _is_unapproved_future_scope(
+        if _is_strictly_blocked_future_scope(
             self.milestone_id
         ) or not _is_authorized_milestone_identifier(self.milestone_id):
             raise ValueError(
@@ -808,6 +958,82 @@ class TaskQueueSnapshot(CanonicalRecord):
         return self
 
 
+_PROCESS_QUEUE_LEDGER_LOCK = threading.RLock()
+_QUEUE_LEDGER_LOCK_STATE = threading.local()
+
+
+def _resolve_queue_ledger_lock_path(queue: object, ledger: object) -> Path | None:
+    for obj in (queue, ledger):
+        if obj is None:
+            continue
+        candidate = getattr(obj, "_path", obj)
+        if isinstance(candidate, str) and not candidate.strip():
+            continue
+        if isinstance(candidate, (Path, str, os.PathLike)):
+            return Path(os.fspath(candidate)).resolve().parent / ".queue_ledger_consistency.lock"
+    return None
+
+
+@contextlib.contextmanager
+def _acquire_queue_ledger_lock(queue: object, ledger: object) -> Iterator[None]:
+    """Serialize queue/ledger dispatch and consistency operations across threads and processes."""
+    lock_path = _resolve_queue_ledger_lock_path(queue, ledger)
+    with _PROCESS_QUEUE_LEDGER_LOCK:
+        if lock_path is None:
+            yield
+            return
+        held_paths: set[Path] | None = getattr(_QUEUE_LEDGER_LOCK_STATE, "held_paths", None)
+        if held_paths is None:
+            held_paths = set()
+            _QUEUE_LEDGER_LOCK_STATE.held_paths = held_paths
+        if lock_path in held_paths:
+            yield
+            return
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+b")
+        locked = False
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                locked = True
+            held_paths.add(lock_path)
+            try:
+                yield
+            finally:
+                held_paths.discard(lock_path)
+        finally:
+            try:
+                if locked:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+
 class PersistentTaskQueue:
     """Deterministic persistent task queue integrated with Controller and Recovery rules."""
 
@@ -853,9 +1079,11 @@ class PersistentTaskQueue:
         in_scope_paths: Sequence[str],
         task_id: str | None = None,
         override_trust_ctx: MilestoneAuthorizationTrustContext | None = None,
+        candidate_sha: str | None = None,
+        expected_approval_id: str | None = None,
     ) -> None:
         from aipc.controller.milestone_authorization import (
-            _contains_forbidden_milestone_d,
+            _contains_forbidden_future_e_plus,
             _normalize_milestone_id,
             load_and_verify_milestone_authorization,
             requires_external_milestone_trust,
@@ -863,11 +1091,10 @@ class PersistentTaskQueue:
 
         for val in (milestone_id, phase_id, task_id):
             if val is not None and (
-                _contains_forbidden_milestone_d(val) or _is_unapproved_future_scope(val)
+                _contains_forbidden_future_e_plus(val) or _is_strictly_blocked_future_scope(val)
             ):
                 raise ControllerError(
-                    f"Milestone/phase {val!r} references strictly blocked "
-                    "Milestone D / future scope"
+                    f"Milestone/phase {val!r} references strictly blocked future scope"
                 )
         if (
             self._milestone_trust_context is not None
@@ -892,11 +1119,17 @@ class PersistentTaskQueue:
             return
 
         try:
+            planning = effective_ctx.expected_revision is not None and candidate_sha is None
             verified = load_and_verify_milestone_authorization(
                 effective_ctx,
                 phase_id=phase_id,
                 in_scope_paths=in_scope_paths,
+                planned_task_id=task_id if planning else None,
+                runtime_task_id=task_id if candidate_sha is not None else None,
+                runtime_source_sha=candidate_sha,
             )
+            if expected_approval_id is not None and verified.approval_id != expected_approval_id:
+                raise ControllerError("Queue approval differs from the signed grant")
             if verified.project_id != project_id:
                 raise ControllerError(
                     f"External milestone grant project_id {verified.project_id!r} "
@@ -926,6 +1159,8 @@ class PersistentTaskQueue:
         snapshot_evidence_path: str | None = None,
         extra_paths: Sequence[str] = (),
     ) -> None:
+        if _is_milestone_d_scope(milestone_id) and _is_milestone_d_scope(contract.milestone_id):
+            return
         is_c5 = any(
             _is_milestone_c5_scope(val)
             for val in (milestone_id, contract.milestone_id, contract.phase_id, contract.task_id)
@@ -1001,7 +1236,7 @@ class PersistentTaskQueue:
         milestone_trust_context: MilestoneAuthorizationTrustContext | None = None,
     ) -> TaskQueueSnapshot:
         """Create and persist a validated milestone task queue from approved contracts."""
-        if _is_unapproved_future_scope(milestone_id):
+        if _is_strictly_blocked_future_scope(milestone_id):
             raise ControllerError(
                 f"unapproved milestone '{milestone_id}': Phase 25 / AIPC 2.0 is forbidden"
             )
@@ -1020,6 +1255,9 @@ class PersistentTaskQueue:
                 in_scope_paths=contract.in_scope,
                 task_id=contract.task_id,
                 override_trust_ctx=milestone_trust_context,
+                expected_approval_id=(
+                    contract.approval_id if _is_milestone_d_scope(milestone_id) else None
+                ),
             )
             self._verify_milestone_c_authorization(
                 project_id=project_id,
@@ -1091,34 +1329,215 @@ class PersistentTaskQueue:
     def next_eligible_task(self) -> QueuedTaskRecord | None:
         """Return the next task eligible for dispatch, or None if blocked/complete.
 
-        Refuses dispatch if any task is currently RUNNING, INTERRUPTED, WAITING_PROVIDER,
-        or WAITING_HUMAN, or if the milestone boundary has been reached.
+        Refuses dispatch if a queue-level reconciliation blocker is active, if any task is
+        currently RUNNING, INTERRUPTED, WAITING_PROVIDER, WAITING_HUMAN, or
+        RECONCILIATION_REQUIRED, or if the milestone boundary has been reached.
         """
-        snap = self._refresh_eligibility(self.load())
-        self._save(snap)
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self._refresh_eligibility(self.load())
+            self._save(snap)
 
-        if all(t.status == QueuedTaskStatus.COMPLETED for t in snap.tasks):
-            return None
-
-        blocking_statuses = {
-            QueuedTaskStatus.RUNNING,
-            QueuedTaskStatus.INTERRUPTED,
-            QueuedTaskStatus.WAITING_PROVIDER,
-            QueuedTaskStatus.WAITING_HUMAN,
-        }
-        for item in snap.tasks:
-            if item.status in blocking_statuses:
+            if snap.reconciliation_required or snap.unresolved_reservation_ids:
                 return None
 
-        status_by_id = {t.contract.task_id: t.status for t in snap.tasks}
-        for item in snap.tasks:
-            if item.status in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED):
-                if all(
-                    status_by_id.get(dep) == QueuedTaskStatus.COMPLETED
-                    for dep in item.contract.depends_on
+            if all(t.status == QueuedTaskStatus.COMPLETED for t in snap.tasks):
+                return None
+
+            blocking_statuses = {
+                QueuedTaskStatus.RUNNING,
+                QueuedTaskStatus.INTERRUPTED,
+                QueuedTaskStatus.WAITING_PROVIDER,
+                QueuedTaskStatus.WAITING_HUMAN,
+                QueuedTaskStatus.RECONCILIATION_REQUIRED,
+            }
+            for item in snap.tasks:
+                if item.status in blocking_statuses or item.reconciliation_required:
+                    return None
+
+            status_by_id = {t.contract.task_id: t.status for t in snap.tasks}
+            for item in snap.tasks:
+                if item.status in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED):
+                    if all(
+                        status_by_id.get(dep) == QueuedTaskStatus.COMPLETED
+                        for dep in item.contract.depends_on
+                    ):
+                        return item
+            return None
+
+    def reserve_and_begin_dispatch(
+        self,
+        task_id: str,
+        *,
+        ledger: object,
+        worker_id: str,
+        provider: str,
+        operation_id: str,
+        attempt_id: str | None = None,
+        candidate_sha: str = "0" * 40,
+        review_id: str | None = None,
+        route: str = "REVIEW_COORDINATOR",
+        target_paths: tuple[str, ...] | None = None,
+    ) -> tuple[object, QueuedTaskRecord]:
+        """Atomically reserve attempt budget and begin task dispatch under one shared lock."""
+        with contextlib.ExitStack() as lock_stack:
+            lock_stack.enter_context(_acquire_queue_ledger_lock(self, ledger))
+            lock_stack.enter_context(_acquire_queue_ledger_lock(None, ledger))
+
+            snap = self._refresh_eligibility(self.load())
+            if snap.reconciliation_required or snap.unresolved_reservation_ids:
+                raise ControllerError(
+                    "RECONCILIATION_REQUIRED: queue-level budget consistency blocker active; "
+                    "human reconciliation required before dispatch"
+                )
+            by_id = {t.contract.task_id: t for t in snap.tasks}
+            if task_id not in by_id:
+                raise ControllerError(f"unapproved or unknown task_id '{task_id}'")
+            for other in snap.tasks:
+                if (
+                    other.status == QueuedTaskStatus.RECONCILIATION_REQUIRED
+                    or other.reconciliation_required
                 ):
-                    return item
-        return None
+                    raise ControllerError(
+                        "RECONCILIATION_REQUIRED: queue/budget consistency reconciliation "
+                        f"required for task '{other.contract.task_id}' before dispatch"
+                    )
+                if other.status == QueuedTaskStatus.RUNNING:
+                    raise ControllerError(
+                        f"duplicate dispatch rejected: task '{other.contract.task_id}' is RUNNING"
+                    )
+                if other.status == QueuedTaskStatus.INTERRUPTED:
+                    raise ControllerError(
+                        f"interrupted task '{other.contract.task_id}' "
+                        "requires Recovery before dispatch"
+                    )
+
+            target = by_id[task_id]
+            if target.status not in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED):
+                raise ControllerError(
+                    f"task '{task_id}' is not eligible for dispatch (status={target.status})"
+                )
+            runtime_ctx = self._milestone_trust_context
+            strict_runtime = runtime_ctx is not None and runtime_ctx.expected_revision is not None
+            if strict_runtime and route == "INITIAL_WORKER_DISPATCH" and target_paths is None:
+                target_paths = target.contract.in_scope
+            if strict_runtime:
+                if (
+                    self._policy_trust_context is None
+                    or self._policy_trust_context.milestone_trust_context != runtime_ctx
+                ):
+                    raise ControllerError("Runtime Queue and ledger must share signed authority")
+                self._verify_external_milestone_trust_context(
+                    project_id=snap.project_id,
+                    milestone_id=snap.milestone_id,
+                    phase_id=target.contract.phase_id,
+                    in_scope_paths=(*target.contract.in_scope, *(target_paths or ())),
+                    task_id=target.contract.task_id,
+                    candidate_sha=candidate_sha,
+                    expected_approval_id=target.contract.approval_id,
+                )
+            if target.recovery_authority_sha256 is not None:
+                if not strict_runtime or self._policy_trust_context is None:
+                    raise ControllerError("Recovery dispatch requires its signed runtime authority")
+                _, recovery = self._admit_authenticated_recovery_with_plan(
+                    ledger=ledger,
+                    authority=runtime_ctx,
+                    policy_trust_context=self._policy_trust_context,
+                )
+                binding = recovery.get("dispatch_binding", {})
+                if (
+                    not isinstance(binding, dict)
+                    or binding.get("worker_id") != worker_id
+                    or binding.get("provider_id") != provider
+                    or recovery.get("dispatch_operation_id") != operation_id
+                ):
+                    raise ControllerError("Recovery dispatch differs from signed operation/actor")
+            next_attempt_num = target.current_attempt + 1
+            expected_attempt_id = f"att-{next_attempt_num:02d}-{task_id}"
+
+            clean_op = operation_id.strip() if isinstance(operation_id, str) else ""
+            if not clean_op:
+                raise ValueError("operation_id must be a non-empty string")
+            if attempt_id is not None and (
+                not isinstance(attempt_id, str) or attempt_id.strip() != expected_attempt_id
+            ):
+                raise ValueError(
+                    f"attempt_id '{attempt_id}' does not match canonical next "
+                    f"attempt_id '{expected_attempt_id}'"
+                )
+
+            already_reserved = False
+            loaded_policy = None
+            if self._policy_trust_context is not None:
+                from aipc.controller.repair_budget import load_policy_trust_context
+
+                loaded_policy = load_policy_trust_context(self._policy_trust_context)
+            if hasattr(ledger, "load"):
+                existing_state = (
+                    ledger.load(
+                        loaded_policy=loaded_policy, trust_context=self._policy_trust_context
+                    )
+                    if loaded_policy is not None
+                    else ledger.load()
+                )
+                if existing_state.project_id != snap.project_id:
+                    raise ControllerError("Queue and budget ledger belong to different projects")
+                if strict_runtime and (existing_state.milestone_id, existing_state.approval_id) != (
+                    snap.milestone_id,
+                    snap.approval_id,
+                ):
+                    raise ControllerError("Runtime ledger milestone or approval differs from queue")
+                already_reserved = any(
+                    r.operation_id == clean_op for r in existing_state.reservations.values()
+                )
+
+            ledger_path_raw = getattr(ledger, "_path", None)
+            budget_ledger_path = (
+                Path(os.fspath(ledger_path_raw)).resolve()
+                if isinstance(ledger_path_raw, (Path, str, os.PathLike))
+                else None
+            )
+
+            reservation = ledger.reserve_attempt_budget(  # type: ignore[attr-defined]
+                task_id=task_id,
+                operation_id=clean_op,
+                attempt_id=expected_attempt_id,
+                attempt=next_attempt_num,
+                candidate_sha=candidate_sha,
+                review_id=review_id,
+                route=route,
+                target_paths=target_paths,
+                **(
+                    {"loaded_policy": loaded_policy, "trust_context": self._policy_trust_context}
+                    if loaded_policy is not None
+                    else {}
+                ),
+            )
+            try:
+                dispatched = self.begin_dispatch(
+                    task_id,
+                    worker_id=worker_id,
+                    provider=provider,
+                    target_paths=target_paths,
+                    operation_id=clean_op,
+                    expected_attempt_id=expected_attempt_id,
+                    budget_ledger_path=budget_ledger_path,
+                    runtime_source_sha=candidate_sha if strict_runtime else None,
+                )
+            except Exception:
+                res_id = getattr(reservation, "reservation_id", None)
+                if (
+                    not already_reserved
+                    and isinstance(res_id, str)
+                    and getattr(reservation, "status", None) == "RESERVED"
+                    and hasattr(ledger, "release_attempt_budget")
+                ):
+                    with contextlib.suppress(Exception):
+                        ledger.release_attempt_budget(  # type: ignore[attr-defined]
+                            reservation_id=res_id,
+                            reason="atomic_dispatch_aborted_before_running",
+                        )
+                raise
+            return reservation, dispatched
 
     def begin_dispatch(
         self,
@@ -1128,196 +1547,978 @@ class PersistentTaskQueue:
         provider: str,
         target_paths: tuple[str, ...] | None = None,
         repair_reservation_id: str | None = None,
+        operation_id: str | None = None,
+        expected_attempt_id: str | None = None,
         budget_ledger_path: Path | None = None,
         policy_trust_context: PolicyTrustContext | None = None,
         milestone_trust_context: MilestoneAuthorizationTrustContext | None = None,
+        runtime_source_sha: str | None = None,
     ) -> QueuedTaskRecord:
         """Record dispatch intent for an eligible task and return the updated record."""
-        snap = self._refresh_eligibility(self.load())
-        by_id = {t.contract.task_id: t for t in snap.tasks}
-        if task_id not in by_id:
-            raise ControllerError(f"unapproved or unknown task_id '{task_id}'")
-
-        for other in snap.tasks:
-            if other.status == QueuedTaskStatus.RUNNING:
-                raise ControllerError(
-                    f"duplicate dispatch rejected: task '{other.contract.task_id}' is RUNNING"
-                )
-            if other.status == QueuedTaskStatus.INTERRUPTED:
-                raise ControllerError(
-                    f"interrupted task '{other.contract.task_id}' requires Recovery before dispatch"
-                )
-
-        target = by_id[task_id]
-        self._verify_external_milestone_trust_context(
-            project_id=snap.project_id,
-            milestone_id=snap.milestone_id,
-            phase_id=target.contract.phase_id,
-            in_scope_paths=(*target.contract.in_scope, *(target_paths or ())),
-            task_id=target.contract.task_id,
-            override_trust_ctx=milestone_trust_context,
-        )
-        self._verify_milestone_c_authorization(
-            project_id=snap.project_id,
-            milestone_id=snap.milestone_id,
-            contract=target.contract,
-            snapshot_evidence_path=snap.approval_evidence_path,
-            extra_paths=target_paths or (),
-        )
-        if target.status not in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED):
-            raise ControllerError(
-                f"task '{task_id}' is not eligible for dispatch (status={target.status})"
+        with contextlib.ExitStack() as lock_stack:
+            lock_stack.enter_context(
+                _acquire_queue_ledger_lock(self, budget_ledger_path or self._repair_budget_path)
             )
+            snap = self._refresh_eligibility(self.load())
+            if snap.reconciliation_required or snap.unresolved_reservation_ids:
+                raise ControllerError(
+                    "RECONCILIATION_REQUIRED: queue-level budget consistency blocker active; "
+                    "human reconciliation required before dispatch"
+                )
+            by_id = {t.contract.task_id: t for t in snap.tasks}
+            if task_id not in by_id:
+                raise ControllerError(f"unapproved or unknown task_id '{task_id}'")
 
-        for dep in target.contract.depends_on:
-            if by_id[dep].status != QueuedTaskStatus.COMPLETED:
-                raise ControllerError(f"task '{task_id}' dependency '{dep}' is not COMPLETED")
-
-        norm_target_paths: tuple[str, ...] | None = None
-        if target_paths is not None:
-            if not target_paths:
-                raise ControllerError("target_paths cannot be empty when specified")
-            in_scope = set(target.contract.in_scope)
-            out_scope = set(target.contract.out_of_scope)
-            normalized_list: list[str] = []
-            for rel_path in target_paths:
-                norm = PortableRelativePath(rel_path) if rel_path else ""
-                if norm in out_scope or (in_scope and norm not in in_scope):
+            for other in snap.tasks:
+                if (
+                    other.status == QueuedTaskStatus.RECONCILIATION_REQUIRED
+                    or other.reconciliation_required
+                ):
                     raise ControllerError(
-                        f"out-of-scope target path '{rel_path}' rejected for task '{task_id}'"
+                        "RECONCILIATION_REQUIRED: queue/budget consistency reconciliation "
+                        f"required for task '{other.contract.task_id}' before dispatch"
                     )
-                if norm not in normalized_list:
-                    normalized_list.append(norm)
-            norm_target_paths = tuple(normalized_list)
+                if other.status == QueuedTaskStatus.RUNNING:
+                    raise ControllerError(
+                        f"duplicate dispatch rejected: task '{other.contract.task_id}' is RUNNING"
+                    )
+                if other.status == QueuedTaskStatus.INTERRUPTED:
+                    raise ControllerError(
+                        f"interrupted task '{other.contract.task_id}' "
+                        "requires Recovery before dispatch"
+                    )
 
-        next_attempt_num = target.current_attempt + 1
-        if next_attempt_num > target.contract.max_attempts:
-            raise ControllerError(
-                f"task '{task_id}' exceeded max_attempts ({target.contract.max_attempts})"
+            target = by_id[task_id]
+            runtime_ctx = milestone_trust_context or self._milestone_trust_context
+            strict_runtime = runtime_ctx is not None and runtime_ctx.expected_revision is not None
+            if strict_runtime and runtime_source_sha is None:
+                raise ControllerError("Runtime dispatch requires an observed source SHA")
+            if strict_runtime and (
+                self._policy_trust_context is None
+                or self._policy_trust_context.milestone_trust_context != runtime_ctx
+            ):
+                raise ControllerError("Runtime Queue and ledger must share signed authority")
+            self._verify_external_milestone_trust_context(
+                project_id=snap.project_id,
+                milestone_id=snap.milestone_id,
+                phase_id=target.contract.phase_id,
+                in_scope_paths=(*target.contract.in_scope, *(target_paths or ())),
+                task_id=target.contract.task_id,
+                override_trust_ctx=milestone_trust_context,
+                candidate_sha=runtime_source_sha,
+                expected_approval_id=target.contract.approval_id if strict_runtime else None,
             )
-
-        attempt_id = f"att-{next_attempt_num:02d}-{task_id}"
-        is_c5 = any(
-            _is_milestone_c5_scope(val)
-            for val in (
-                snap.milestone_id,
-                target.contract.milestone_id,
-                target.contract.phase_id,
-                target.contract.task_id,
+            self._verify_milestone_c_authorization(
+                project_id=snap.project_id,
+                milestone_id=snap.milestone_id,
+                contract=target.contract,
+                snapshot_evidence_path=snap.approval_evidence_path,
+                extra_paths=target_paths or (),
             )
-        )
-        is_c6 = any(
-            _is_milestone_c6_scope(val)
-            for val in (
-                snap.milestone_id,
-                target.contract.milestone_id,
-                target.contract.phase_id,
-                target.contract.task_id,
-            )
-        )
-        is_c7 = any(
-            _is_milestone_c7_scope(val)
-            for val in (
-                snap.milestone_id,
-                target.contract.milestone_id,
-                target.contract.phase_id,
-                target.contract.task_id,
-            )
-        )
-        if target.status == QueuedTaskStatus.REPAIR_REQUIRED and (is_c5 or is_c6 or is_c7):
-            scope_label = (
-                "Milestone C.7" if is_c7 else "Milestone C.6" if is_c6 else "Milestone C.5"
-            )
-            if self._repair_budget_path is None:
+            if target.status not in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED):
                 raise ControllerError(
-                    f"{scope_label} repair dispatch requires a controller-bound budget ledger"
+                    f"task '{task_id}' is not eligible for dispatch (status={target.status})"
                 )
+
+            for dep in target.contract.depends_on:
+                if by_id[dep].status != QueuedTaskStatus.COMPLETED:
+                    raise ControllerError(f"task '{task_id}' dependency '{dep}' is not COMPLETED")
+
+            norm_target_paths: tuple[str, ...] | None = None
+            if target_paths is not None:
+                if not target_paths:
+                    raise ControllerError("target_paths cannot be empty when specified")
+                in_scope = set(target.contract.in_scope)
+                out_scope = set(target.contract.out_of_scope)
+                normalized_list: list[str] = []
+                for rel_path in target_paths:
+                    norm = PortableRelativePath(rel_path) if rel_path else ""
+                    if norm in out_scope or (in_scope and norm not in in_scope):
+                        raise ControllerError(
+                            f"out-of-scope target path '{rel_path}' rejected for task '{task_id}'"
+                        )
+                    if norm not in normalized_list:
+                        normalized_list.append(norm)
+                norm_target_paths = tuple(normalized_list)
+
+            next_attempt_num = target.current_attempt + 1
+            if next_attempt_num > target.contract.max_attempts:
+                raise ControllerError(
+                    f"task '{task_id}' exceeded max_attempts ({target.contract.max_attempts})"
+                )
+
+            attempt_id = f"att-{next_attempt_num:02d}-{task_id}"
+            if expected_attempt_id is not None and (
+                not isinstance(expected_attempt_id, str)
+                or expected_attempt_id.strip() != attempt_id
+            ):
+                raise ControllerError(
+                    f"Cannot dispatch task '{task_id}': expected_attempt_id "
+                    f"'{expected_attempt_id}' does not match canonical attempt_id '{attempt_id}'"
+                )
+
+            eff_ledger_path: Path | None = (
+                Path(budget_ledger_path).resolve()
+                if budget_ledger_path is not None
+                else self._repair_budget_path
+            )
+            if eff_ledger_path is None:
+                for candidate_name in ("repair_budget_ledger.json", "budget.json"):
+                    candidate_path = self._path.parent / candidate_name
+                    if candidate_path.is_file():
+                        eff_ledger_path = candidate_path.resolve()
+                        break
+
             if (
-                budget_ledger_path is not None
+                self._repair_budget_path is not None
+                and budget_ledger_path is not None
                 and Path(budget_ledger_path).resolve() != self._repair_budget_path
             ):
                 raise ControllerError(
                     "Alternate budget_ledger_path rejected; queue is bound to controller ledger"
                 )
+
+            snap_ms_low = snap.milestone_id.strip().lower()
+            contract_ms_low = target.contract.milestone_id.strip().lower()
+            is_d_milestone = _is_milestone_d_scope(snap.milestone_id) or _is_milestone_d_scope(
+                target.contract.milestone_id
+            )
+            is_c5_milestone = (
+                not is_d_milestone
+                and snap_ms_low in _AUTHORIZED_MILESTONE_C5_IDS
+                and contract_ms_low in _AUTHORIZED_MILESTONE_C5_IDS
+            )
+            is_c6_milestone = (
+                not is_d_milestone
+                and snap_ms_low in _AUTHORIZED_MILESTONE_C6_IDS
+                and contract_ms_low in _AUTHORIZED_MILESTONE_C6_IDS
+            )
+            is_c7_milestone = (
+                not is_d_milestone
+                and snap_ms_low in _AUTHORIZED_MILESTONE_C7_IDS
+                and contract_ms_low in _AUTHORIZED_MILESTONE_C7_IDS
+            )
+            is_verified_legacy_c567 = is_c5_milestone or is_c6_milestone or is_c7_milestone
+
+            uses_d01_op_tracking = any(
+                t.operation_id is not None
+                or any(att.operation_id is not None for att in t.attempts)
+                for t in snap.tasks
+            )
             if (
-                self._policy_trust_context is not None
-                and policy_trust_context is not None
-                and policy_trust_context != self._policy_trust_context
+                is_verified_legacy_c567
+                and not uses_d01_op_tracking
+                and target.status in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED)
+                and operation_id is None
+                and expected_attempt_id is None
+                and eff_ledger_path is not None
+                and eff_ledger_path.is_file()
             ):
-                raise ControllerError("Mismatched PolicyTrustContext rejected at queue dispatch")
-            effective_trust_ctx = (
-                policy_trust_context
-                if policy_trust_context is not None
-                else self._policy_trust_context
+                lock_stack.enter_context(_acquire_queue_ledger_lock(None, eff_ledger_path))
+                from aipc.controller.repair_budget import (
+                    DurableRepairBudgetLedger,
+                    RepairBudgetError,
+                )
+
+                try:
+                    probe_budget_state = DurableRepairBudgetLedger(
+                        eff_ledger_path, clock=self._clock
+                    ).load()
+                except RepairBudgetError as exc:
+                    raise ControllerError(f"Cannot dispatch task '{task_id}': {exc}") from exc
+                uses_d01_op_tracking = any(
+                    r.operation_id is not None for r in probe_budget_state.reservations.values()
+                )
+
+            is_legacy_c567_initial = (
+                is_verified_legacy_c567
+                and not uses_d01_op_tracking
+                and target.status == QueuedTaskStatus.ELIGIBLE
+                and target.current_attempt == 0
+                and not target.attempts
+                and operation_id is None
+                and expected_attempt_id is None
+                and (
+                    budget_ledger_path is None
+                    or (
+                        self._repair_budget_path is not None
+                        and Path(budget_ledger_path).resolve() == self._repair_budget_path
+                    )
+                )
             )
-            if effective_trust_ctx is None:
-                raise ControllerError(
-                    f"{scope_label} repair dispatch requires controller PolicyTrustContext"
+            is_legacy_c567_repair = (
+                is_verified_legacy_c567
+                and not uses_d01_op_tracking
+                and target.status == QueuedTaskStatus.REPAIR_REQUIRED
+                and operation_id is None
+                and expected_attempt_id is None
+            )
+            is_legacy_c567_prior_eligible = (
+                is_verified_legacy_c567
+                and target.status == QueuedTaskStatus.ELIGIBLE
+                and (target.current_attempt > 0 or bool(target.attempts))
+            )
+            requires_op_reservation = (
+                is_d_milestone
+                or operation_id is not None
+                or expected_attempt_id is not None
+                or uses_d01_op_tracking
+                or is_legacy_c567_prior_eligible
+                or (
+                    eff_ledger_path is not None
+                    and not is_legacy_c567_initial
+                    and not is_legacy_c567_repair
                 )
-            if repair_reservation_id is None or not repair_reservation_id.strip():
-                raise ControllerError(
-                    f"{scope_label} repair dispatch requires a valid repair_reservation_id "
-                    "and controller-bound budget ledger"
-                )
-            from aipc.controller.repair_budget import (
-                DurableRepairBudgetLedger,
-                RepairBudgetError,
-                load_policy_trust_context,
             )
 
+            clean_op_id: str | None = None
+            op_reservation_id: str | None = None
+            if requires_op_reservation:
+                if eff_ledger_path is None or not eff_ledger_path.is_file():
+                    if budget_ledger_path is not None:
+                        raise ControllerError(
+                            f"Cannot dispatch task '{task_id}': "
+                            f"budget ledger file not found: {eff_ledger_path}"
+                        )
+                    raise ControllerError(
+                        f"Cannot dispatch task '{task_id}': budget ledger is missing or unavailable"
+                    )
+                if not isinstance(operation_id, str) or not operation_id.strip():
+                    raise ControllerError(
+                        f"Cannot dispatch task '{task_id}': "
+                        "budget-backed dispatch requires a non-blank operation_id"
+                    )
+                clean_op_id = operation_id.strip()
+                lock_stack.enter_context(_acquire_queue_ledger_lock(None, eff_ledger_path))
+                from aipc.controller.repair_budget import (
+                    DurableRepairBudgetLedger,
+                    RepairBudgetError,
+                )
+
+                try:
+                    policy_trust = self._policy_trust_context if strict_runtime else None
+                    budget_state = DurableRepairBudgetLedger(
+                        eff_ledger_path, clock=self._clock
+                    ).load(trust_context=policy_trust)
+                except RepairBudgetError as exc:
+                    raise ControllerError(
+                        f"Cannot dispatch task '{task_id}' for operation_id '{clean_op_id}': {exc}"
+                    ) from exc
+                matching_res = [
+                    r for r in budget_state.reservations.values() if r.operation_id == clean_op_id
+                ]
+                if len(matching_res) != 1:
+                    raise ControllerError(
+                        f"Cannot dispatch task '{task_id}' for operation_id '{clean_op_id}': "
+                        "budget reservation is missing or not in RESERVED state"
+                    )
+                res = matching_res[0]
+                if (
+                    res.status != "RESERVED"
+                    or res.task_id != task_id
+                    or res.attempt_id is None
+                    or res.attempt_id.strip() != attempt_id
+                    or (
+                        strict_runtime
+                        and (
+                            res.candidate_sha != runtime_source_sha
+                            or res.target_paths != norm_target_paths
+                            or budget_state.project_id != snap.project_id
+                            or budget_state.milestone_id != snap.milestone_id
+                            or budget_state.approval_id != target.contract.approval_id
+                        )
+                    )
+                ):
+                    raise ControllerError(
+                        f"Cannot dispatch task '{task_id}' for operation_id '{clean_op_id}': "
+                        "budget reservation is missing or not in RESERVED state"
+                    )
+                op_reservation_id = res.reservation_id
+            if op_reservation_id is not None and repair_reservation_id is not None:
+                if (
+                    not isinstance(repair_reservation_id, str)
+                    or not repair_reservation_id.strip()
+                    or repair_reservation_id.strip() != op_reservation_id
+                ):
+                    raise ControllerError(
+                        f"Cannot dispatch task '{task_id}': repair_reservation_id "
+                        f"conflicts with operation reservation '{op_reservation_id}'"
+                    )
+            if target.status == QueuedTaskStatus.REPAIR_REQUIRED and is_verified_legacy_c567:
+                scope_label = (
+                    "Milestone C.7"
+                    if is_c7_milestone
+                    else "Milestone C.6"
+                    if is_c6_milestone
+                    else "Milestone C.5"
+                )
+                if self._repair_budget_path is None:
+                    raise ControllerError(
+                        f"{scope_label} repair dispatch requires a controller-bound budget ledger"
+                    )
+                if (
+                    budget_ledger_path is not None
+                    and Path(budget_ledger_path).resolve() != self._repair_budget_path
+                ):
+                    raise ControllerError(
+                        "Alternate budget_ledger_path rejected; queue is bound to controller ledger"
+                    )
+                if (
+                    self._policy_trust_context is not None
+                    and policy_trust_context is not None
+                    and policy_trust_context != self._policy_trust_context
+                ):
+                    raise ControllerError(
+                        "Mismatched PolicyTrustContext rejected at queue dispatch"
+                    )
+                effective_trust_ctx = (
+                    policy_trust_context
+                    if policy_trust_context is not None
+                    else self._policy_trust_context
+                )
+                if effective_trust_ctx is None:
+                    raise ControllerError(
+                        f"{scope_label} repair dispatch requires controller PolicyTrustContext"
+                    )
+                if repair_reservation_id is None or not repair_reservation_id.strip():
+                    raise ControllerError(
+                        f"{scope_label} repair dispatch requires a valid repair_reservation_id "
+                        "and controller-bound budget ledger"
+                    )
+                from aipc.controller.repair_budget import (
+                    DurableRepairBudgetLedger,
+                    RepairBudgetError,
+                    load_policy_trust_context,
+                )
+
+                try:
+                    loaded_policy = load_policy_trust_context(effective_trust_ctx)
+                    budget_ledger = DurableRepairBudgetLedger(
+                        self._repair_budget_path, clock=self._clock
+                    )
+                    budget_ledger.consume_dispatch_reservation(
+                        reservation_id=repair_reservation_id.strip(),
+                        task_id=task_id,
+                        attempt=next_attempt_num,
+                        attempt_id=attempt_id,
+                        worker_id=worker_id,
+                        provider=provider,
+                        candidate_sha=target.last_candidate_sha,
+                        allow_recovery_redispatch=(
+                            target.recovery_cleared_for_attempt == next_attempt_num
+                        ),
+                        loaded_policy=loaded_policy,
+                        trust_context=effective_trust_ctx,
+                        expected_project_id=snap.project_id,
+                        expected_milestone_id=snap.milestone_id,
+                        target_paths=norm_target_paths,
+                        contract_in_scope=target.contract.in_scope,
+                    )
+                except RepairBudgetError as exc:
+                    raise ControllerError(
+                        f"{scope_label} repair budget enforcement rejected dispatch: {exc}"
+                    ) from exc
+
+            clean_res_id = (
+                repair_reservation_id.strip()
+                if isinstance(repair_reservation_id, str) and repair_reservation_id.strip()
+                else op_reservation_id
+            )
+            ledger = TaskAttemptLedger(
+                attempt=next_attempt_num,
+                attempt_id=attempt_id,
+                operation_id=clean_op_id,
+                reservation_id=clean_res_id,
+                worker_id=worker_id,
+                provider=provider,
+                dispatch_stage="DISPATCHED",
+                started_at=self._clock(),
+            )
+            effective_contract = (
+                target.contract.model_copy(update={"in_scope": norm_target_paths})
+                if norm_target_paths is not None
+                else target.contract
+            )
+            updated_target = target.model_copy(
+                update={
+                    "contract": effective_contract,
+                    "status": QueuedTaskStatus.RUNNING,
+                    "current_attempt": next_attempt_num,
+                    "active_attempt_id": attempt_id,
+                    "operation_id": clean_op_id,
+                    "attempts": (*target.attempts, ledger),
+                    "interruption_reason": None,
+                }
+            )
+            self._replace_task(snap, updated_target)
+            return updated_target
+
+    def capture_consumption_provenance(self, *, ledger, task_id):
+        """Return read-only original bindings for a Controller-authenticated plan."""
+        snap = self.load()
+        task = self._get_task(snap, task_id)
+        state = ledger.load()
+        attempt = task.attempts[-1]
+        fields = (
+            "attempt",
+            "attempt_id",
+            "operation_id",
+            "reservation_id",
+            "worker_id",
+            "provider",
+            "started_at",
+        )
+        rows = {}
+        for key, row in state.reservations.items():
+            if row.task_id == task_id and row.attempt == attempt.attempt:
+                value = row.model_dump(mode="json")
+                if key == attempt.reservation_id:
+                    for field in (
+                        "status",
+                        "consumed_at",
+                        "consumed_attempt_id",
+                        "consumed_worker_id",
+                        "consumed_provider",
+                    ):
+                        value.pop(field)
+                elif row.bucket not in ("INITIAL_INVOCATION", "INNER_CORRECTION"):
+                    continue
+                elif row.status == "RELEASED":
+                    continue
+                rows[key] = value
+        authority_path = Path(task.contract.approval_evidence_path)
+        outer = state.reservations[attempt.reservation_id]
+        binding = dict(
+            project_id=snap.project_id,
+            milestone_id=snap.milestone_id,
+            task_id=task_id,
+            attempt={k: attempt.model_dump(mode="json")[k] for k in fields},
+            terminal_attempt=(
+                attempt.model_dump(mode="json") if attempt.dispatch_stage == "TERMINAL" else None
+            ),
+            contract=task.contract.model_dump(mode="json"),
+            contract_history=[c.model_dump(mode="json") for c in task.contract_history],
+            authority_history=list(state.authority_history),
+            original_authority_sha256=hashlib.sha256(authority_path.read_bytes()).hexdigest(),
+            approval_id=state.approval_id,
+            policy_id=state.policy_id,
+            policy_sha256=state.policy_sha256,
+            reservations=rows,
+            outer_completion=(
+                dict(
+                    consumed_at=outer.model_dump(mode="json")["consumed_at"],
+                    consumed_attempt_id=outer.consumed_attempt_id,
+                    consumed_worker_id=outer.consumed_worker_id,
+                    consumed_provider=outer.consumed_provider,
+                )
+                if outer.status == "CONSUMED"
+                else None
+            ),
+        )
+        self._validate_consumption_provenance(ledger, snap, task, binding)
+        return binding
+
+    def _validate_consumption_provenance(
+        self,
+        ledger,
+        snap,
+        task,
+        binding,
+        authority=None,
+        recovery=None,
+        source_sha=None,
+        approval_id=None,
+    ):
+        from aipc.controller.milestone_authorization import (
+            _matches_prefix,
+            verify_approval_record_hmac,
+        )
+        from aipc.controller.repair_budget import RepairBudgetError
+
+        try:
+            state = ledger.validate_consumption_provenance(
+                binding,
+                recovery=recovery,
+                source_sha=source_sha,
+                approval_id=approval_id,
+                queue_task=task,
+            )
+            identity = binding["attempt"]
+            prior = task.attempts[identity["attempt"] - 1]
+            contract = ApprovedTaskContract.model_validate(binding["contract"])
+            row = state.reservations[identity["reservation_id"]]
+            original_bytes = Path(contract.approval_evidence_path).read_bytes()
+            original = json.loads(original_bytes)
+            if authority is not None:
+                verify_approval_record_hmac(
+                    original,
+                    authority.hmac_key_path,
+                    forbidden_roots=authority.excluded_roots,
+                    now=prior.started_at,
+                )
+            if (
+                snap.project_id != binding["project_id"]
+                or snap.milestone_id != binding["milestone_id"]
+                or task.contract.task_id != binding["task_id"]
+                or any(prior.model_dump(mode="json")[k] != v for k, v in identity.items())
+                or contract.task_id != binding["task_id"]
+                or contract.milestone_id != snap.milestone_id
+                or contract.approval_id != binding["approval_id"]
+                or row.approval_id != binding["approval_id"]
+                or row.policy_sha256 != binding["policy_sha256"]
+                or original["approval_id"] != binding["approval_id"]
+                or original["project_id"] != snap.project_id
+                or original["milestone_id"] != snap.milestone_id
+                or original["decision"] != "APPROVED"
+                or datetime.fromisoformat(original["issued_at"].replace("Z", "+00:00"))
+                > prior.started_at
+                or contract.task_id not in original["approved_scope"]["task_ids"]
+                or contract.phase_id not in original["approved_scope"]["workstreams"]
+                or any(
+                    not any(
+                        _matches_prefix(p, allowed)
+                        for allowed in original["approved_scope"]["allowed_path_prefixes"]
+                    )
+                    for p in contract.in_scope
+                )
+                or row.candidate_sha != original["approved_scope"]["baseline_commit_sha"]
+                or (
+                    binding.get("terminal_attempt") is not None
+                    and prior.model_dump(mode="json") != binding["terminal_attempt"]
+                )
+                or set(row.target_paths or ()) != set(contract.in_scope)
+                or hashlib.sha256(original_bytes).hexdigest()
+                != binding["original_authority_sha256"]
+            ):
+                raise ControllerError("Queue/original consumption provenance conflict")
+            return prior
+        except (RepairBudgetError, KeyError, TypeError, ValueError, IndexError, OSError) as exc:
+            raise ControllerError("Invalid original consumption provenance") from exc
+
+    def admit_authenticated_recovery(self, *, ledger, authority, policy_trust_context):
+        """Revise one failed contract under HMAC authority, preserving its lineage."""
+        task, _ = self._admit_authenticated_recovery_with_plan(
+            ledger=ledger,
+            authority=authority,
+            policy_trust_context=policy_trust_context,
+        )
+        return task
+
+    def _admit_authenticated_recovery_with_plan(
+        self, *, ledger, authority, policy_trust_context
+    ) -> tuple[QueuedTaskRecord, dict[str, object]]:
+        """Revise one failed contract and return ``(task, verified_recovery_plan)``."""
+        from aipc.adapters.subscription_worker import WorkerAutomationReceipt
+        from aipc.controller.milestone_authorization import (
+            _resolve_trusted_record_path,
+            load_and_verify_milestone_authorization,
+        )
+
+        if authority.hmac_key_path is None or authority.approved_plan_path is None:
+            raise ControllerError("Recovery admission requires signed plan authority")
+        # Verify before trusting any plan contents or changing either canonical file.
+        grant = load_and_verify_milestone_authorization(
+            authority,
+            phase_id=authority.required_phase_id,
+            in_scope_paths=authority.required_in_scope_paths,
+            now=self._clock(),
+        )
+        plan_bytes = authority.approved_plan_path.read_bytes()
+        if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
+            raise ControllerError("Recovery plan drift")
+        plan = json.loads(plan_bytes)["recovery_admission"]
+        contract = ApprovedTaskContract.model_validate(plan["contract"])
+        if not isinstance(plan.get("previous_contract_history"), list):
+            raise ControllerError("Recovery requires pinned contract history")
+        previous_contract = ApprovedTaskContract.model_validate(plan["previous_contract"])
+        previous_history = tuple(
+            ApprovedTaskContract.model_validate(item) for item in plan["previous_contract_history"]
+        )
+        load_and_verify_milestone_authorization(
+            authority,
+            phase_id=contract.phase_id,
+            in_scope_paths=contract.in_scope,
+            runtime_task_id=contract.task_id,
+            runtime_source_sha=grant.record.approved_scope.baseline_commit_sha,
+            now=self._clock(),
+        )
+        with _acquire_queue_ledger_lock(self, ledger):
+            snap = self.load()
+            task = self._get_task(snap, contract.task_id)
+            binding = plan.get("consumption_provenance")
+            prior = self._validate_consumption_provenance(
+                ledger,
+                snap,
+                task,
+                binding,
+                authority,
+                recovery=plan,
+                source_sha=grant.record.approved_scope.baseline_commit_sha,
+                approval_id=grant.approval_id,
+            )
+            receipt_sha = plan.get("worker_receipt_sha256")
+            if (
+                prior is None
+                or prior.dispatch_stage != "TERMINAL"
+                or prior.completed_at is None
+                or prior.completed_at < prior.started_at
+                or binding["contract"] != plan["previous_contract"]
+                or binding["contract_history"] != plan["previous_contract_history"]
+                or binding["authority_history"] != plan["previous_authority_history"]
+                or binding["approval_id"] != plan["previous_approval_id"]
+                or binding["policy_id"] != plan["previous_policy_id"]
+                or binding["policy_sha256"] != plan["previous_policy_sha256"]
+                or prior.failure_reason != "SCOPE_VIOLATION_BLOCKED"
+                or prior.review_id is not None
+                or prior.review_verdict is not None
+                or prior.gate_verdict is not None
+                or not isinstance(receipt_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", receipt_sha) is None
+                or prior.worker_receipt_sha256 != receipt_sha
+                or not prior.worker_receipt_path
+            ):
+                raise ControllerError("Recovery requires an authenticated terminal receipt")
             try:
-                loaded_policy = load_policy_trust_context(effective_trust_ctx)
-                budget_ledger = DurableRepairBudgetLedger(
-                    self._repair_budget_path, clock=self._clock
+                receipt_path = _resolve_trusted_record_path(
+                    Path(prior.worker_receipt_path),
+                    trusted_external_root=authority.trusted_external_root,
+                    excluded_roots=authority.excluded_roots,
                 )
-                budget_ledger.consume_dispatch_reservation(
-                    reservation_id=repair_reservation_id.strip(),
-                    task_id=task_id,
-                    attempt=next_attempt_num,
-                    attempt_id=attempt_id,
-                    worker_id=worker_id,
-                    provider=provider,
-                    candidate_sha=target.last_candidate_sha,
-                    allow_recovery_redispatch=(
-                        target.recovery_cleared_for_attempt == next_attempt_num
-                    ),
-                    loaded_policy=loaded_policy,
-                    trust_context=effective_trust_ctx,
-                    expected_project_id=snap.project_id,
-                    expected_milestone_id=snap.milestone_id,
-                    target_paths=norm_target_paths,
-                    contract_in_scope=target.contract.in_scope,
-                )
-            except RepairBudgetError as exc:
+                receipt_bytes = receipt_path.read_bytes()
+                receipt = WorkerAutomationReceipt.model_validate_json(receipt_bytes)
+            except (OSError, ValueError) as exc:
                 raise ControllerError(
-                    f"{scope_label} repair budget enforcement rejected dispatch: {exc}"
+                    "Recovery terminal receipt is unavailable or invalid"
                 ) from exc
+            if (
+                hashlib.sha256(receipt_bytes).hexdigest() != receipt_sha
+                or receipt.task_id != task.contract.task_id
+                or receipt.provider_id != prior.provider
+                or receipt.inner_halt_reason != prior.failure_reason
+                or not receipt.forbidden_paths_violated
+                or receipt.base_commit_sha != prior.candidate_sha
+                or receipt.candidate_commit_sha != prior.candidate_sha
+                or len(receipt.inner_reservation_ids) != receipt.worker_invocations_count
+                or set(receipt.inner_reservation_ids)
+                != set(binding["reservations"]) - {prior.reservation_id}
+                or len(set(receipt.inner_reservation_ids)) != receipt.worker_invocations_count
+                or receipt.inner_passes_attempted != receipt.worker_invocations_count - 1
+            ):
+                raise ControllerError("Recovery terminal receipt binding mismatch")
+            if (
+                len(snap.tasks) != 1
+                or snap.reconciliation_required
+                or snap.unresolved_reservation_ids
+                or task.reconciliation_required
+            ):
+                raise ControllerError("Recovery requires native quiescent reconciliation")
+            if task.recovery_authority_sha256 == grant.record_sha256 and task.contract == contract:
+                if (
+                    task.contract_history != (*previous_history, previous_contract)
+                    or snap.approval_id != grant.approval_id
+                    or Path(snap.approval_evidence_path).resolve()
+                    != authority.record_path.resolve()
+                    or contract.max_attempts != prior.attempt + 1
+                    or task.current_attempt > contract.max_attempts
+                ):
+                    raise ControllerError("Recovery replay history/authority mismatch")
+                ledger.adopt_recovery_authority(
+                    task_id=contract.task_id,
+                    authority=authority,
+                    policy_trust_context=policy_trust_context,
+                    queue_task=task,
+                )
+                return task, plan
+            if (
+                len(snap.tasks) != 1
+                or task.status != QueuedTaskStatus.BLOCKED
+                or not task.attempts
+                or not task.blocker_reason
+                or not task.blocker_reason.startswith("WORKER_TERMINAL_FAILURE:")
+                or snap.reconciliation_required
+                or snap.unresolved_reservation_ids
+                or task.reconciliation_required
+                or plan.get("previous_queue_sha256")
+                != hashlib.sha256(self.path.read_bytes()).hexdigest()
+                or plan.get("previous_contract") != task.contract.model_dump(mode="json")
+                or task.contract_history != previous_history
+                or plan.get("worker_receipt_sha256") != task.attempts[-1].worker_receipt_sha256
+                or plan.get("previous_approval_id") != snap.approval_id
+                or plan.get("task_id") != contract.task_id
+                or grant.project_id != snap.project_id
+                or grant.milestone_id != snap.milestone_id
+                or contract.phase_id != task.contract.phase_id
+                or contract.milestone_id != task.contract.milestone_id
+                or contract.depends_on != task.contract.depends_on
+                or contract.max_attempts != task.current_attempt + 1
+                or contract.approval_id != grant.approval_id
+                or Path(contract.approval_evidence_path).resolve()
+                != authority.record_path.resolve()
+                or not contract.require_independent_review
+            ):
+                raise ControllerError("Recovery contract/failed attempt binding mismatch")
+            ledger.adopt_recovery_authority(
+                task_id=contract.task_id,
+                authority=authority,
+                policy_trust_context=policy_trust_context,
+                queue_task=task,
+            )
+            updated = task.model_copy(
+                update=dict(
+                    contract=contract,
+                    contract_history=(*task.contract_history, task.contract),
+                    status=QueuedTaskStatus.ELIGIBLE,
+                    blocker_reason=None,
+                    recovery_authority_sha256=grant.record_sha256,
+                )
+            )
+            self._replace_task(
+                snap.model_copy(
+                    update=dict(
+                        approval_id=grant.approval_id,
+                        approval_evidence_path=str(authority.record_path),
+                    )
+                ),
+                updated,
+            )
+            return updated, plan
 
-        ledger = TaskAttemptLedger(
-            attempt=next_attempt_num,
-            attempt_id=attempt_id,
-            worker_id=worker_id,
-            provider=provider,
-            dispatch_stage="DISPATCHED",
-            started_at=self._clock(),
+    def finalize_worker_failure(
+        self,
+        *,
+        ledger: object,
+        receipt_path: Path,
+        authority: MilestoneAuthorizationTrustContext,
+    ) -> QueuedTaskRecord:
+        """Reconcile a signed-plan-pinned failure without dispatch, review or refunds.
+
+        Ledger consumption precedes the Queue terminal write. Replaying after either
+        write verifies the same receipt/operation and never charges another invocation.
+        """
+        from aipc.adapters.subscription_worker import WorkerAutomationReceipt
+        from aipc.controller.milestone_authorization import (
+            _resolve_trusted_record_path,
+            load_and_verify_milestone_authorization,
         )
-        effective_contract = (
-            target.contract.model_copy(update={"in_scope": norm_target_paths})
-            if norm_target_paths is not None
-            else target.contract
+
+        if authority.approved_plan_path is None or authority.hmac_key_path is None:
+            raise ControllerError("Terminal recovery requires signed plan authority")
+        path = _resolve_trusted_record_path(
+            receipt_path,
+            trusted_external_root=authority.trusted_external_root,
+            excluded_roots=authority.excluded_roots,
         )
-        updated_target = target.model_copy(
-            update={
-                "contract": effective_contract,
-                "status": QueuedTaskStatus.RUNNING,
-                "current_attempt": next_attempt_num,
-                "active_attempt_id": attempt_id,
-                "attempts": (*target.attempts, ledger),
-                "interruption_reason": None,
+        receipt_bytes = path.read_bytes()
+        receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
+        receipt = WorkerAutomationReceipt.model_validate_json(receipt_bytes)
+        with _acquire_queue_ledger_lock(self, ledger):
+            snap = self.load()
+            task = self._get_task(snap, receipt.task_id)
+            grant = load_and_verify_milestone_authorization(
+                authority,
+                phase_id=task.contract.phase_id,
+                in_scope_paths=task.contract.in_scope,
+                runtime_task_id=task.contract.task_id,
+                runtime_source_sha=receipt.base_commit_sha,
+                now=self._clock(),
+            )
+            authority_bytes = authority.record_path.read_bytes()
+            raw = json.loads(authority_bytes)
+            plan_bytes = authority.approved_plan_path.read_bytes()
+            plan = json.loads(plan_bytes).get("terminal_finalization", {})
+            if (
+                hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256
+                or hashlib.sha256(authority_bytes).hexdigest() != grant.record_sha256
+                or raw.get("budget_limits", {}).get("terminal_worker_finalizations") != 1
+                or grant.project_id != snap.project_id
+                or grant.milestone_id != snap.milestone_id
+                or plan.get("task_id") != task.contract.task_id
+                or plan.get("receipt_sha256") != receipt_sha
+                or Path(plan.get("receipt_path", "")).resolve() != path
+                or plan.get("previous_approval_id") != snap.approval_id
+                or not task.attempts
+                or receipt.inner_halt_reason != "SCOPE_VIOLATION_BLOCKED"
+                or not receipt.forbidden_paths_violated
+                or receipt.candidate_commit_sha != receipt.base_commit_sha
+            ):
+                raise ControllerError("Terminal failure receipt authority/binding mismatch")
+            attempt = task.attempts[-1]
+            binding = plan.get("consumption_provenance")
+            self._validate_consumption_provenance(ledger, snap, task, binding, authority)
+            state = ledger.load()
+            if (
+                binding["contract"] != task.contract.model_dump(mode="json")
+                or binding["contract_history"]
+                != [c.model_dump(mode="json") for c in task.contract_history]
+                or binding["authority_history"] != list(state.authority_history)
+                or binding["approval_id"] != state.approval_id
+                or binding["policy_id"] != state.policy_id
+                or binding["policy_sha256"] != state.policy_sha256
+            ):
+                raise ControllerError("Terminal original authority/contract history conflict")
+            reservation = state.reservations.get(attempt.reservation_id or "")
+            if (
+                state.project_id != snap.project_id
+                or state.milestone_id != snap.milestone_id
+                or state.approval_id != snap.approval_id
+                or reservation is None
+                or reservation.status not in ("RESERVED", "CONSUMED")
+                or reservation.operation_id != attempt.operation_id
+                or reservation.attempt_id != attempt.attempt_id
+                or reservation.task_id != receipt.task_id
+                or reservation.candidate_sha != receipt.base_commit_sha
+                or attempt.candidate_sha not in (None, receipt.base_commit_sha)
+                or attempt.attempt != task.current_attempt
+                or reservation.attempt != attempt.attempt
+                or task.operation_id != attempt.operation_id
+                or receipt.provider_id != attempt.provider
+                or plan.get("operation_id") != attempt.operation_id
+                or len(receipt.inner_reservation_ids) != receipt.worker_invocations_count
+                or len(set(receipt.inner_reservation_ids)) != receipt.worker_invocations_count
+                or not receipt.inner_reservation_ids
+            ):
+                raise ControllerError("Terminal failure operation binding mismatch")
+            if (
+                attempt.review_id is not None
+                or attempt.review_verdict is not None
+                or attempt.gate_verdict is not None
+                or attempt.failure_reason not in (None, receipt.inner_halt_reason)
+                or attempt.worker_receipt_sha256 not in (None, receipt_sha)
+                or (
+                    attempt.worker_receipt_path is not None
+                    and Path(attempt.worker_receipt_path).resolve() != path
+                )
+                or (
+                    reservation.status == "CONSUMED"
+                    and (
+                        reservation.consumed_attempt_id != attempt.attempt_id
+                        or reservation.consumed_worker_id != attempt.worker_id
+                        or reservation.consumed_provider != attempt.provider
+                        or reservation.consumed_at is None
+                    )
+                )
+            ):
+                raise ControllerError("Terminal failure provenance conflicts with retained facts")
+            attempt_invocations = {
+                key: entry
+                for key, entry in state.reservations.items()
+                if entry.task_id == receipt.task_id
+                and entry.attempt == attempt.attempt
+                and entry.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                and entry.status != "RELEASED"
             }
-        )
-        self._replace_task(snap, updated_target)
-        return updated_target
+            if (
+                set(receipt.inner_reservation_ids) != set(attempt_invocations)
+                or sum(r.bucket == "INITIAL_INVOCATION" for r in attempt_invocations.values()) != 1
+                or sum(r.bucket == "INNER_CORRECTION" for r in attempt_invocations.values())
+                != receipt.inner_passes_attempted
+            ):
+                raise ControllerError("Terminal receipt invocation accounting is incomplete")
+            for inv_id in receipt.inner_reservation_ids:
+                inv = state.reservations.get(inv_id)
+                if (
+                    inv is None
+                    or inv.status != "CONSUMED"
+                    or inv.bucket not in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                    or inv.task_id != receipt.task_id
+                    or inv.root_task != reservation.root_task
+                    or inv.attempt != attempt.attempt
+                    or inv.candidate_sha != receipt.base_commit_sha
+                    or inv.consumed_worker_id != attempt.worker_id
+                ):
+                    raise ControllerError("Terminal receipt has no matching consumed invocation")
+            if task.status == QueuedTaskStatus.BLOCKED:
+                expected_attempt = dict(
+                    dispatch_stage="TERMINAL",
+                    candidate_sha=receipt.candidate_commit_sha,
+                    evidence_root=str(path.parent),
+                    worker_receipt_sha256=receipt_sha,
+                    worker_receipt_path=str(path),
+                    failure_reason=receipt.inner_halt_reason,
+                )
+                expected_task = dict(
+                    active_attempt_id=None,
+                    last_candidate_sha=receipt.candidate_commit_sha,
+                    last_evidence_root=str(path.parent),
+                    blocker_reason="WORKER_TERMINAL_FAILURE:" + receipt.inner_halt_reason,
+                    reconciliation_required=False,
+                    reconciliation_reason=None,
+                )
+                if (
+                    any(getattr(attempt, key) != value for key, value in expected_attempt.items())
+                    or any(getattr(task, key) != value for key, value in expected_task.items())
+                    or attempt.completed_at is None
+                    or attempt.completed_at < attempt.started_at
+                    or attempt.completed_at != reservation.consumed_at
+                    or reservation.status != "CONSUMED"
+                ):
+                    raise ControllerError("Terminal failure replay mismatch")
+                return task
+            if task.status not in (
+                QueuedTaskStatus.RUNNING,
+                QueuedTaskStatus.RECONCILIATION_REQUIRED,
+            ):
+                raise ControllerError("Task is not awaiting terminal failure reconciliation")
+            if attempt.dispatch_stage != "DISPATCHED" or attempt.completed_at is not None:
+                raise ControllerError("Terminal failure has conflicting prior completion state")
+            if snap.reconciliation_required and any(
+                not reason.startswith(
+                    f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{task.contract.task_id}' "
+                )
+                for reason in snap.reconciliation_reasons
+            ):
+                raise ControllerError(
+                    "Unrelated reconciliation blockers require separate authority"
+                )
+            consumed = ledger.finalize_attempt_budget(
+                operation_id=attempt.operation_id,
+                reservation_id=attempt.reservation_id,
+                attempt_id=attempt.attempt_id,
+                worker_id=attempt.worker_id,
+                provider=attempt.provider,
+            )
+            finished = attempt.model_copy(
+                update=dict(
+                    dispatch_stage="TERMINAL",
+                    candidate_sha=receipt.candidate_commit_sha,
+                    evidence_root=str(path.parent),
+                    completed_at=consumed.consumed_at,
+                    worker_receipt_sha256=receipt_sha,
+                    worker_receipt_path=str(path),
+                    failure_reason=receipt.inner_halt_reason,
+                )
+            )
+            updated = task.model_copy(
+                update=dict(
+                    status=QueuedTaskStatus.BLOCKED,
+                    active_attempt_id=None,
+                    attempts=(*task.attempts[:-1], finished),
+                    last_candidate_sha=receipt.candidate_commit_sha,
+                    last_evidence_root=str(path.parent),
+                    blocker_reason="WORKER_TERMINAL_FAILURE:" + receipt.inner_halt_reason,
+                    reconciliation_required=False,
+                    reconciliation_reason=None,
+                )
+            )
+            proven = {attempt.reservation_id, *receipt.inner_reservation_ids}
+            unresolved = tuple(r for r in snap.unresolved_reservation_ids if r not in proven)
+            others_blocked = any(
+                t.reconciliation_required
+                for t in snap.tasks
+                if t.contract.task_id != task.contract.task_id
+            )
+            if not unresolved and not others_blocked:
+                snap = snap.model_copy(
+                    update=dict(
+                        reconciliation_required=False,
+                        reconciliation_reasons=(),
+                        unresolved_reservation_ids=(),
+                    )
+                )
+            else:
+                snap = snap.model_copy(update=dict(unresolved_reservation_ids=unresolved))
+            self._replace_task(snap, updated)
+            return updated
 
     def mark_interrupted(
         self,
@@ -1327,42 +2528,55 @@ class PersistentTaskQueue:
         quota_exhausted: bool = False,
     ) -> QueuedTaskRecord:
         """Record an interrupted dispatch or provider quota pause."""
-        snap = self.load()
-        target = self._get_task(snap, task_id)
-        if target.status != QueuedTaskStatus.RUNNING or not target.attempts:
-            raise ControllerError(f"task '{task_id}' is not currently RUNNING")
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self.load()
+            if snap.reconciliation_required or snap.unresolved_reservation_ids:
+                raise ControllerError(
+                    "RECONCILIATION_REQUIRED: cannot mark task interrupted while "
+                    "queue-level reconciliation blocker is active"
+                )
+            target = self._get_task(snap, task_id)
+            if (
+                target.status == QueuedTaskStatus.RECONCILIATION_REQUIRED
+                or target.reconciliation_required
+            ):
+                raise ControllerError(
+                    f"RECONCILIATION_REQUIRED: task '{task_id}' has active reconciliation blocker"
+                )
+            if target.status != QueuedTaskStatus.RUNNING or not target.attempts:
+                raise ControllerError(f"task '{task_id}' is not currently RUNNING")
 
-        last_att = target.attempts[-1]
-        if quota_exhausted:
-            # Quota exhaustion preserves retry budget by rolling back the uncompleted attempt
-            prior_attempts = target.attempts[:-1]
-            updated_target = target.model_copy(
-                update={
-                    "status": QueuedTaskStatus.WAITING_PROVIDER,
-                    "current_attempt": len(prior_attempts),
-                    "active_attempt_id": None,
-                    "attempts": prior_attempts,
-                    "interruption_reason": reason,
-                }
-            )
-        else:
-            updated_att = last_att.model_copy(
-                update={
-                    "dispatch_stage": "INTERRUPTED",
-                    "failure_reason": reason,
-                    "completed_at": self._clock(),
-                }
-            )
-            updated_target = target.model_copy(
-                update={
-                    "status": QueuedTaskStatus.INTERRUPTED,
-                    "active_attempt_id": None,
-                    "attempts": (*target.attempts[:-1], updated_att),
-                    "interruption_reason": reason,
-                }
-            )
-        self._replace_task(snap, updated_target)
-        return updated_target
+            last_att = target.attempts[-1]
+            if quota_exhausted:
+                # Quota exhaustion preserves retry budget by rolling back the uncompleted attempt
+                prior_attempts = target.attempts[:-1]
+                updated_target = target.model_copy(
+                    update={
+                        "status": QueuedTaskStatus.WAITING_PROVIDER,
+                        "current_attempt": len(prior_attempts),
+                        "active_attempt_id": None,
+                        "attempts": prior_attempts,
+                        "interruption_reason": reason,
+                    }
+                )
+            else:
+                updated_att = last_att.model_copy(
+                    update={
+                        "dispatch_stage": "INTERRUPTED",
+                        "failure_reason": reason,
+                        "completed_at": self._clock(),
+                    }
+                )
+                updated_target = target.model_copy(
+                    update={
+                        "status": QueuedTaskStatus.INTERRUPTED,
+                        "active_attempt_id": None,
+                        "attempts": (*target.attempts[:-1], updated_att),
+                        "interruption_reason": reason,
+                    }
+                )
+            self._replace_task(snap, updated_target)
+            return updated_target
 
     def resume_after_recovery(
         self,
@@ -1370,54 +2584,62 @@ class PersistentTaskQueue:
         decision: RecoveryDecision,
     ) -> QueuedTaskRecord:
         """Resume an INTERRUPTED or WAITING_PROVIDER task only when Recovery authorizes it."""
-        snap = self.load()
-        target = self._get_task(snap, task_id)
-        if target.status not in (
-            QueuedTaskStatus.INTERRUPTED,
-            QueuedTaskStatus.WAITING_PROVIDER,
-        ):
-            raise ControllerError(
-                f"task '{task_id}' is not in a recoverable state (status={target.status})"
-            )
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self.load()
+            target = self._get_task(snap, task_id)
+            if (
+                snap.reconciliation_required
+                or snap.unresolved_reservation_ids
+                or target.reconciliation_required
+            ):
+                raise ControllerError("RECONCILIATION_REQUIRED: cannot resume task")
+            if target.status not in (
+                QueuedTaskStatus.INTERRUPTED,
+                QueuedTaskStatus.WAITING_PROVIDER,
+            ):
+                raise ControllerError(
+                    f"task '{task_id}' is not in a recoverable state (status={target.status})"
+                )
 
-        reason_text = "; ".join(decision.reasons)
-        if not decision.safe_to_automate or decision.action in (
-            RecoveryAction.WAITING_HUMAN,
-            RecoveryAction.RECOVERY_BLOCKED,
-        ):
+            reason_text = "; ".join(decision.reasons)
+            if decision.action == RecoveryAction.WAITING_PROVIDER:
+                updated = target.model_copy(
+                    update={
+                        "status": QueuedTaskStatus.WAITING_PROVIDER,
+                        "interruption_reason": reason_text,
+                    }
+                )
+                if updated != target:
+                    self._replace_task(snap, updated)
+                return updated
+
+            if not decision.safe_to_automate or decision.action in (
+                RecoveryAction.WAITING_HUMAN,
+                RecoveryAction.RECOVERY_BLOCKED,
+            ):
+                updated = target.model_copy(
+                    update={
+                        "status": QueuedTaskStatus.WAITING_HUMAN,
+                        "blocker_reason": f"Recovery requires human inspection: {reason_text}",
+                    }
+                )
+                self._replace_task(snap, updated)
+                return updated
+
+            next_status = (
+                QueuedTaskStatus.REPAIR_REQUIRED
+                if target.current_attempt > 0
+                else QueuedTaskStatus.ELIGIBLE
+            )
             updated = target.model_copy(
                 update={
-                    "status": QueuedTaskStatus.WAITING_HUMAN,
-                    "blocker_reason": f"Recovery requires human inspection: {reason_text}",
+                    "status": next_status,
+                    "interruption_reason": None,
+                    "recovery_cleared_for_attempt": target.current_attempt + 1,
                 }
             )
             self._replace_task(snap, updated)
             return updated
-
-        if decision.action == RecoveryAction.WAITING_PROVIDER:
-            updated = target.model_copy(
-                update={
-                    "status": QueuedTaskStatus.WAITING_PROVIDER,
-                    "interruption_reason": reason_text,
-                }
-            )
-            self._replace_task(snap, updated)
-            return updated
-
-        next_status = (
-            QueuedTaskStatus.REPAIR_REQUIRED
-            if target.current_attempt > 0
-            else QueuedTaskStatus.ELIGIBLE
-        )
-        updated = target.model_copy(
-            update={
-                "status": next_status,
-                "interruption_reason": None,
-                "recovery_cleared_for_attempt": target.current_attempt + 1,
-            }
-        )
-        self._replace_task(snap, updated)
-        return updated
 
     def defer_task(
         self,
@@ -1451,22 +2673,23 @@ class PersistentTaskQueue:
         clean_reason = reason.strip()
         if not clean_reason:
             raise ControllerError("human triage hold requires a non-blank reason")
-        snap = self.load()
-        target = self._get_task(snap, task_id)
-        if target.status != QueuedTaskStatus.REPAIR_REQUIRED:
-            raise ControllerError(
-                f"task '{task_id}' must be REPAIR_REQUIRED to hold for human triage "
-                f"(got {target.status})"
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self.load()
+            target = self._get_task(snap, task_id)
+            if target.status != QueuedTaskStatus.REPAIR_REQUIRED:
+                raise ControllerError(
+                    f"task '{task_id}' must be REPAIR_REQUIRED to hold for human triage "
+                    f"(got {target.status})"
+                )
+            updated_target = target.model_copy(
+                update={
+                    "status": QueuedTaskStatus.WAITING_HUMAN,
+                    "active_attempt_id": None,
+                    "blocker_reason": clean_reason,
+                }
             )
-        updated_target = target.model_copy(
-            update={
-                "status": QueuedTaskStatus.WAITING_HUMAN,
-                "active_attempt_id": None,
-                "blocker_reason": clean_reason,
-            }
-        )
-        self._replace_task(snap, updated_target)
-        return updated_target
+            self._replace_task(snap, updated_target)
+            return updated_target
 
     def halt_on_budget_exhaustion(
         self,
@@ -1478,22 +2701,23 @@ class PersistentTaskQueue:
         clean_reason = reason.strip()
         if not clean_reason:
             raise ControllerError("budget exhaustion halt requires a non-blank reason")
-        snap = self.load()
-        target = self._get_task(snap, task_id)
-        if target.status != QueuedTaskStatus.REPAIR_REQUIRED:
-            raise ControllerError(
-                f"task '{task_id}' must be REPAIR_REQUIRED to halt on budget exhaustion "
-                f"(got {target.status})"
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self.load()
+            target = self._get_task(snap, task_id)
+            if target.status != QueuedTaskStatus.REPAIR_REQUIRED:
+                raise ControllerError(
+                    f"task '{task_id}' must be REPAIR_REQUIRED to halt on budget exhaustion "
+                    f"(got {target.status})"
+                )
+            updated_target = target.model_copy(
+                update={
+                    "status": QueuedTaskStatus.BLOCKED,
+                    "active_attempt_id": None,
+                    "blocker_reason": clean_reason,
+                }
             )
-        updated_target = target.model_copy(
-            update={
-                "status": QueuedTaskStatus.BLOCKED,
-                "active_attempt_id": None,
-                "blocker_reason": clean_reason,
-            }
-        )
-        self._replace_task(snap, updated_target)
-        return updated_target
+            self._replace_task(snap, updated_target)
+            return updated_target
 
     def resume_after_budget_extension(
         self,
@@ -1509,108 +2733,116 @@ class PersistentTaskQueue:
             raise ControllerError(
                 "Resuming after budget exhaustion requires a non-empty grant_approval_id"
             )
-        snap = self.load()
-        target = self._get_task(snap, task_id)
-        if target.status != QueuedTaskStatus.BLOCKED:
-            raise ControllerError(
-                f"task '{task_id}' must be BLOCKED to resume after budget exhaustion "
-                f"(got {target.status})"
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self.load()
+            target = self._get_task(snap, task_id)
+            if target.status != QueuedTaskStatus.BLOCKED:
+                raise ControllerError(
+                    f"task '{task_id}' must be BLOCKED to resume after budget exhaustion "
+                    f"(got {target.status})"
+                )
+            blocker = target.blocker_reason or ""
+            if "HALT_ON_RETRY_EXHAUSTION" not in blocker or "budget" not in blocker.lower():
+                raise ControllerError(
+                    f"task '{task_id}' is BLOCKED for non-budget reason '{blocker}'; "
+                    "budget-extension resume rejected"
+                )
+            if target.current_attempt >= target.contract.max_attempts:
+                raise ControllerError(
+                    f"task '{task_id}' already reached max_attempts "
+                    f"({target.contract.max_attempts})"
+                )
+            if target_paths is not None:
+                if not target_paths:
+                    raise ControllerError("target_paths cannot be empty when specified")
+                in_scope = set(target.contract.in_scope)
+                out_scope = set(target.contract.out_of_scope)
+                for rel_path in target_paths:
+                    norm = PortableRelativePath(rel_path) if rel_path else ""
+                    if norm in out_scope or (in_scope and norm not in in_scope):
+                        raise ControllerError(
+                            f"out-of-scope target path '{rel_path}' rejected for task '{task_id}'"
+                        )
+            self._verify_external_milestone_trust_context(
+                project_id=snap.project_id,
+                milestone_id=snap.milestone_id,
+                phase_id=target.contract.phase_id,
+                in_scope_paths=(*target.contract.in_scope, *(target_paths or ())),
+                task_id=target.contract.task_id,
+                override_trust_ctx=None,
             )
-        blocker = target.blocker_reason or ""
-        if "HALT_ON_RETRY_EXHAUSTION" not in blocker or "budget" not in blocker.lower():
-            raise ControllerError(
-                f"task '{task_id}' is BLOCKED for non-budget reason '{blocker}'; "
-                "budget-extension resume rejected"
+            self._verify_milestone_c_authorization(
+                project_id=snap.project_id,
+                milestone_id=snap.milestone_id,
+                contract=target.contract,
+                snapshot_evidence_path=snap.approval_evidence_path,
+                extra_paths=target_paths or (),
             )
-        if target.current_attempt >= target.contract.max_attempts:
-            raise ControllerError(
-                f"task '{task_id}' already reached max_attempts ({target.contract.max_attempts})"
+            if self._repair_budget_path is None:
+                raise ControllerError(
+                    "Budget-extension resume requires a controller-bound budget ledger"
+                )
+            if (
+                budget_ledger_path is not None
+                and Path(budget_ledger_path).resolve() != self._repair_budget_path
+            ):
+                raise ControllerError(
+                    "Alternate budget_ledger_path rejected; queue is bound to controller ledger"
+                )
+            if (
+                self._policy_trust_context is not None
+                and policy_trust_context is not None
+                and policy_trust_context != self._policy_trust_context
+            ):
+                raise ControllerError(
+                    "Mismatched PolicyTrustContext rejected at budget-extension resume"
+                )
+            effective_trust_ctx = (
+                policy_trust_context
+                if policy_trust_context is not None
+                else self._policy_trust_context
             )
-        if target_paths is not None:
-            if not target_paths:
-                raise ControllerError("target_paths cannot be empty when specified")
-            in_scope = set(target.contract.in_scope)
-            out_scope = set(target.contract.out_of_scope)
-            for rel_path in target_paths:
-                norm = PortableRelativePath(rel_path) if rel_path else ""
-                if norm in out_scope or (in_scope and norm not in in_scope):
-                    raise ControllerError(
-                        f"out-of-scope target path '{rel_path}' rejected for task '{task_id}'"
-                    )
-        self._verify_external_milestone_trust_context(
-            project_id=snap.project_id,
-            milestone_id=snap.milestone_id,
-            phase_id=target.contract.phase_id,
-            in_scope_paths=(*target.contract.in_scope, *(target_paths or ())),
-            task_id=target.contract.task_id,
-            override_trust_ctx=None,
-        )
-        self._verify_milestone_c_authorization(
-            project_id=snap.project_id,
-            milestone_id=snap.milestone_id,
-            contract=target.contract,
-            snapshot_evidence_path=snap.approval_evidence_path,
-            extra_paths=target_paths or (),
-        )
-        if self._repair_budget_path is None:
-            raise ControllerError(
-                "Budget-extension resume requires a controller-bound budget ledger"
-            )
-        if (
-            budget_ledger_path is not None
-            and Path(budget_ledger_path).resolve() != self._repair_budget_path
-        ):
-            raise ControllerError(
-                "Alternate budget_ledger_path rejected; queue is bound to controller ledger"
-            )
-        if (
-            self._policy_trust_context is not None
-            and policy_trust_context is not None
-            and policy_trust_context != self._policy_trust_context
-        ):
-            raise ControllerError(
-                "Mismatched PolicyTrustContext rejected at budget-extension resume"
-            )
-        effective_trust_ctx = (
-            policy_trust_context if policy_trust_context is not None else self._policy_trust_context
-        )
-        if effective_trust_ctx is None:
-            raise ControllerError("Budget-extension resume requires controller PolicyTrustContext")
+            if effective_trust_ctx is None:
+                raise ControllerError(
+                    "Budget-extension resume requires controller PolicyTrustContext"
+                )
 
-        from aipc.controller.repair_budget import (
-            DurableRepairBudgetLedger,
-            RepairBudgetError,
-            load_policy_trust_context,
-        )
-
-        try:
-            loaded_policy = load_policy_trust_context(effective_trust_ctx)
-            budget_ledger = DurableRepairBudgetLedger(self._repair_budget_path, clock=self._clock)
-            budget_ledger.verify_resumable_grant(
-                task_id=task_id,
-                grant_approval_id=grant_approval_id.strip(),
-                target_paths=target_paths,
-                contract_in_scope=target.contract.in_scope,
-                loaded_policy=loaded_policy,
-                trust_context=effective_trust_ctx,
-                expected_project_id=snap.project_id,
-                expected_milestone_id=snap.milestone_id,
+            from aipc.controller.repair_budget import (
+                DurableRepairBudgetLedger,
+                RepairBudgetError,
+                load_policy_trust_context,
             )
-        except RepairBudgetError as exc:
-            raise ControllerError(
-                f"Budget-extension resume rejected by repair budget ledger: {exc}"
-            ) from exc
 
-        updated_target = target.model_copy(
-            update={
-                "status": QueuedTaskStatus.REPAIR_REQUIRED,
-                "active_attempt_id": None,
-                "blocker_reason": None,
-                "interruption_reason": None,
-            }
-        )
-        self._replace_task(snap, updated_target)
-        return updated_target
+            try:
+                loaded_policy = load_policy_trust_context(effective_trust_ctx)
+                budget_ledger = DurableRepairBudgetLedger(
+                    self._repair_budget_path, clock=self._clock
+                )
+                budget_ledger.verify_resumable_grant(
+                    task_id=task_id,
+                    grant_approval_id=grant_approval_id.strip(),
+                    target_paths=target_paths,
+                    contract_in_scope=target.contract.in_scope,
+                    loaded_policy=loaded_policy,
+                    trust_context=effective_trust_ctx,
+                    expected_project_id=snap.project_id,
+                    expected_milestone_id=snap.milestone_id,
+                )
+            except RepairBudgetError as exc:
+                raise ControllerError(
+                    f"Budget-extension resume rejected by repair budget ledger: {exc}"
+                ) from exc
+
+            updated_target = target.model_copy(
+                update={
+                    "status": QueuedTaskStatus.REPAIR_REQUIRED,
+                    "active_attempt_id": None,
+                    "blocker_reason": None,
+                    "interruption_reason": None,
+                }
+            )
+            self._replace_task(snap, updated_target)
+            return updated_target
 
     def record_attempt_outcome(
         self,
@@ -1625,55 +2857,363 @@ class PersistentTaskQueue:
         failure_reason: str | None = None,
     ) -> QueuedTaskRecord:
         """Record candidate SHA, evidence, and review/gate verdicts for a running attempt."""
-        snap = self.load()
-        target = self._get_task(snap, task_id)
-        if target.status != QueuedTaskStatus.RUNNING or not target.attempts:
-            raise ControllerError(f"task '{task_id}' is not RUNNING")
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self.load()
+            target = self._get_task(snap, task_id)
+            if target.status != QueuedTaskStatus.RUNNING or not target.attempts:
+                raise ControllerError(f"task '{task_id}' is not RUNNING")
 
-        last_att = target.attempts[-1]
-        updated_att = last_att.model_copy(
-            update={
-                "dispatch_stage": "TERMINAL",
-                "candidate_sha": candidate_sha,
-                "checkpoint_id": checkpoint_id,
-                "evidence_root": evidence_root,
-                "review_id": review_id,
-                "review_verdict": review_verdict,
-                "gate_verdict": gate_verdict,
-                "failure_reason": failure_reason,
-                "completed_at": self._clock(),
-            }
-        )
+            last_att = target.attempts[-1]
+            updated_att = last_att.model_copy(
+                update={
+                    "dispatch_stage": "TERMINAL",
+                    "candidate_sha": candidate_sha,
+                    "checkpoint_id": checkpoint_id,
+                    "evidence_root": evidence_root,
+                    "review_id": review_id,
+                    "review_verdict": review_verdict,
+                    "gate_verdict": gate_verdict,
+                    "failure_reason": failure_reason,
+                    "completed_at": self._clock(),
+                }
+            )
 
-        if gate_verdict == "PASS" and review_verdict == "PASS":
-            next_status = QueuedTaskStatus.COMPLETED
-            blocker = None
-        elif gate_verdict == "DEFERRED" or review_verdict == "DEFERRED":
-            next_status = QueuedTaskStatus.DEFERRED
-            blocker = failure_reason or "LIVE_REVIEW_UNVERIFIED"
-        elif gate_verdict in ("REVISE", "REVISE_REQUIRED") and review_verdict == "REVISE":
-            if target.current_attempt < target.contract.max_attempts:
-                next_status = QueuedTaskStatus.REPAIR_REQUIRED
+            if gate_verdict == "PASS" and review_verdict == "PASS":
+                next_status = QueuedTaskStatus.COMPLETED
                 blocker = None
+            elif gate_verdict == "DEFERRED" or review_verdict == "DEFERRED":
+                next_status = QueuedTaskStatus.DEFERRED
+                blocker = failure_reason or "LIVE_REVIEW_UNVERIFIED"
+            elif gate_verdict in ("REVISE", "REVISE_REQUIRED") and review_verdict == "REVISE":
+                if target.current_attempt < target.contract.max_attempts:
+                    next_status = QueuedTaskStatus.REPAIR_REQUIRED
+                    blocker = None
+                else:
+                    next_status = QueuedTaskStatus.BLOCKED
+                    blocker = "RETRY_LIMIT_REACHED"
             else:
                 next_status = QueuedTaskStatus.BLOCKED
-                blocker = "RETRY_LIMIT_REACHED"
-        else:
-            next_status = QueuedTaskStatus.BLOCKED
-            blocker = failure_reason or f"Gate={gate_verdict}, Review={review_verdict}"
+                blocker = failure_reason or f"Gate={gate_verdict}, Review={review_verdict}"
 
-        updated_target = target.model_copy(
-            update={
-                "status": next_status,
-                "active_attempt_id": None,
-                "last_candidate_sha": candidate_sha,
-                "last_evidence_root": evidence_root,
-                "attempts": (*target.attempts[:-1], updated_att),
-                "blocker_reason": blocker,
-            }
+            updated_target = target.model_copy(
+                update={
+                    "status": next_status,
+                    "active_attempt_id": None,
+                    "last_candidate_sha": candidate_sha,
+                    "last_evidence_root": evidence_root,
+                    "attempts": (*target.attempts[:-1], updated_att),
+                    "blocker_reason": blocker,
+                }
+            )
+            self._replace_task(snap, updated_target)
+            return updated_target
+
+    def finalize_deferred_review(self, task_id: str) -> QueuedTaskRecord:
+        """Apply an operator-pinned experimental PASS to its original deferred attempt."""
+        from aipc.controller.milestone_authorization import (
+            _resolve_trusted_record_path,
+            load_and_verify_milestone_authorization,
         )
-        self._replace_task(snap, updated_target)
-        return updated_target
+        from aipc.controller.repair_budget import DurableRepairBudgetLedger
+        from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateDecision
+
+        auth, ledger_path = self._milestone_trust_context, self._repair_budget_path
+        if auth is None or auth.approved_plan_path is None or ledger_path is None:
+            raise ControllerError("Deferred finalization requires signed authority and its Ledger")
+        with _acquire_queue_ledger_lock(self, ledger_path):
+            snap = self.load()
+            task = self._get_task(snap, task_id)
+            if not task.attempts or snap.reconciliation_required or task.reconciliation_required:
+                raise ControllerError("Deferred attempt is missing or requires reconciliation")
+            attempt = task.attempts[-1]
+            grant = load_and_verify_milestone_authorization(
+                auth,
+                phase_id=task.contract.phase_id,
+                in_scope_paths=task.contract.in_scope,
+                runtime_task_id=task_id,
+                runtime_source_sha=attempt.candidate_sha,
+            )
+            plan_bytes = auth.approved_plan_path.read_bytes()
+            if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
+                raise ControllerError("Deferred finalization plan digest mismatch")
+            plan = json.loads(plan_bytes)
+            if (
+                plan.get("action") != "finalize_deferred_review"
+                or plan.get("acceptance_mode") != "experimental"
+                or grant.aggregate_worker_invocations is not None
+                or grant.approval_id != task.contract.approval_id
+                or (grant.project_id, grant.milestone_id) != (snap.project_id, snap.milestone_id)
+                or (plan.get("attempt_id"), plan.get("operation_id"), plan.get("reservation_id"))
+                != (attempt.attempt_id, attempt.operation_id, attempt.reservation_id)
+                or plan.get("queue_path") != str(self.path)
+                or plan.get("ledger_path") != str(ledger_path)
+                or hashlib.sha256(ledger_path.read_bytes()).hexdigest() != plan.get("ledger_sha256")
+            ):
+                raise ControllerError("Deferred finalization authority or operation mismatch")
+            reservation = (
+                DurableRepairBudgetLedger(ledger_path)
+                .load()
+                .reservations.get(attempt.reservation_id)
+            )
+            if (
+                reservation is None
+                or reservation.status != "CONSUMED"
+                or (reservation.task_id, reservation.operation_id, reservation.consumed_attempt_id)
+                != (task_id, attempt.operation_id, attempt.attempt_id)
+            ):
+                raise ControllerError(
+                    "Deferred finalization requires the original consumed reservation"
+                )
+            receipt_path = _resolve_trusted_record_path(
+                Path(plan["gate_receipt_path"]),
+                trusted_external_root=auth.trusted_external_root,
+                excluded_roots=auth.excluded_roots,
+            )
+            receipt_bytes = receipt_path.read_bytes()
+            if hashlib.sha256(receipt_bytes).hexdigest() != plan.get("gate_receipt_sha256"):
+                raise ControllerError("Deferred review receipt digest mismatch")
+            receipt = SubscriptionReviewerGateDecision.model_validate_json(receipt_bytes)
+            review, gate, audit = (
+                receipt.review_result,
+                receipt.phase_gate_decision,
+                receipt.session_audit,
+            )
+            if (
+                receipt.gate_outcome != "PASS"
+                or receipt.task_id != task_id
+                or receipt.candidate_commit_sha != attempt.candidate_sha
+                or gate is None
+                or (gate.project_id, gate.phase_id, gate.attempt)
+                != (snap.project_id, task.contract.phase_id, attempt.attempt)
+                or audit.worker_agent_id != attempt.worker_id
+                or audit.independence_level != "reduced_independence"
+            ):
+                raise ControllerError("Deferred review receipt is not a bound experimental PASS")
+            if (
+                task.status == QueuedTaskStatus.COMPLETED
+                and attempt.review_id == review.review_id
+                and attempt.review_verdict == attempt.gate_verdict == "PASS"
+                and attempt.evidence_root == str(receipt_path.parent)
+            ):
+                return task
+            if (
+                task.status != QueuedTaskStatus.DEFERRED
+                or attempt.review_verdict != "DEFERRED"
+                or attempt.gate_verdict != "DEFERRED"
+                or not attempt.operation_id
+                or not attempt.reservation_id
+                or hashlib.sha256(self.path.read_bytes()).hexdigest() != plan.get("queue_sha256")
+            ):
+                raise ControllerError("Deferred Queue checkpoint mismatch")
+            finished = attempt.model_copy(
+                update=dict(
+                    review_id=review.review_id,
+                    review_verdict="PASS",
+                    gate_verdict="PASS",
+                    evidence_root=str(receipt_path.parent),
+                    failure_reason=None,
+                    completed_at=self._clock(),
+                )
+            )
+            updated = task.model_copy(
+                update=dict(
+                    status=QueuedTaskStatus.COMPLETED,
+                    blocker_reason=None,
+                    last_evidence_root=finished.evidence_root,
+                    attempts=(*task.attempts[:-1], finished),
+                )
+            )
+            self._replace_task(snap, updated)
+            return updated
+
+    def reconcile_verified_review_pass(self, task_id: str) -> QueuedTaskRecord:
+        """Reconcile a blocked/deferred Queue task to COMPLETED from a signed PASS Gate receipt.
+
+        Preserves all prior attempts, reservations, and Ledger consumption counts untouched.
+        """
+        from aipc.controller.milestone_authorization import (
+            _resolve_trusted_record_path,
+            load_and_verify_milestone_authorization,
+        )
+        from aipc.controller.repair_budget import DurableRepairBudgetLedger
+        from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateDecision
+
+        auth, ledger_path = self._milestone_trust_context, self._repair_budget_path
+        if auth is None or auth.approved_plan_path is None or ledger_path is None:
+            raise ControllerError(
+                "Review-pass reconciliation requires signed authority and its Ledger"
+            )
+        with _acquire_queue_ledger_lock(self, ledger_path):
+            snap = self.load()
+            task = self._get_task(snap, task_id)
+            if not task.attempts or snap.reconciliation_required or task.reconciliation_required:
+                raise ControllerError("Attempt is missing or requires crash reconciliation")
+            attempt = task.attempts[-1]
+            plan_bytes = auth.approved_plan_path.read_bytes()
+            plan = json.loads(plan_bytes)
+            cand_sha = str(plan.get("candidate_commit_sha") or attempt.candidate_sha or "")
+            grant = load_and_verify_milestone_authorization(
+                auth,
+                phase_id=task.contract.phase_id,
+                in_scope_paths=task.contract.in_scope,
+                runtime_task_id=task_id,
+                runtime_source_sha=cand_sha,
+            )
+            if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
+                raise ControllerError("Reconciliation plan digest mismatch")
+            if (
+                plan.get("action") != "reconcile_verified_review_pass"
+                or plan.get("governance_version") != "1.4"
+                or (grant.project_id, grant.milestone_id) != (snap.project_id, snap.milestone_id)
+                or (plan.get("attempt_id"), plan.get("operation_id"), plan.get("reservation_id"))
+                != (attempt.attempt_id, attempt.operation_id, attempt.reservation_id)
+                or hashlib.sha256(ledger_path.read_bytes()).hexdigest() != plan.get("ledger_sha256")
+            ):
+                raise ControllerError("Reconciliation authority or operation binding mismatch")
+            reservation = (
+                DurableRepairBudgetLedger(ledger_path)
+                .load()
+                .reservations.get(attempt.reservation_id or "")
+            )
+            if (
+                reservation is None
+                or reservation.status != "CONSUMED"
+                or (reservation.task_id, reservation.operation_id, reservation.consumed_attempt_id)
+                != (task_id, attempt.operation_id, attempt.attempt_id)
+            ):
+                raise ControllerError("Reconciliation requires the original consumed reservation")
+            receipt_path = _resolve_trusted_record_path(
+                Path(plan["gate_receipt_path"]),
+                trusted_external_root=auth.trusted_external_root,
+                excluded_roots=auth.excluded_roots,
+            )
+            receipt_bytes = receipt_path.read_bytes()
+            if hashlib.sha256(receipt_bytes).hexdigest() != plan.get("gate_receipt_sha256"):
+                raise ControllerError("Reconciliation review receipt digest mismatch")
+            receipt = SubscriptionReviewerGateDecision.model_validate_json(receipt_bytes)
+            review, gate, audit = (
+                receipt.review_result,
+                receipt.phase_gate_decision,
+                receipt.session_audit,
+            )
+            if (
+                receipt.gate_outcome != "PASS"
+                or receipt.task_id != task_id
+                or receipt.candidate_commit_sha != cand_sha
+                or review is None
+                or gate is None
+                or (gate.project_id, gate.phase_id, gate.attempt)
+                != (snap.project_id, task.contract.phase_id, attempt.attempt)
+                or audit.worker_agent_id != attempt.worker_id
+            ):
+                raise ControllerError("Reconciliation receipt is not a bound PASS decision")
+            if (
+                task.status == QueuedTaskStatus.COMPLETED
+                and attempt.review_id == review.review_id
+                and attempt.review_verdict == attempt.gate_verdict == "PASS"
+                and attempt.candidate_sha == cand_sha
+                and attempt.evidence_root == str(receipt_path.parent)
+            ):
+                return task
+            if (
+                task.status
+                not in (
+                    QueuedTaskStatus.BLOCKED,
+                    QueuedTaskStatus.DEFERRED,
+                    QueuedTaskStatus.REPAIR_REQUIRED,
+                )
+                or not attempt.operation_id
+                or not attempt.reservation_id
+                or hashlib.sha256(self.path.read_bytes()).hexdigest() != plan.get("queue_sha256")
+            ):
+                raise ControllerError("Reconciliation Queue checkpoint mismatch")
+            finished = attempt.model_copy(
+                update=dict(
+                    candidate_sha=cand_sha,
+                    review_id=review.review_id,
+                    review_verdict="PASS",
+                    gate_verdict="PASS",
+                    evidence_root=str(receipt_path.parent),
+                    failure_reason=None,
+                    completed_at=self._clock(),
+                )
+            )
+            updated = task.model_copy(
+                update=dict(
+                    status=QueuedTaskStatus.COMPLETED,
+                    blocker_reason=None,
+                    last_candidate_sha=cand_sha,
+                    last_evidence_root=finished.evidence_root,
+                    attempts=(*task.attempts[:-1], finished),
+                )
+            )
+            self._replace_task(snap, updated)
+            return updated
+
+    def clear_reconciliation_blocker(
+        self,
+        *,
+        resolved_by: str,
+        note: str,
+        task_ids: Sequence[str] = (),
+    ) -> TaskQueueSnapshot:
+        """Explicitly clear queue/task reconciliation blockers after human reconciliation."""
+        clean_resolver = resolved_by.strip() if isinstance(resolved_by, str) else ""
+        clean_note = note.strip() if isinstance(note, str) else ""
+        if not clean_resolver:
+            raise ControllerError("clear_reconciliation_blocker requires a non-blank resolved_by")
+        if not clean_note:
+            raise ControllerError("clear_reconciliation_blocker requires a non-blank note")
+        assert_no_secrets({"resolved_by": clean_resolver, "note": clean_note})
+
+        with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+            snap = self.load()
+            target_ids = set(task_ids)
+            known_ids = {t.contract.task_id for t in snap.tasks}
+            unknown = sorted(target_ids - known_ids)
+            if unknown:
+                raise ControllerError(
+                    f"clear_reconciliation_blocker received unknown task_id(s): {unknown}"
+                )
+
+            updated_tasks: list[QueuedTaskRecord] = []
+            for task in snap.tasks:
+                if task.contract.task_id in target_ids and (
+                    task.status == QueuedTaskStatus.RECONCILIATION_REQUIRED
+                    or task.reconciliation_required
+                ):
+                    reset_status = (
+                        QueuedTaskStatus.REPAIR_REQUIRED
+                        if task.current_attempt > 0
+                        else QueuedTaskStatus.ELIGIBLE
+                    )
+                    updated_tasks.append(
+                        task.model_copy(
+                            update={
+                                "status": reset_status,
+                                "active_attempt_id": None,
+                                "reconciliation_required": False,
+                                "reconciliation_reason": None,
+                                "blocker_reason": None,
+                            }
+                        )
+                    )
+                else:
+                    updated_tasks.append(task)
+
+            cleared = self._refresh_eligibility(
+                snap.model_copy(
+                    update={
+                        "reconciliation_required": False,
+                        "reconciliation_reasons": (),
+                        "unresolved_reservation_ids": (),
+                        "tasks": tuple(updated_tasks),
+                        "updated_at": self._clock(),
+                    }
+                )
+            )
+            self._save(cleared)
+            return cleared
 
     def _get_task(self, snap: TaskQueueSnapshot, task_id: str) -> QueuedTaskRecord:
         for item in snap.tasks:
@@ -1692,8 +3232,357 @@ class PersistentTaskQueue:
         self._save(refreshed)
 
 
+class ConsistencyReconciliationResult(CanonicalRecord):
+    """Structured outcome of reconciling task queue and repair budget ledger."""
+
+    status: Literal["CONSISTENT", "RECONCILED_ORPHANS", "RECONCILIATION_REQUIRED"]
+    released_reservation_ids: tuple[str, ...] = ()
+    escalated_task_ids: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        """Return True when reconciliation did not require manual escalation."""
+        return self.status != "RECONCILIATION_REQUIRED"
+
+
+def _clean_non_empty_str(value: object) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return None
+
+
+def _task_never_dispatched(task: QueuedTaskRecord | None) -> bool:
+    """Return True only when canonical queue state proves dispatch never occurred."""
+    if task is None:
+        return False
+    status_val = (
+        task.status.value if isinstance(task.status, QueuedTaskStatus) else str(task.status)
+    )
+    return (
+        status_val in (QueuedTaskStatus.PENDING.value, QueuedTaskStatus.ELIGIBLE.value, "QUEUED")
+        and task.current_attempt == 0
+        and not task.attempts
+        and task.active_attempt_id is None
+        and task.operation_id is None
+        and not task.reconciliation_required
+    )
+
+
+def reconcile_queue_and_budget_consistency(
+    queue: PersistentTaskQueue,
+    ledger: object,
+) -> ConsistencyReconciliationResult:
+    """Reconcile PersistentTaskQueue and DurableRepairBudgetLedger state fail-closed.
+
+    - Releases orphan RESERVED ledger entries ONLY when canonical queue state proves
+      the task exists in queue and dispatch never occurred (pre-dispatch with zero
+      attempt/claim history), revalidated under the shared queue/ledger lock.
+    - Escalates missing tasks or RUNNING/post-dispatch tasks with RESERVED, ambiguous,
+      or missing/mismatched operation_id or attempt_id entries to RECONCILIATION_REQUIRED
+      without releasing RESERVED budget or auto-resetting counters, persisting a durable
+      queue-level reconciliation blocker in canonical_queue.json.
+    - Leaves healthy COMPLETED/CONSUMED pairs consistent.
+    """
+    with contextlib.ExitStack() as lock_stack:
+        lock_stack.enter_context(_acquire_queue_ledger_lock(queue, ledger))
+        lock_stack.enter_context(_acquire_queue_ledger_lock(None, ledger))
+
+        snap = queue.load()
+        ledger_state = ledger.load()  # type: ignore[attr-defined]
+        if ledger_state.project_id != snap.project_id:
+            raise ControllerError("Queue and budget ledger belong to different projects")
+        tasks_by_id = {t.contract.task_id: t for t in snap.tasks}
+
+        reserved_by_task_id: dict[str, list[str]] = {}
+        released_ids: list[str] = []
+        escalated_ids: list[str] = []
+        unresolved_res_ids: list[str] = list(snap.unresolved_reservation_ids)
+        reasons: list[str] = []
+
+        if snap.reconciliation_required:
+            reasons.extend(r for r in snap.reconciliation_reasons if r not in reasons)
+
+        for res_id, res in ledger_state.reservations.items():
+            if res.status not in ("RESERVED", "CONSUMED"):
+                continue
+            task = tasks_by_id.get(res.task_id)
+            if task is None:
+                if res.task_id not in escalated_ids:
+                    escalated_ids.append(res.task_id)
+                if res_id not in unresolved_res_ids:
+                    unresolved_res_ids.append(res_id)
+                missing_reason = (
+                    f"RECONCILIATION_REQUIRED: active {res.status} ledger entry '{res_id}' "
+                    f"references missing task '{res.task_id}' absent from canonical_queue.json"
+                )
+                if missing_reason not in reasons:
+                    reasons.append(missing_reason)
+                continue
+            if res.status != "RESERVED":
+                continue
+            if _task_never_dispatched(task):
+                latest_snap = queue.load()
+                latest_tasks_by_id = {t.contract.task_id: t for t in latest_snap.tasks}
+                latest_task = latest_tasks_by_id.get(res.task_id)
+                snap = latest_snap
+                tasks_by_id = latest_tasks_by_id
+                if latest_task is None:
+                    if res.task_id not in escalated_ids:
+                        escalated_ids.append(res.task_id)
+                    if res_id not in unresolved_res_ids:
+                        unresolved_res_ids.append(res_id)
+                    missing_reason = (
+                        f"RECONCILIATION_REQUIRED: active {res.status} ledger entry '{res_id}' "
+                        f"references missing task '{res.task_id}' absent from canonical_queue.json"
+                    )
+                    if missing_reason not in reasons:
+                        reasons.append(missing_reason)
+                elif _task_never_dispatched(latest_task):
+                    if (
+                        res.bucket in ("OUTER_REPAIR", "INITIAL_DISPATCH")
+                        and res_id not in latest_snap.unresolved_reservation_ids
+                    ):
+                        ledger.release_attempt_budget(  # type: ignore[attr-defined]
+                            reservation_id=res_id,
+                            reason="orphan_reserved_task_not_in_progress",
+                        )
+                        released_ids.append(res_id)
+                        reasons.append(
+                            f"Released orphan RESERVED reservation '{res_id}' "
+                            f"for task '{res.task_id}'"
+                        )
+                    else:
+                        if not (
+                            latest_snap.reconciliation_required
+                            and res_id in latest_snap.unresolved_reservation_ids
+                        ):
+                            reserved_by_task_id.setdefault(res.task_id, []).append(res_id)
+                        if res_id not in unresolved_res_ids:
+                            unresolved_res_ids.append(res_id)
+                        if res.task_id not in escalated_ids:
+                            escalated_ids.append(res.task_id)
+                        if res_id not in latest_snap.unresolved_reservation_ids:
+                            non_outer_reason = (
+                                f"RECONCILIATION_REQUIRED: never-dispatched task '{res.task_id}' "
+                                f"has non-releasable {res.bucket} RESERVED ledger entry '{res_id}'"
+                            )
+                            if non_outer_reason not in reasons:
+                                reasons.append(non_outer_reason)
+                else:
+                    reserved_by_task_id.setdefault(res.task_id, []).append(res_id)
+            else:
+                reserved_by_task_id.setdefault(res.task_id, []).append(res_id)
+
+        if released_ids:
+            ledger_state = ledger.load()  # type: ignore[attr-defined]
+
+        updated_tasks: list[QueuedTaskRecord] = []
+
+        for task in snap.tasks:
+            tid = task.contract.task_id
+            if (
+                task.status == QueuedTaskStatus.RECONCILIATION_REQUIRED
+                or task.reconciliation_required
+            ):
+                if tid not in escalated_ids:
+                    escalated_ids.append(tid)
+                if task.reconciliation_reason and task.reconciliation_reason not in reasons:
+                    reasons.append(task.reconciliation_reason)
+                for res_id in reserved_by_task_id.get(tid, ()):
+                    if res_id not in unresolved_res_ids:
+                        unresolved_res_ids.append(res_id)
+                updated_tasks.append(task)
+                continue
+
+            if task.status == QueuedTaskStatus.RUNNING:
+                active_res = [
+                    r
+                    for r in ledger_state.reservations.values()
+                    if r.task_id == tid and r.status in ("RESERVED", "CONSUMED")
+                ]
+                reserved_res = [r for r in active_res if r.status == "RESERVED"]
+                task_op_id = _clean_non_empty_str(task.operation_id)
+                att_op_id = (
+                    _clean_non_empty_str(task.attempts[-1].operation_id) if task.attempts else None
+                )
+                task_att_id = _clean_non_empty_str(task.active_attempt_id)
+                att_att_id = (
+                    _clean_non_empty_str(task.attempts[-1].attempt_id) if task.attempts else None
+                )
+                att_res_id = (
+                    _clean_non_empty_str(getattr(task.attempts[-1], "reservation_id", None))
+                    if task.attempts
+                    else None
+                )
+                op_id = task_op_id or att_op_id
+                att_id = task_att_id or att_att_id
+
+                esc_reason: str | None = None
+                if reserved_res:
+                    res_list = [r.reservation_id for r in reserved_res]
+                    for res_id in res_list:
+                        if res_id not in unresolved_res_ids:
+                            unresolved_res_ids.append(res_id)
+                    esc_reason = (
+                        f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' has unfinalized "
+                        f"RESERVED ledger entries {res_list}"
+                    )
+                elif task_op_id is not None and att_op_id is not None and task_op_id != att_op_id:
+                    esc_reason = (
+                        f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' operation_id "
+                        f"'{task_op_id}' mismatches attempt record '{att_op_id}'"
+                    )
+                elif (
+                    task_att_id is not None and att_att_id is not None and task_att_id != att_att_id
+                ):
+                    esc_reason = (
+                        f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' active_attempt_id "
+                        f"'{task_att_id}' mismatches attempt record '{att_att_id}'"
+                    )
+                elif not op_id:
+                    esc_reason = (
+                        f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' is missing operation_id"
+                    )
+                elif not att_id:
+                    esc_reason = (
+                        f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' is missing attempt_id"
+                    )
+                else:
+                    matching = [
+                        r for r in active_res if r.status == "CONSUMED" and r.operation_id == op_id
+                    ]
+                    if not matching:
+                        esc_reason = (
+                            f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' operation_id "
+                            f"'{op_id}' is missing or mismatched in budget ledger"
+                        )
+                    elif len(matching) > 1:
+                        esc_reason = (
+                            f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' has ambiguous "
+                            f"multiple ledger entries for operation_id '{op_id}'"
+                        )
+                    else:
+                        res_att = _clean_non_empty_str(matching[0].attempt_id)
+                        if not res_att:
+                            res_att = _clean_non_empty_str(matching[0].consumed_attempt_id)
+                        if not res_att:
+                            esc_reason = (
+                                f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' ledger entry "
+                                f"'{matching[0].reservation_id}' is missing attempt_id"
+                            )
+                        elif res_att != att_id:
+                            esc_reason = (
+                                f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' attempt_id "
+                                f"'{att_id}' mismatches ledger '{res_att}'"
+                            )
+                        elif att_res_id is not None and att_res_id != matching[0].reservation_id:
+                            esc_reason = (
+                                f"RECONCILIATION_REQUIRED: IN_PROGRESS task '{tid}' attempt "
+                                f"reservation_id '{att_res_id}' mismatches ledger "
+                                f"'{matching[0].reservation_id}'"
+                            )
+
+                if esc_reason is not None:
+                    if tid not in escalated_ids:
+                        escalated_ids.append(tid)
+                    if esc_reason not in reasons:
+                        reasons.append(esc_reason)
+                    updated_tasks.append(
+                        task.model_copy(
+                            update={
+                                "status": QueuedTaskStatus.RECONCILIATION_REQUIRED,
+                                "reconciliation_required": True,
+                                "reconciliation_reason": esc_reason,
+                                "blocker_reason": esc_reason,
+                            }
+                        )
+                    )
+                else:
+                    updated_tasks.append(task)
+            elif tid in reserved_by_task_id:
+                res_list = reserved_by_task_id[tid]
+                for res_id in res_list:
+                    if res_id not in unresolved_res_ids:
+                        unresolved_res_ids.append(res_id)
+                esc_reason = (
+                    f"RECONCILIATION_REQUIRED: task '{tid}' (status={task.status}) has "
+                    f"unfinalized RESERVED ledger entries {res_list}"
+                )
+                if tid not in escalated_ids:
+                    escalated_ids.append(tid)
+                if esc_reason not in reasons:
+                    reasons.append(esc_reason)
+                updated_tasks.append(
+                    task.model_copy(
+                        update={
+                            "status": QueuedTaskStatus.RECONCILIATION_REQUIRED,
+                            "reconciliation_required": True,
+                            "reconciliation_reason": esc_reason,
+                            "blocker_reason": esc_reason,
+                        }
+                    )
+                )
+            else:
+                updated_tasks.append(task)
+
+        has_blocker = bool(escalated_ids or unresolved_res_ids or snap.reconciliation_required)
+        merged_reasons = (
+            tuple(
+                dict.fromkeys(
+                    r
+                    for r in (*snap.reconciliation_reasons, *reasons)
+                    if isinstance(r, str) and r.strip()
+                )
+            )
+            if has_blocker
+            else snap.reconciliation_reasons
+        )
+        merged_unresolved = (
+            tuple(dict.fromkeys(unresolved_res_ids))
+            if has_blocker
+            else snap.unresolved_reservation_ids
+        )
+        new_tasks = tuple(updated_tasks)
+        state_changed = (
+            has_blocker != snap.reconciliation_required
+            or merged_reasons != snap.reconciliation_reasons
+            or merged_unresolved != snap.unresolved_reservation_ids
+            or new_tasks != snap.tasks
+        )
+        if state_changed:
+            queue._save(
+                snap.model_copy(
+                    update={
+                        "reconciliation_required": has_blocker,
+                        "reconciliation_reasons": merged_reasons,
+                        "unresolved_reservation_ids": merged_unresolved,
+                        "tasks": new_tasks,
+                        "updated_at": queue._clock(),
+                    }
+                )
+            )
+
+        status: Literal["CONSISTENT", "RECONCILED_ORPHANS", "RECONCILIATION_REQUIRED"]
+        if has_blocker:
+            status = "RECONCILIATION_REQUIRED"
+        elif released_ids:
+            status = "RECONCILED_ORPHANS"
+        else:
+            status = "CONSISTENT"
+
+        return ConsistencyReconciliationResult(
+            status=status,
+            released_reservation_ids=tuple(released_ids),
+            escalated_task_ids=tuple(escalated_ids),
+            reasons=tuple(dict.fromkeys(reasons)),
+        )
+
+
 __all__ = [
     "ApprovedTaskContract",
+    "ConsistencyReconciliationResult",
     "MilestoneAuthorizationEvidence",
     "PersistentTaskQueue",
     "QueuedTaskRecord",
@@ -1702,6 +3591,7 @@ __all__ = [
     "TaskQueueSnapshot",
     "load_milestone_authorization_evidence",
     "persist_milestone_authorization_evidence",
+    "reconcile_queue_and_budget_consistency",
     "verify_milestone_authorization_scope",
     "verify_milestone_c_authorization_scope",
 ]

@@ -731,6 +731,7 @@ def test_cisl_mid_loop_restart_idempotency_no_double_charge(tmp_path: Path) -> N
     )
     outcome_3 = asyncio.run(auto_3.execute_worker_task(task))
     assert outcome_3.agent_result.status == AgentStatus.COMPLETED
+    assert outcome_3 == outcome
     assert third_calls == 0
     assert (
         ledger.load(loaded_policy=policy, trust_context=trust_ctx)
@@ -793,7 +794,10 @@ def test_cisl_mid_loop_restart_idempotency_no_double_charge(tmp_path: Path) -> N
         task_id="task-cisl02",
         outer_attempt=1,
         inner_pass_index=0,
-        candidate_sha=_C6_BASELINE_SHA,
+        candidate_sha=subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+        ).strip(),
+        target_paths=cfg.in_scope_paths,
     )
     assert res_b.reservation is not None
     cfg_b = cfg.model_copy(

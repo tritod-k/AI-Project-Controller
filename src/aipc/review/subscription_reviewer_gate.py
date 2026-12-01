@@ -306,7 +306,7 @@ class SubscriptionReviewerGateConfig(CanonicalRecord):
     require_cross_provider_for_high_risk: StrictBool = True
     require_deterministic_objective_check: StrictBool = True
     reviewer_authority: NonBlank = "milestone-b-independent-subscription-reviewer"
-    timeout_seconds: StrictInt = Field(default=60, ge=1, le=300)
+    timeout_seconds: StrictInt = Field(default=60, ge=1, le=600)
     max_prompt_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_output_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     allow_api_key_fallback: StrictBool = False
@@ -1738,6 +1738,9 @@ class C7ReviewJob(CanonicalRecord):
             raise ValueError("task_contract.task_id must match review_context.task.task_id")
         if self.task_contract.phase_id != self.review_context.task.phase_id:
             raise ValueError("task_contract.phase_id must match review_context.task.phase_id")
+        recorded_session = self.review_context.agent_result.metadata.get("session_id")
+        if recorded_session and self.worker_session_id not in (None, recorded_session):
+            raise ValueError("worker session does not match the canonical Worker record")
         if self.gate_config.operating_profile != "subscription_only":
             raise ValueError("operating_profile must be 'subscription_only'")
         if self.gate_config.allow_api_key_fallback:

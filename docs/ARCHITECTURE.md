@@ -309,3 +309,74 @@ unchanged:
   `projects/<project_id>/runtime/{state,audit,worktrees}`, enforcing disjointness against
   Candidate, Stable, candidate workspaces, and sibling project roots (rejecting traversal and
   symlinks) and preserving all existing state, queue, ledger, receipt, lock, and unknown files.
+
+## Milestone D — Production Readiness & Multi-Project Workspace (`D01`–`D03`)
+
+Milestone D extends the C.5–C.7 core under Ratified Workspace Architecture `v1.2 — ACCEPT_V1_2`
+with zero competing subsystems, zero external databases, and zero `checkpoint_manifest.json` files:
+
+- **External HMAC Authorization & Queue/Ledger Consistency (`D01-A`, `FINAL-01`–`FINAL-02`):**
+  `aipc.controller.milestone_authorization` supports external-key HMAC-SHA256 signing and
+  constant-time verification (`hmac.compare_digest`) rejecting keys inside Workspace/Candidate
+  roots; `aipc.hardening.env_isolation` strips `AIPC_OPERATOR_HMAC_*` / `AIPC_HMAC_*` from child
+  environments. `aipc.controller.repair_budget` and `aipc.controller.task_queue` correlate
+  `(operation_id, attempt_id)` (`RESERVED` -> `CONSUMED | RELEASED`) with idempotent fail-closed
+  `reconcile_queue_and_budget_consistency()` escalating ambiguous mid-spawn crashes to
+  `RECONCILIATION_REQUIRED` and preserving their `RESERVED` entries across repeated calls until
+  explicit operator reconciliation.
+- **v1.2 Onboarding, Status Rendering & Private Git Quiescence (`D01-B`, `FINAL-04`):**
+  `aipc.project.scaffolding` initializes v1.2 runtime trees (`plans/{proposals,approved}`,
+  `trusted`, `audit/approvals`, `logs`), snapshots immutable `plan-vXXXX` manifests, enforces
+  short `wt-<hash>` (`<= 12` chars) worktree names, and renders derived non-authoritative
+  `CURRENT_STATUS.md` directly from canonical nested `QueuedTaskRecord.contract` fields.
+  `aipc.project.workspace_git_checkpoint` holds exclusive `controller.lock` to verify LF
+  `.gitattributes`, workspace-wide `.gitignore` coverage (rejecting path-scoped or root-only
+  `.env*` exclusions and exact full-Unicode `0..0x10FFFF` inverse-case equivalence-partitioned
+  glob-vs-glob overlapping trailing `!` negations), zero secrets (including quoted JSON/YAML
+  credentials starting with expression-prefix characters in portable root docs while preserving
+  safe unquoted PowerShell expressions and pure placeholders), valid LF `.sha256` sidecars, and
+  schema-valid quiescent queues (enforcing `_QUIESCENT_TASK_STATUSES`, unifying
+  `repair_budget.py` and `task_queue.py` reservation/dispatch/reconciliation under a shared
+  exclusive lock, validating canonical `expected_attempt_id` prior to reservation, tracking
+  milestone `BASE`-funded vs. `GRANT`-funded consumption independently via `_milestone_base_consumed()`
+  in `reserve_attempt_budget()` and `reserve_dispatch()`, validating full reservation-binding
+  field parity (`root_task`, `attempt`, `candidate_sha`, normalized `review_id`, `route`,
+  `target_paths`, symmetric `grant_approval_id` / `grant_approval_id_explicit`, and
+  unconditional effective policy binding (`approval_id` / `policy_sha256`, even when
+  `loaded_policy is None`), and non-released status) before accepting idempotent replay
+  in both `reserve_repair()` and `reserve_attempt_budget()`, while enforcing symmetric
+  non-blank identifier validation and `(reservation_id, operation_id)` / `attempt_id`
+  pair cross-checks across `finalize_attempt_budget()`, `release_attempt_budget()`, and
+  `consume_dispatch_reservation()`. Finalization rejects explicit attempt IDs against unbound
+  legacy reservations. Controller-authorized dispatch recovery retains worker and provider failover,
+  rejecting `RELEASED`/`INTERRUPTED` consumption in `consume_dispatch_reservation()`, strictly
+  cross-checking `(reservation_id, operation_id)` pairs in `release_attempt_budget()`,
+  enforcing `^plan-v[0-9]{4,}$`
+  in `snapshot_approved_plan()`, passing explicit `build_sanitized_child_env(os.environ)` to
+  Git subprocesses in `_run_git_nul_list()`, and requiring a non-blank `operation_id` and exact
+  active `RESERVED` entry on all budget-backed, sibling-ledger, and active-D01-tracking
+  dispatches (including unbound queues with historical D01 tracking whose sibling ledger is
+  missing, probing ledger tracking for both `ELIGIBLE` and `REPAIR_REQUIRED` states and gating
+  legacy C.5/C.6/C.7 exemptions strictly on `not uses_d01_op_tracking`) with hardened
+  non-legacy anti-spoofing and zero historical `CONSUMED` bypasses, persisting durable queue-level
+  `reconciliation_required` / `unresolved_reservation_ids` blockers on missing-task or
+  uncertain `RESERVED` entries, stripping all `AIPC_HMAC_*` and `AIPC_OPERATOR_HMAC_*` env
+  vars, and rejecting symlinked HMAC key ancestor directories) prior to Private Control-Plane
+  Git checkpoints.
+- **Strictly Read-Only Multi-Project Dashboard (`D02`, `FINAL-03`):**
+  `aipc.dashboard.multi_project` and read-only `server.py` endpoints (`GET /multi-project`,
+  `GET /api/multi-project`, HTTP `405` on mutations) aggregate multi-project phase, queue,
+  verdict, C.5/C.6 budgets, provenance-bearing schema-validated per-model eligibility observations
+  (never mapping generic provider `qualification_state` onto `selected_model`, defaulting strictly
+  to `UNOBSERVED`), and 5-state raw evidence indicators (`NOT_CHECKED` default, `PRESENT_VERIFIED`,
+  `PRUNED`, `MISSING`, `HASH_MISMATCH`, validating 64-char ASCII hex before `hmac.compare_digest`)
+  with proven zero mutation of canonical JSON stores.
+- **Minimal Docker Isolation, Closeout Export & 2-Project E2E (`D03`, `FINAL-05`):**
+  `aipc.project.isolation_and_closeout` builds minimal-mount `--network none --read-only` Docker
+  verification commands (fail-closed rejecting `read_only_root=False`, scanning all mounted
+  descendants including `.git/`, and rejecting `state/`, `approvals/`, ledgers, keys, and sibling
+  mounts) with explicit Level C Windows host OS disclosure, exports/restores deterministic
+  release-closeout `.zip` + `.sha256` bundles, and verifies sealed historical archives
+  (`runtime_c/`) remain untouched via mandatory full regular-file SHA-256 content hashing
+  (`scandir_lstat_content_sha256`, failing closed on regular-file `OSError` and safely classifying
+  Windows NTFS/WSL reparse points) with strict destination-containment enforcement.

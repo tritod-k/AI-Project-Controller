@@ -57,8 +57,10 @@ from aipc.controller.errors import ControllerError, ProviderInterruption
 from aipc.controller.milestone_authorization import (
     MilestoneAuthorizationError,
     MilestoneAuthorizationTrustContext,
+    _contains_forbidden_future_e_plus,
     _contains_forbidden_milestone_d,
     _normalize_milestone_id,
+    _resolve_trusted_record_path,
     load_and_verify_milestone_authorization,
     requires_external_milestone_trust,
 )
@@ -262,6 +264,15 @@ class WorkerInvocationResponse(CanonicalRecord):
     total_tokens: StrictInt | None = None
 
 
+def worker_consumption_provider(provider_id: str) -> Literal["google", "openai"]:
+    """Canonical consumption identity at the subscription adapter boundary."""
+    if provider_id == "gemini-antigravity":
+        return "google"
+    if provider_id == "codex":
+        return "openai"
+    raise ValueError("Unsupported subscription Worker provider identity")
+
+
 class WorkerAutomationReceipt(CanonicalRecord):
     """Immutable, secret-free audit receipt for a Milestone B01 worker execution."""
 
@@ -342,6 +353,7 @@ class SubscriptionWorkerConfig(CanonicalRecord):
     budget_ledger_path: str | None = None
     policy_trust_context: dict[str, Any] | None = None
     milestone_trust_context: MilestoneAuthorizationTrustContext | None = None
+    runtime_queue_path: Path | None = None
     explicit_root_task: str | None = None
 
     @model_validator(mode="after")
@@ -1507,6 +1519,7 @@ class AntigravitySubscriptionWorkerAutomation:
         expected_outer_attempt: int | None = None,
         expected_reservation_id: str | None = None,
         expected_claim_id: str | None = None,
+        validate_only: bool = False,
     ) -> WorkerInvocationResponse | None:
         if (
             not isinstance(expected_reservation_id, str)
@@ -1541,6 +1554,8 @@ class AntigravitySubscriptionWorkerAutomation:
             if type(ckpt_outer_attempt) is not int or ckpt_outer_attempt != expected_outer_attempt:
                 return None
         inv_res = WorkerInvocationResponse.model_validate(payload["invocation_response"])
+        if validate_only:
+            return inv_res
         resolved_wt = worktree.resolve()
         for rel_posix, b64_data in payload.get("saved_files", {}).items():
             norm = _normalize_rel_posix(rel_posix)
@@ -1614,6 +1629,90 @@ class AntigravitySubscriptionWorkerAutomation:
         finally:
             self._active_tasks.pop(task.task_id, None)
 
+    def _cisl_terminal_path(self, task: TaskRequest) -> Path:
+        task_bytes = json.dumps(task.model_dump(mode="json"), sort_keys=True).encode("utf-8")
+        return (
+            Path(self._config.evidence_output_dir).resolve()
+            / task.task_id
+            / f"cisl-terminal-{hashlib.sha256(task_bytes).hexdigest()}.json"
+        )
+
+    def _replay_cisl_terminal(
+        self, task: TaskRequest, worktree: Path, env: Mapping[str, str]
+    ) -> AutomatedWorkerOutcome | None:
+        if not self._config.enable_cisl_inner_loop or not self._config.budget_ledger_path:
+            return None
+        path = self._cisl_terminal_path(task)
+        if not path.is_file():
+            return None
+        result = AutomatedWorkerOutcome.model_validate_json(path.read_bytes())
+        receipt = result.receipt
+        head = self._read_head_sha(worktree, env)
+        if head != receipt.candidate_commit_sha:
+            raise MilestoneAuthorizationError("CISL terminal checkout SHA mismatch")
+        parent = _run_git(worktree, ["rev-parse", "HEAD^"], env)
+        changes, _ = self._collect_git_changes_and_diff(worktree, env)
+        if (
+            changes
+            or parent.returncode
+            or parent.stdout.strip() != receipt.base_commit_sha
+            or receipt.task_id != task.task_id
+            or Path(receipt.candidate_worktree) != worktree
+            or receipt.provider_id != self._config.provider_id
+            or receipt.model_requested != self._config.model_requested
+            or result.agent_result.agent_id != self._config.agent_name
+            or result.agent_result.status != AgentStatus.COMPLETED
+        ):
+            raise MilestoneAuthorizationError("CISL terminal binding mismatch")
+        ledger, policy, trust = self._load_cisl_ledger_and_policy()
+        state = ledger.load(loaded_policy=policy, trust_context=trust)
+        if not receipt.inner_reservation_ids or any(
+            (record := state.reservations.get(res_id)) is None
+            or record.task_id != task.task_id
+            or record.attempt != task.attempt
+            or record.inner_pass_index is None
+            or record.event_id
+            != (
+                f"cisl-inv-{task.task_id}-att-{task.attempt:02d}-pass-{record.inner_pass_index:02d}"
+            )
+            or record.candidate_sha != receipt.base_commit_sha
+            or record.target_paths != (self._config.in_scope_paths or None)
+            or record.status not in ("CONSUMED", "INTERRUPTED")
+            for res_id in receipt.inner_reservation_ids
+        ):
+            raise MilestoneAuthorizationError("CISL terminal reservation mismatch")
+        for res_id in receipt.inner_reservation_ids:
+            record = state.reservations[res_id]
+            if (
+                record.status == "CONSUMED"
+                and self._restore_cisl_pass_checkpoint(
+                    worktree=worktree,
+                    task_id=task.task_id,
+                    pass_idx=record.inner_pass_index,
+                    expected_outer_attempt=task.attempt,
+                    expected_reservation_id=res_id,
+                    expected_claim_id=record.dispatch_claim_id,
+                    validate_only=True,
+                )
+                is None
+            ):
+                return result.model_copy(
+                    update={
+                        "agent_result": result.agent_result.model_copy(
+                            update={
+                                "status": AgentStatus.FAILED,
+                                "worker_claimed_complete": False,
+                                "summary": "CISL terminal pass checkpoint could not be verified.",
+                                "metadata": {
+                                    **result.agent_result.metadata,
+                                    "error_code": "AMBIGUOUS_INVOCATION_RECOVERY_BLOCKED",
+                                },
+                            }
+                        )
+                    }
+                )
+        return result
+
     async def execute_worker_task(self, task: TaskRequest) -> AutomatedWorkerOutcome:
         """Execute a bounded implementation task in the candidate worktree."""
         task = TaskRequest.model_validate(task)
@@ -1627,8 +1726,15 @@ class AntigravitySubscriptionWorkerAutomation:
 
         raw_ms = task.metadata.get("milestone_id") if isinstance(task.metadata, Mapping) else None
         task_milestone_id = raw_ms.strip() if isinstance(raw_ms, str) and raw_ms.strip() else None
+        runtime_d = (
+            task_milestone_id is not None
+            and _normalize_milestone_id(task_milestone_id) == "milestone-d"
+        )
         for val in (task_milestone_id, task.phase_id, task.task_id):
-            if val is not None and _contains_forbidden_milestone_d(val):
+            if val is not None and (
+                _contains_forbidden_future_e_plus(val)
+                or (not runtime_d and _contains_forbidden_milestone_d(val))
+            ):
                 raise MilestoneAuthorizationError(
                     f"Milestone D / forbidden future scope rejected: {val!r}"
                 )
@@ -1637,16 +1743,50 @@ class AntigravitySubscriptionWorkerAutomation:
             phase_id=task.phase_id,
             task_id=task.task_id,
         )
+        terminal = self._replay_cisl_terminal(task, worktree, sanitized_env)
+        admitted_sha = None
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
                 raise MilestoneAuthorizationError(
                     f"External milestone_trust_context is required for phase {task.phase_id!r}"
                 )
         else:
+            head_sha = self._read_head_sha(worktree, sanitized_env)
+            if runtime_d:
+                admitted_sha = (
+                    terminal.receipt.base_commit_sha if terminal is not None else head_sha
+                )
+                if task.attempt > 1 and terminal is None:
+                    # Bounded outer correction attempts build on prior attempt commits descending
+                    # from the signed baseline_commit_sha.
+                    rec_obj = json.loads(
+                        self._config.milestone_trust_context.record_path.read_bytes()
+                    )
+                    baseline = rec_obj.get("approved_scope", {}).get("baseline_commit_sha")
+                    if isinstance(baseline, str) and baseline and baseline != head_sha:
+                        anc = subprocess.run(
+                            [
+                                "git",
+                                "-C",
+                                str(worktree),
+                                "merge-base",
+                                "--is-ancestor",
+                                baseline,
+                                head_sha,
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            check=False,
+                            env=sanitized_env,
+                        )
+                        if anc.returncode == 0:
+                            admitted_sha = baseline
             verified_auth = load_and_verify_milestone_authorization(
                 self._config.milestone_trust_context,
                 phase_id=task.phase_id,
                 in_scope_paths=self._config.in_scope_paths,
+                runtime_task_id=task.task_id if runtime_d else None,
+                runtime_source_sha=admitted_sha,
             )
             if verified_auth.project_id != task.project_id:
                 raise MilestoneAuthorizationError(
@@ -1660,18 +1800,82 @@ class AntigravitySubscriptionWorkerAutomation:
                     f"External milestone grant milestone_id {verified_auth.milestone_id!r} "
                     f"does not match TaskRequest milestone_id {task_milestone_id!r}"
                 )
+            if runtime_d:
+                if not self._config.budget_ledger_path or self._config.policy_trust_context is None:
+                    raise MilestoneAuthorizationError("Authenticated runtime ledger is required")
+                ledger, policy, trust = self._load_cisl_ledger_and_policy()
+                if (
+                    trust is None
+                    or trust.milestone_trust_context != self._config.milestone_trust_context
+                ):
+                    raise MilestoneAuthorizationError(
+                        "Runtime Worker and ledger must share signed authority"
+                    )
+                state = ledger.load(loaded_policy=policy, trust_context=trust)
+                if (state.project_id, state.milestone_id, state.approval_id) != (
+                    verified_auth.project_id,
+                    verified_auth.milestone_id,
+                    verified_auth.approval_id,
+                ):
+                    raise MilestoneAuthorizationError(
+                        "Runtime ledger identity differs from the grant"
+                    )
+                if terminal is not None:
+                    return terminal
+                from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
 
+                if self._config.runtime_queue_path is None:
+                    raise MilestoneAuthorizationError("Runtime requires a reserved Queue dispatch")
+                queue_path = _resolve_trusted_record_path(
+                    self._config.runtime_queue_path,
+                    trusted_external_root=trust.trusted_external_root,
+                    excluded_roots=trust.excluded_roots,
+                )
+                snapshot = PersistentTaskQueue(queue_path).load()
+                queued = next(
+                    (item for item in snapshot.tasks if item.contract.task_id == task.task_id), None
+                )
+                if (
+                    (snapshot.project_id, snapshot.milestone_id, snapshot.approval_id)
+                    != (state.project_id, state.milestone_id, state.approval_id)
+                    or snapshot.reconciliation_required
+                    or snapshot.unresolved_reservation_ids
+                    or queued is None
+                    or queued.status != QueuedTaskStatus.RUNNING
+                    or queued.current_attempt != task.attempt
+                    or queued.contract.phase_id != task.phase_id
+                    or queued.reconciliation_required
+                ):
+                    raise MilestoneAuthorizationError("Runtime Queue dispatch identity mismatch")
+                attempt = queued.attempts[-1]
+                reservation = state.reservations.get(attempt.reservation_id or "")
+                if (
+                    reservation is None
+                    or reservation.status != "RESERVED"
+                    or reservation.task_id != task.task_id
+                    or reservation.candidate_sha != admitted_sha
+                    or reservation.operation_id != attempt.operation_id
+                    or reservation.attempt_id != attempt.attempt_id
+                    or attempt.worker_id != self._config.agent_name
+                    or attempt.provider != self._config.provider_id
+                    or set(self._config.in_scope_paths) != set(queued.contract.in_scope)
+                ):
+                    raise MilestoneAuthorizationError("Runtime Queue dispatch reservation mismatch")
+
+        if terminal is not None:
+            return terminal
         pre_changes, _ = self._collect_git_changes_and_diff(worktree, sanitized_env)
         worktree_is_clean = not bool(pre_changes)
-        resolved_model = self._verify_runtime_qualification(worktree_is_clean=worktree_is_clean)
-
         base_sha = self._read_head_sha(worktree, sanitized_env)
+        if runtime_d and (
+            (task.attempt == 1 and base_sha != admitted_sha) or not worktree_is_clean
+        ):
+            raise MilestoneAuthorizationError("Runtime checkout drifted from the approved baseline")
+        resolved_model = self._verify_runtime_qualification(worktree_is_clean=worktree_is_clean)
         started_at = datetime.now(UTC)
         prompt_sha256 = hashlib.sha256(task.prompt.encode("utf-8")).hexdigest()
         prompt_excerpt = task.prompt.strip()[:200]
-        provider_label: Literal["google", "openai"] = (
-            "google" if self._config.provider_id == "gemini-antigravity" else "openai"
-        )
+        provider_label = worker_consumption_provider(self._config.provider_id)
 
         if task.task_id in self._cancelled_task_ids:
             return self._build_outcome(
@@ -2727,7 +2931,7 @@ class AntigravitySubscriptionWorkerAutomation:
                 raise AgentError(f"Failed committing candidate changes: {commit_res.stderr}")
             candidate_sha = self._read_head_sha(worktree, sanitized_env)
 
-        return self._build_outcome(
+        outcome = self._build_outcome(
             task=task,
             provider_label=provider_label,
             status=AgentStatus.COMPLETED,
@@ -2755,6 +2959,11 @@ class AntigravitySubscriptionWorkerAutomation:
             inner_halt_reason=inner_halt_reason,
             inner_reservation_ids=tuple(inner_reservation_ids),
         )
+        if self._config.enable_cisl_inner_loop and candidate_sha != base_sha:
+            from aipc.storage.json_store import write_json_atomic
+
+            write_json_atomic(self._cisl_terminal_path(task), outcome.model_dump(mode="json"))
+        return outcome
 
     def _build_outcome(
         self,
@@ -2915,11 +3124,194 @@ def _agent_result_matches_worker_output(
     return norm_ctx == norm_worker and digest(norm_ctx) == digest(norm_worker)
 
 
+def _run_native_recovery_operation(
+    job: dict[str, Any], *, controller_context=None, qualification_report=None, worker_invoker=None
+) -> int:
+    """Bounded native recovery operations; no replacement queue or recovery journal."""
+    from aipc.controller.milestone_authorization import (
+        _resolve_trusted_record_path,
+        load_and_verify_milestone_authorization,
+    )
+    from aipc.controller.repair_budget import DurableRepairBudgetLedger
+    from aipc.controller.task_queue import PersistentTaskQueue
+    from aipc.project.workspace_git_checkpoint import acquire_controller_lock
+    from aipc.review.context import digest
+
+    # Trust is supplied by the invoking controller independently of the job. A
+    # job cannot select its own HMAC key, approval pin, policy or canonical files.
+    trust_fields = (
+        "recovery_authority",
+        "recovery_policy_trust_context",
+        "queue_path",
+        "ledger_path",
+    )
+    if controller_context is None or any(
+        job.get(key) != controller_context.get(key) for key in trust_fields
+    ):
+        raise ControllerError("Recovery job differs from independent controller trust")
+    authority = MilestoneAuthorizationTrustContext.model_validate(
+        controller_context["recovery_authority"]
+    )
+    verified = load_and_verify_milestone_authorization(
+        authority,
+        phase_id=authority.required_phase_id,
+        in_scope_paths=authority.required_in_scope_paths,
+    )
+    plan_bytes = authority.approved_plan_path.read_bytes()
+    if hashlib.sha256(plan_bytes).hexdigest() != verified.record.approved_scope.plan_sha256:
+        raise ControllerError("Recovery CLI plan binding mismatch")
+    plan = json.loads(plan_bytes)
+    if plan.get("controller_lock_path") != controller_context.get("controller_lock_path"):
+        raise ControllerError("Recovery lock differs from independent controller trust")
+    paths = {}
+    for name in ("queue_path", "ledger_path"):
+        paths[name] = _resolve_trusted_record_path(
+            Path(job[name]),
+            trusted_external_root=authority.trusted_external_root,
+            excluded_roots=authority.excluded_roots,
+        )
+    policy = (
+        PolicyTrustContext.model_validate(job["recovery_policy_trust_context"])
+        if job.get("recovery_policy_trust_context")
+        else None
+    )
+    queue = PersistentTaskQueue(
+        paths["queue_path"],
+        repair_budget_path=paths["ledger_path"],
+        policy_trust_context=policy,
+        milestone_trust_context=authority,
+    )
+    ledger = DurableRepairBudgetLedger(paths["ledger_path"])
+    dispatch_report = None
+    if job["operation"] == "dispatch_recovery":
+        task_request = TaskRequest.model_validate(job["task_request"])
+        config = SubscriptionWorkerConfig.model_validate(job["worker_config"])
+        binding = plan["recovery_admission"].get("dispatch_binding", {})
+        if (
+            binding.get("worker_id") != config.agent_name
+            or binding.get("provider_id") != config.provider_id
+            or binding.get("task_sha256") != digest(task_request)
+            or binding.get("worker_config_sha256")
+            != digest(
+                config.model_copy(
+                    update=dict(milestone_trust_context=None, policy_trust_context=None)
+                )
+            )
+        ):
+            raise ControllerError("Recovery dispatch binding differs from the signed plan")
+        task = next(t for t in queue.load().tasks if t.contract.task_id == task_request.task_id)
+        checkout = Path(config.candidate_worktree).resolve()
+        env = build_sanitized_child_env()
+        head = _run_git(checkout, ["rev-parse", "HEAD"], env)
+        dirty = _run_git(checkout, ["status", "--porcelain"], env)
+        if (
+            task_request.project_id != verified.project_id
+            or task_request.metadata.get("milestone_id") != verified.milestone_id
+            or task_request.phase_id != task.contract.phase_id
+            or task_request.attempt != task.current_attempt + 1
+            or Path(task_request.workspace).resolve() != checkout
+            or set(config.in_scope_paths) != set(task.contract.in_scope)
+            or config.milestone_trust_context != authority
+            or PolicyTrustContext.model_validate(config.policy_trust_context) != policy
+            or Path(config.runtime_queue_path).resolve() != queue.path.resolve()
+            or Path(config.budget_ledger_path).resolve() != paths["ledger_path"]
+            or config.max_inner_correction_passes != 1
+            or not config.enable_cisl_inner_loop
+            or head.returncode != 0
+            or dirty.returncode != 0
+            or dirty.stdout.strip()
+            or head.stdout.strip() != verified.record.approved_scope.baseline_commit_sha
+        ):
+            raise ControllerError("Recovery Worker job differs from admitted contract/authority")
+        dispatch_report = qualification_report or qualify_antigravity_subscription_runtime()
+        if (
+            select_preferred_worker_model(dispatch_report, preferred_model=config.model_requested)
+            != config.model_requested
+        ):
+            raise ControllerError("Authorized recovery Worker model unavailable")
+    with acquire_controller_lock(Path(plan["controller_lock_path"])):
+        if job["operation"] == "finalize_failure":
+            result = queue.finalize_worker_failure(
+                ledger=ledger,
+                receipt_path=Path(job["receipt_path"]),
+                authority=authority,
+            )
+        elif job["operation"] == "admit_recovery":
+            if policy is None:
+                raise ControllerError("Recovery admission requires policy trust")
+            result = queue.admit_authenticated_recovery(
+                ledger=ledger,
+                authority=authority,
+                policy_trust_context=policy,
+            )
+        else:
+            if policy is None:
+                raise ControllerError("Recovery dispatch requires policy trust")
+            admission = plan["recovery_admission"]
+            task = next(t for t in queue.load().tasks if t.contract.task_id == admission["task_id"])
+            if task.recovery_authority_sha256 != verified.record_sha256:
+                raise ControllerError("Recovery dispatch has not been admitted")
+            # Qualification can wait on another controller. Re-observe checkout facts
+            # under the owning lock before reserving any recovery capacity.
+            head = _run_git(checkout, ["rev-parse", "HEAD"], env)
+            dirty = _run_git(checkout, ["status", "--porcelain"], env)
+            if (
+                head.returncode != 0
+                or dirty.returncode != 0
+                or dirty.stdout.strip()
+                or head.stdout.strip() != verified.record.approved_scope.baseline_commit_sha
+            ):
+                raise ControllerError("Recovery checkout changed before native admission")
+            queue.reserve_and_begin_dispatch(
+                task.contract.task_id,
+                ledger=ledger,
+                worker_id=job["worker_config"]["agent_name"],
+                provider=job["worker_config"]["provider_id"],
+                operation_id=admission["dispatch_operation_id"],
+                candidate_sha=verified.record.approved_scope.baseline_commit_sha,
+                route="VERIFICATION_FAILURE",
+                target_paths=task.contract.in_scope,
+            )
+            # Keep the owning controller lock through the real Worker handoff.
+            # The existing Worker revalidates the signed source before invoking
+            # its provider; it must see Milestone D metadata for that boundary.
+            native_job = {k: v for k, v in job.items() if k not in ("operation", "queue_path")}
+            native_job["preferred_model"] = config.model_requested
+            try:
+                return run_cli_worker_job(
+                    Path("."),
+                    qualification_report=dispatch_report,
+                    worker_invoker=worker_invoker,
+                    _job_data=native_job,
+                )
+            except Exception:
+                # A startup denial has no terminal Worker receipt. Preserve all
+                # charges through the existing native crash boundary.
+                from aipc.controller.task_queue import reconcile_queue_and_budget_consistency
+
+                reconcile_queue_and_budget_consistency(queue, ledger)
+                raise
+    if result is not None:
+        print(
+            json.dumps(
+                dict(
+                    operation=job["operation"],
+                    task_id=result.contract.task_id,
+                    queue_status=result.status,
+                    worker_invocations=0,
+                )
+            )
+        )
+        return 0
+
+
 def run_cli_worker_job(
     job_path: Path,
     *,
     qualification_report: ProviderRuntimeQualificationReport | None = None,
     worker_invoker: WorkerInvokerCallable | None = None,
+    _job_data: dict[str, Any] | None = None,
+    recovery_controller_context: dict[str, Any] | None = None,
 ) -> int:
     """Execute a bounded CLI worker job with queue recovery and gate verification."""
     from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
@@ -2936,7 +3328,18 @@ def run_cli_worker_job(
     from aipc.version.errors import VersionManagerError
     from aipc.version.manager import VersionManager
 
-    job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+    job = (
+        _job_data
+        if _job_data is not None
+        else json.loads(Path(job_path).read_text(encoding="utf-8"))
+    )
+    if job.get("operation") in ("finalize_failure", "admit_recovery", "dispatch_recovery"):
+        return _run_native_recovery_operation(
+            job,
+            controller_context=recovery_controller_context,
+            qualification_report=qualification_report,
+            worker_invoker=worker_invoker,
+        )
     rep = qualification_report or qualify_antigravity_subscription_runtime()
     pref = job.get("preferred_model", PRIMARY_ANTIGRAVITY_WORKER_MODEL)
     mdl = select_preferred_worker_model(rep, preferred_model=pref)
@@ -3267,6 +3670,17 @@ def run_cli_worker_job(
 
 
 if __name__ == "__main__":
-    import sys
+    import argparse
 
-    raise SystemExit(run_cli_worker_job(Path(sys.argv[1])))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("job", type=Path)
+    parser.add_argument("--recovery-trust-context", type=Path)
+    parser.add_argument("--recovery-trust-sha256")
+    args = parser.parse_args()
+    controller_context = None
+    if args.recovery_trust_context is not None:
+        trust_bytes = args.recovery_trust_context.read_bytes()
+        if hashlib.sha256(trust_bytes).hexdigest() != args.recovery_trust_sha256:
+            raise ControllerError("Recovery controller trust digest mismatch")
+        controller_context = json.loads(trust_bytes)
+    raise SystemExit(run_cli_worker_job(args.job, recovery_controller_context=controller_context))

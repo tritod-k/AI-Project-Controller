@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
+import sys
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -64,6 +64,29 @@ _IN_PROCESS_LOCKS_GUARD = threading.Lock()
 
 class RepairBudgetError(StateError):
     """Fail-closed error for missing, tampered, drifted, or unauthorized repair budget state."""
+
+
+_REPAIR_ROUTES: tuple[str, ...] = ("REVIEW_COORDINATOR", "VERIFICATION_FAILURE")
+_ATTEMPT_BUDGET_ROUTES: tuple[str, ...] = (
+    "REVIEW_COORDINATOR",
+    "VERIFICATION_FAILURE",
+    "INNER_SELF_CORRECTION",
+    "INITIAL_WORKER_DISPATCH",
+)
+
+
+def _require_non_blank_str(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise RepairBudgetError(f"{field_name} must be a non-blank string")
+    return value.strip()
+
+
+def _require_int_min(value: object, field_name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        if minimum == 1:
+            raise RepairBudgetError(f"{field_name} must be a positive integer >= 1")
+        raise RepairBudgetError(f"{field_name} must be an integer >= {minimum}")
+    return value
 
 
 def _utc_now() -> datetime:
@@ -238,12 +261,17 @@ class BudgetReservationRecord(CanonicalRecord):
         "INNER_SELF_CORRECTION",
         "INITIAL_WORKER_DISPATCH",
     ]
-    bucket: Literal["OUTER_REPAIR", "INNER_CORRECTION", "INITIAL_INVOCATION"] = "OUTER_REPAIR"
+    bucket: Literal[
+        "OUTER_REPAIR", "INNER_CORRECTION", "INITIAL_INVOCATION", "INITIAL_DISPATCH"
+    ] = "OUTER_REPAIR"
     inner_pass_index: NonNegativeInt = 0
     dispatch_claim_id: str | None = None
-    status: Literal["RESERVED", "CONSUMED", "INTERRUPTED"] = "RESERVED"
+    status: Literal["RESERVED", "CONSUMED", "RELEASED", "INTERRUPTED"] = "RESERVED"
+    operation_id: NonBlank | None = None
+    attempt_id: Identifier | None = None
     funding_source: Literal["BASE", "GRANT"] | None = None
     grant_approval_id: NonBlank | None = None
+    grant_approval_id_explicit: StrictBool = False
     grant_sha256: Sha256Hex | None = None
     target_paths: tuple[NonBlank, ...] | None = None
     consumed_attempt_id: Identifier | None = None
@@ -253,15 +281,25 @@ class BudgetReservationRecord(CanonicalRecord):
     policy_sha256: Sha256Hex
     created_at: datetime
     consumed_at: datetime | None = None
+    released_at: datetime | None = None
+    release_reason: NonBlank | None = None
 
     @model_validator(mode="after")
     def validate_reservation(self) -> Self:
         if self.status == "CONSUMED" and self.consumed_attempt_id is None:
             raise ValueError("CONSUMED reservation requires consumed_attempt_id")
+        if self.status == "RELEASED" and self.released_at is None:
+            raise ValueError("RELEASED reservation requires released_at")
         if self.funding_source == "GRANT" and self.grant_approval_id is None:
             raise ValueError("GRANT-funded reservation requires grant_approval_id")
         if self.funding_source == "BASE" and self.grant_approval_id is not None:
             raise ValueError("BASE-funded reservation cannot reference grant_approval_id")
+        if self.grant_approval_id_explicit and (
+            self.funding_source != "GRANT" or self.grant_approval_id is None
+        ):
+            raise ValueError(
+                "grant_approval_id_explicit requires GRANT funding_source and grant_approval_id"
+            )
         _assert_no_secrets_local(self.model_dump(mode="json"))
         return self
 
@@ -357,6 +395,7 @@ class RepairBudgetLedgerState(CanonicalRecord):
     event_to_reservation: dict[str, str] = Field(default_factory=dict)
     applied_grants: tuple[AppliedExtensionRecord, ...] = ()
     imported_receipts: tuple[NonBlank, ...] = ()
+    authority_history: tuple[dict[str, str], ...] = ()
     updated_at: datetime
     state_digest: Sha256Hex | None = None
 
@@ -471,6 +510,9 @@ def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
 
 def _compute_ledger_state_digest(payload: Mapping[str, Any]) -> str:
     body = {k: v for k, v in payload.items() if k != "state_digest"}
+    # Preserve digests of pre-recovery ledgers; an absent/empty history adds no facts.
+    if not body.get("authority_history"):
+        body.pop("authority_history", None)
     return hashlib.sha256(_canonical_json_bytes(body)).hexdigest()
 
 
@@ -492,7 +534,9 @@ _C6_ROOT_COUNTER_KEYS = frozenset(
         "worker_invocations_limit",
     }
 )
-_C6_RESERVATION_KEYS = frozenset({"bucket", "inner_pass_index", "dispatch_claim_id"})
+_C6_RESERVATION_KEYS = frozenset(
+    {"bucket", "inner_pass_index", "dispatch_claim_id", "grant_approval_id_explicit"}
+)
 
 
 def _is_pure_legacy_c5_ledger_dict(raw: Mapping[str, Any]) -> bool:
@@ -521,6 +565,18 @@ def _with_digest(state: RepairBudgetLedgerState) -> RepairBudgetLedgerState:
     return state.model_copy(update={"state_digest": digest_val})
 
 
+def _milestone_base_consumed(state: RepairBudgetLedgerState) -> int:
+    """Compute milestone-level BASE-funded consumption excluding GRANT-funded spend."""
+    grant_consumed_from_grants = sum(g.consumed_repairs or 0 for g in state.applied_grants)
+    grant_consumed_from_reservations = sum(
+        1
+        for r in state.reservations.values()
+        if r.status in ("RESERVED", "CONSUMED") and r.funding_source == "GRANT"
+    )
+    grant_consumed_total = max(grant_consumed_from_grants, grant_consumed_from_reservations)
+    return max(0, state.milestone_consumed - grant_consumed_total)
+
+
 def _get_in_process_lock(path: Path) -> threading.Lock:
     resolved = path.resolve()
     with _IN_PROCESS_LOCKS_GUARD:
@@ -533,41 +589,56 @@ def _get_in_process_lock(path: Path) -> threading.Lock:
 
 @contextmanager
 def _acquire_ledger_lock(ledger_path: Path, *, timeout_seconds: float = 5.0) -> Iterator[None]:
+    from aipc.controller.task_queue import _acquire_queue_ledger_lock
+
     resolved = ledger_path.resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     lock_file = resolved.parent / f".{resolved.name}.lock"
     proc_lock = _get_in_process_lock(resolved)
-    with proc_lock:
+    with _acquire_queue_ledger_lock(None, resolved), proc_lock:
         deadline = time.monotonic() + timeout_seconds
-        fd: int | None = None
-        while True:
-            try:
-                fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode("ascii"))
-                os.close(fd)
-                fd = None
-                break
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    raise RepairBudgetError(
-                        f"Timed out acquiring single-writer lock for '{resolved}'"
-                    ) from None
-                time.sleep(0.01)
-            except OSError as exc:
-                if fd is not None:
-                    os.close(fd)
-                raise RepairBudgetError(
-                    f"Failed acquiring single-writer lock for '{resolved}': {exc}"
-                ) from exc
         try:
+            fh = open(lock_file, "a+b")
+        except OSError as exc:
+            raise RepairBudgetError(
+                f"Failed acquiring single-writer lock for '{resolved}': {exc}"
+            ) from exc
+        locked = False
+        try:
+            while True:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise RepairBudgetError(
+                            f"Timed out acquiring single-writer lock for '{resolved}'"
+                        ) from None
+                    time.sleep(0.01)
             yield
         finally:
             try:
-                lock_file.unlink(missing_ok=True)
-            except OSError as exc:
-                raise RepairBudgetError(
-                    f"Failed releasing single-writer lock for '{resolved}': {exc}"
-                ) from exc
+                if locked:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
 
 
 _DISALLOWED_OPERATIVE_GRANT_FIELDS = frozenset(
@@ -851,6 +922,9 @@ class DurableRepairBudgetLedger:
                 base_per_root_limit=base_root,
                 base_milestone_limit=base_milestone,
                 milestone_limit=base_milestone,
+                milestone_worker_invocations_limit=min(
+                    30, loaded_policy.aggregate_worker_invocations or 30
+                ),
                 milestone_consumed=imported_total,
                 imported_milestone_consumed=imported_total,
                 registered_roots=root_map,
@@ -972,6 +1046,11 @@ class DurableRepairBudgetLedger:
             raise RepairBudgetError("Ledger approval_id mismatch against loaded policy")
         if state.authorized_by != loaded_policy.authorized_by:
             raise RepairBudgetError("Ledger authorized_by mismatch against loaded policy")
+        if loaded_policy.aggregate_worker_invocations is not None and (
+            state.milestone_worker_invocations_limit
+            != min(30, loaded_policy.aggregate_worker_invocations)
+        ):
+            raise RepairBudgetError("Ledger aggregate Worker limit differs from signed authority")
         if (
             state.base_per_root_limit
             != loaded_policy.policy.repair_budget.default_auto_code_repairs_per_task
@@ -994,6 +1073,10 @@ class DurableRepairBudgetLedger:
             expected_inv_limit = (counter.effective_limit + 1) * (
                 counter.max_inner_corrections_per_outer_attempt + 1
             )
+            if state.authority_history:
+                expected_inv_limit = min(
+                    expected_inv_limit, state.milestone_worker_invocations_limit
+                )
             if counter.worker_invocations_limit != expected_inv_limit:
                 raise RepairBudgetError(
                     f"Root '{root_key}' worker_invocations_limit "
@@ -1073,7 +1156,7 @@ class DurableRepairBudgetLedger:
         reservation: BudgetReservationRecord,
         task_id: str,
         expected_root: str,
-        loaded_policy: LoadedReviewGovernancePolicy,
+        loaded_policy: LoadedReviewGovernancePolicy | None = None,
         now: datetime,
         norm_req_paths: tuple[str, ...] | None = None,
         for_consumption: bool = False,
@@ -1095,7 +1178,10 @@ class DurableRepairBudgetLedger:
             grant_rec.grant_sha256, reservation.grant_sha256
         ):
             raise RepairBudgetError(f"Reservation '{res_id}' grant digest mismatch")
-        if grant_rec.authorized_by != loaded_policy.authorized_by:
+        expected_owner = (
+            loaded_policy.authorized_by if loaded_policy is not None else state.authorized_by
+        )
+        if grant_rec.authorized_by != expected_owner:
             raise RepairBudgetError(
                 f"Grant '{grant_rec.approval_id}' owner mismatch at consumption"
                 if for_consumption
@@ -1244,6 +1330,21 @@ class DurableRepairBudgetLedger:
         grant_approval_id: str | None = None,
     ) -> BudgetReservationDecision:
         """Atomically check and reserve one code-repair slot, idempotent on exact replay."""
+        _require_non_blank_str(event_id, "event_id")
+        _require_non_blank_str(task_id, "task_id")
+        _require_int_min(attempt, "attempt", 1)
+        _require_non_blank_str(candidate_sha, "candidate_sha")
+        _require_non_blank_str(review_id, "review_id")
+        clean_route = _require_non_blank_str(route, "route")
+        if clean_route not in _REPAIR_ROUTES:
+            raise RepairBudgetError(f"route must be one of {_REPAIR_ROUTES}, got {route!r}")
+        if explicit_root_task is not None:
+            _require_non_blank_str(explicit_root_task, "explicit_root_task")
+        clean_grant_id: str | None = (
+            _require_non_blank_str(grant_approval_id, "grant_approval_id")
+            if grant_approval_id is not None
+            else None
+        )
         norm_paths = _normalize_target_paths(target_paths)
         with _acquire_ledger_lock(self._path):
             state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
@@ -1253,30 +1354,58 @@ class DurableRepairBudgetLedger:
                 explicit_root_task=explicit_root_task,
             )
             counter = state.registered_roots[root_task]
+            effective_approval_id = (
+                loaded_policy.approval_id if loaded_policy is not None else state.approval_id
+            )
+            effective_policy_sha256 = (
+                loaded_policy.policy_sha256 if loaded_policy is not None else state.policy_sha256
+            )
 
             existing_res_id = state.event_to_reservation.get(event_id)
             if existing_res_id is not None:
                 existing = state.reservations[existing_res_id]
+                policy_mismatch = (
+                    existing.approval_id != effective_approval_id
+                    or not hmac.compare_digest(
+                        existing.policy_sha256,
+                        effective_policy_sha256,
+                    )
+                )
+                grant_mismatch = (
+                    (clean_grant_id is not None) != existing.grant_approval_id_explicit
+                ) or (
+                    clean_grant_id is not None
+                    and (
+                        existing.funding_source != "GRANT"
+                        or existing.grant_approval_id != clean_grant_id
+                    )
+                )
                 if (
-                    existing.task_id != task_id
+                    existing.event_id != event_id
+                    or existing.task_id != task_id
                     or existing.root_task != root_task
+                    or existing.milestone_id != state.milestone_id
                     or existing.attempt != attempt
                     or existing.candidate_sha != candidate_sha
                     or existing.review_id != review_id
                     or existing.route != route
+                    or existing.bucket != "OUTER_REPAIR"
+                    or existing.inner_pass_index != 0
                     or existing.target_paths != norm_paths
+                    or existing.operation_id is not None
+                    or existing.attempt_id is not None
+                    or policy_mismatch
+                    or grant_mismatch
                 ):
                     raise RepairBudgetError(
                         f"Conflicting replay for repair event_id '{event_id}' rejected"
                     )
+                if existing.status in ("RELEASED", "INTERRUPTED"):
+                    raise RepairBudgetError(
+                        f"Repair event_id '{event_id}' reservation '{existing.reservation_id}' "
+                        f"already transitioned to '{existing.status}'"
+                    )
                 if existing.funding_source == "GRANT" or existing.grant_approval_id is not None:
-                    if (
-                        grant_approval_id is not None
-                        and grant_approval_id.strip() != existing.grant_approval_id
-                    ):
-                        raise RepairBudgetError(
-                            f"Conflicting replay for repair event_id '{event_id}' rejected"
-                        )
                     self._validate_bound_grant(
                         state,
                         reservation=existing,
@@ -1330,7 +1459,12 @@ class DurableRepairBudgetLedger:
             selected_idx: int | None = None
             selected_grant: AppliedExtensionRecord | None = None
 
-            if grant_approval_id is None and base_used < counter.base_limit:
+            milestone_base_used = _milestone_base_consumed(state)
+            if (
+                clean_grant_id is None
+                and base_used < counter.base_limit
+                and milestone_base_used < state.base_milestone_limit
+            ):
                 funding_source = "BASE"
                 new_base_consumed = base_used + 1
             else:
@@ -1340,7 +1474,7 @@ class DurableRepairBudgetLedger:
                     task_id=task_id,
                     now=now,
                     target_paths=norm_paths,
-                    grant_approval_id=grant_approval_id,
+                    grant_approval_id=clean_grant_id,
                 )
                 if match is None:
                     return BudgetReservationDecision(
@@ -1356,11 +1490,44 @@ class DurableRepairBudgetLedger:
                         reason=(
                             f"Root lineage '{root_task}' repair budget exhausted "
                             f"({counter.consumed}/{counter.effective_limit}; "
-                            f"base {base_used}/{counter.base_limit}); "
+                            f"base {base_used}/{counter.base_limit}; "
+                            f"milestone_base {milestone_base_used}/{state.base_milestone_limit}); "
                             "HALT_ON_RETRY_EXHAUSTION / HUMAN_REVIEW_REQUIRED."
                         ),
                     )
                 selected_idx, selected_grant = match
+                remaining_root_base = sum(
+                    max(
+                        0,
+                        rc.base_limit
+                        - (rc.base_consumed if rc.base_consumed is not None else rc.consumed),
+                    )
+                    for rc in state.registered_roots.values()
+                )
+                reserved_milestone_base = min(
+                    max(0, state.base_milestone_limit - milestone_base_used),
+                    remaining_root_base,
+                )
+                remaining_milestone_capacity = state.milestone_limit - state.milestone_consumed
+                if remaining_milestone_capacity <= reserved_milestone_base:
+                    return BudgetReservationDecision(
+                        allowed=False,
+                        action="HALT_ON_RETRY_EXHAUSTION",
+                        root_task=root_task,
+                        task_id=task_id,
+                        reservation=None,
+                        root_consumed=counter.consumed,
+                        root_limit=counter.effective_limit,
+                        milestone_consumed=state.milestone_consumed,
+                        milestone_limit=state.milestone_limit,
+                        reason=(
+                            f"Grant-funded reservation for root '{root_task}' rejected: "
+                            f"remaining milestone capacity ({remaining_milestone_capacity}) "
+                            f"cannot displace reserved milestone base capacity "
+                            f"({reserved_milestone_base}); "
+                            "HALT_ON_RETRY_EXHAUSTION / HUMAN_REVIEW_REQUIRED."
+                        ),
+                    )
                 funding_source = "GRANT"
                 new_base_consumed = base_used
                 if not norm_paths:
@@ -1385,10 +1552,11 @@ class DurableRepairBudgetLedger:
                 grant_approval_id=(
                     selected_grant.approval_id if selected_grant is not None else None
                 ),
+                grant_approval_id_explicit=(clean_grant_id is not None),
                 grant_sha256=(selected_grant.grant_sha256 if selected_grant is not None else None),
                 target_paths=norm_paths,
-                approval_id=loaded_policy.approval_id,
-                policy_sha256=loaded_policy.policy_sha256,
+                approval_id=effective_approval_id,
+                policy_sha256=effective_policy_sha256,
                 created_at=now,
             )
             new_counter = counter.model_copy(
@@ -1464,6 +1632,18 @@ class DurableRepairBudgetLedger:
             raise RepairBudgetError(
                 "Consuming a repair reservation requires controller loaded_policy and trust_context"
             )
+        if not isinstance(reservation_id, str) or not reservation_id.strip():
+            raise RepairBudgetError("reservation_id must be a non-blank string")
+        if not isinstance(attempt_id, str) or not attempt_id.strip():
+            raise RepairBudgetError("attempt_id must be a non-blank string")
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise RepairBudgetError("worker_id must be a non-blank string")
+        if not isinstance(provider, str) or not provider.strip():
+            raise RepairBudgetError("provider must be a non-blank string")
+        clean_res_id = reservation_id.strip()
+        clean_att_id = attempt_id.strip()
+        clean_worker_id = worker_id.strip()
+        clean_provider = provider.strip()
         norm_req_paths = _normalize_target_paths(target_paths)
         norm_contract_paths = _normalize_target_paths(contract_in_scope)
         if norm_req_paths is not None and norm_contract_paths is not None:
@@ -1482,31 +1662,31 @@ class DurableRepairBudgetLedger:
             ) != _normalize_milestone(expected_milestone_id):
                 raise RepairBudgetError("Ledger milestone_id mismatches queue milestone_id")
 
-            res = state.reservations.get(reservation_id)
+            res = state.reservations.get(clean_res_id)
             if res is None:
-                raise RepairBudgetError(f"Unknown or missing repair reservation '{reservation_id}'")
+                raise RepairBudgetError(f"Unknown or missing repair reservation '{clean_res_id}'")
             if _normalize_milestone(res.milestone_id) != _normalize_milestone(state.milestone_id):
-                raise RepairBudgetError(f"Repair reservation '{reservation_id}' milestone mismatch")
+                raise RepairBudgetError(f"Repair reservation '{clean_res_id}' milestone mismatch")
             if res.approval_id != loaded_policy.approval_id or not hmac.compare_digest(
                 res.policy_sha256, loaded_policy.policy_sha256
             ):
                 raise RepairBudgetError(
-                    f"Repair reservation '{reservation_id}' policy/approval binding mismatch"
+                    f"Repair reservation '{clean_res_id}' policy/approval binding mismatch"
                 )
             expected_root = self.resolve_root_task(state, task_id=task_id)
             if res.task_id != task_id or res.root_task != expected_root or res.attempt != attempt:
                 raise RepairBudgetError(
-                    f"Repair reservation '{reservation_id}' does not match "
+                    f"Repair reservation '{clean_res_id}' does not match "
                     f"task '{task_id}' attempt {attempt}"
                 )
             if candidate_sha is not None and res.candidate_sha != candidate_sha:
                 raise RepairBudgetError(
-                    f"Repair reservation '{reservation_id}' candidate SHA mismatch"
+                    f"Repair reservation '{clean_res_id}' candidate SHA mismatch"
                 )
             if res.target_paths is not None:
                 if effective_paths is None:
                     raise RepairBudgetError(
-                        f"Path-scoped reservation '{reservation_id}' requires target_paths "
+                        f"Path-scoped reservation '{clean_res_id}' requires target_paths "
                         "or contract_in_scope at dispatch"
                     )
                 allowed_res_paths = set(res.target_paths)
@@ -1519,7 +1699,7 @@ class DurableRepairBudgetLedger:
             if res.funding_source == "GRANT" or res.grant_approval_id is not None:
                 if effective_paths is None:
                     raise RepairBudgetError(
-                        f"Grant-funded reservation '{reservation_id}' requires target_paths "
+                        f"Grant-funded reservation '{clean_res_id}' requires target_paths "
                         "or contract_in_scope at dispatch"
                     )
                 self._validate_bound_grant(
@@ -1534,24 +1714,28 @@ class DurableRepairBudgetLedger:
                 )
 
             if res.status == "CONSUMED":
-                if allow_recovery_redispatch and res.consumed_attempt_id == attempt_id:
+                if allow_recovery_redispatch and res.consumed_attempt_id == clean_att_id:
                     return res
                 raise RepairBudgetError(
-                    f"Repair reservation '{reservation_id}' already consumed; "
+                    f"Repair reservation '{clean_res_id}' already consumed; "
                     "replay dispatch rejected"
+                )
+            if res.status != "RESERVED":
+                raise RepairBudgetError(
+                    f"Cannot consume repair reservation '{clean_res_id}' from status '{res.status}'"
                 )
 
             consumed = res.model_copy(
                 update={
                     "status": "CONSUMED",
-                    "consumed_attempt_id": attempt_id,
-                    "consumed_worker_id": worker_id,
-                    "consumed_provider": provider,
+                    "consumed_attempt_id": clean_att_id,
+                    "consumed_worker_id": clean_worker_id,
+                    "consumed_provider": clean_provider,
                     "consumed_at": now,
                 }
             )
             new_reservations = dict(state.reservations)
-            new_reservations[reservation_id] = consumed
+            new_reservations[clean_res_id] = consumed
             updated = _with_digest(
                 state.model_copy(update={"reservations": new_reservations, "updated_at": now})
             )
@@ -1572,11 +1756,45 @@ class DurableRepairBudgetLedger:
         target_paths: Sequence[str] | None = None,
     ) -> BudgetReservationDecision:
         """Atomically reserve one worker invocation slot (initial pass or inner correction)."""
-        if outer_attempt < 1:
-            raise RepairBudgetError("outer_attempt must be >= 1")
-        if inner_pass_index < 0:
-            raise RepairBudgetError("inner_pass_index must be >= 0")
-        norm_paths = _normalize_target_paths(target_paths)
+        if loaded_policy is not None:
+            from aipc.review.governance_policy import LoadedReviewGovernancePolicy
+
+            if not isinstance(loaded_policy, LoadedReviewGovernancePolicy):
+                raise RepairBudgetError("loaded_policy must be a LoadedReviewGovernancePolicy")
+        if trust_context is not None:
+            from aipc.review.governance_policy import PolicyTrustContext
+
+            if not isinstance(trust_context, PolicyTrustContext):
+                raise RepairBudgetError("trust_context must be a PolicyTrustContext")
+        _require_non_blank_str(event_id, "event_id")
+        _require_non_blank_str(task_id, "task_id")
+        _require_int_min(outer_attempt, "outer_attempt", 1)
+        _require_int_min(inner_pass_index, "inner_pass_index", 0)
+        _require_non_blank_str(candidate_sha, "candidate_sha")
+        if explicit_root_task is not None:
+            _require_non_blank_str(explicit_root_task, "explicit_root_task")
+        if target_paths is not None:
+            if isinstance(target_paths, (str, bytes, bytearray)) or not isinstance(
+                target_paths, Sequence
+            ):
+                raise RepairBudgetError("target_paths must be a sequence of non-blank strings")
+            if len(target_paths) == 0:
+                raise RepairBudgetError("target_paths cannot be empty when specified")
+            for raw_target in target_paths:
+                if (
+                    isinstance(raw_target, bool)
+                    or not isinstance(raw_target, str)
+                    or not raw_target.strip()
+                ):
+                    raise RepairBudgetError("target_paths entries must be non-blank strings")
+                if "\x00" in raw_target:
+                    raise RepairBudgetError("target_paths entries cannot contain NUL characters")
+        try:
+            norm_paths = _normalize_target_paths(target_paths)
+        except RepairBudgetError as exc:
+            if "target_paths" in str(exc):
+                raise
+            raise RepairBudgetError(f"target_paths invalid: {exc}") from exc
         bucket: Literal["INITIAL_INVOCATION", "INNER_CORRECTION"] = (
             "INITIAL_INVOCATION" if inner_pass_index == 0 else "INNER_CORRECTION"
         )
@@ -1602,6 +1820,8 @@ class DurableRepairBudgetLedger:
                     or existing.attempt != outer_attempt
                     or existing.inner_pass_index != inner_pass_index
                     or existing.bucket != bucket
+                    or existing.candidate_sha != candidate_sha
+                    or existing.target_paths != norm_paths
                 ):
                     raise RepairBudgetError(
                         f"Conflicting replay for worker invocation event_id '{event_id}' rejected"
@@ -1806,17 +2026,36 @@ class DurableRepairBudgetLedger:
         trust_context: PolicyTrustContext | None = None,
     ) -> BudgetReservationRecord:
         """Mark an in-flight worker invocation reservation as INTERRUPTED, retaining its charge."""
+        if loaded_policy is not None:
+            from aipc.review.governance_policy import LoadedReviewGovernancePolicy
+
+            if not isinstance(loaded_policy, LoadedReviewGovernancePolicy):
+                raise RepairBudgetError("loaded_policy must be a LoadedReviewGovernancePolicy")
+        if trust_context is not None:
+            from aipc.review.governance_policy import PolicyTrustContext
+
+            if not isinstance(trust_context, PolicyTrustContext):
+                raise RepairBudgetError("trust_context must be a PolicyTrustContext")
+        clean_res_id = _require_non_blank_str(reservation_id, "reservation_id")
+        clean_att_id = _require_non_blank_str(attempt_id, "attempt_id")
+        clean_worker_id = _require_non_blank_str(worker_id, "worker_id")
+        clean_provider = _require_non_blank_str(provider, "provider")
+        clean_claim_id: str | None = (
+            _require_non_blank_str(dispatch_claim_id, "dispatch_claim_id")
+            if dispatch_claim_id is not None
+            else None
+        )
         with _acquire_ledger_lock(self._path):
             state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
-            res = state.reservations.get(reservation_id)
+            res = state.reservations.get(clean_res_id)
             if res is None:
                 raise RepairBudgetError(
-                    f"Unknown or missing worker invocation reservation '{reservation_id}'"
+                    f"Unknown or missing worker invocation reservation '{clean_res_id}'"
                 )
             if (
-                dispatch_claim_id is not None
+                clean_claim_id is not None
                 and res.dispatch_claim_id is not None
-                and dispatch_claim_id != res.dispatch_claim_id
+                and clean_claim_id != res.dispatch_claim_id
             ):
                 raise RepairBudgetError(
                     "dispatch_claim_id mismatch for worker invocation interruption"
@@ -1825,21 +2064,21 @@ class DurableRepairBudgetLedger:
                 return res
             if res.status == "CONSUMED":
                 raise RepairBudgetError(
-                    f"Worker invocation reservation '{reservation_id}' already CONSUMED; "
+                    f"Worker invocation reservation '{clean_res_id}' already CONSUMED; "
                     "cannot mark INTERRUPTED"
                 )
             now = self._clock()
             interrupted = res.model_copy(
                 update={
                     "status": "INTERRUPTED",
-                    "consumed_attempt_id": attempt_id,
-                    "consumed_worker_id": worker_id,
-                    "consumed_provider": provider,
+                    "consumed_attempt_id": clean_att_id,
+                    "consumed_worker_id": clean_worker_id,
+                    "consumed_provider": clean_provider,
                     "consumed_at": now,
                 }
             )
             new_reservations = dict(state.reservations)
-            new_reservations[reservation_id] = interrupted
+            new_reservations[clean_res_id] = interrupted
             updated = _with_digest(
                 state.model_copy(update={"reservations": new_reservations, "updated_at": now})
             )
@@ -1858,50 +2097,1137 @@ class DurableRepairBudgetLedger:
         trust_context: PolicyTrustContext | None = None,
     ) -> BudgetReservationRecord:
         """Mark a worker invocation reservation as CONSUMED, idempotent for same attempt_id."""
+        if loaded_policy is not None:
+            from aipc.review.governance_policy import LoadedReviewGovernancePolicy
+
+            if not isinstance(loaded_policy, LoadedReviewGovernancePolicy):
+                raise RepairBudgetError("loaded_policy must be a LoadedReviewGovernancePolicy")
+        if trust_context is not None:
+            from aipc.review.governance_policy import PolicyTrustContext
+
+            if not isinstance(trust_context, PolicyTrustContext):
+                raise RepairBudgetError("trust_context must be a PolicyTrustContext")
+        clean_res_id = _require_non_blank_str(reservation_id, "reservation_id")
+        clean_att_id = _require_non_blank_str(attempt_id, "attempt_id")
+        clean_worker_id = _require_non_blank_str(worker_id, "worker_id")
+        clean_provider = _require_non_blank_str(provider, "provider")
+        clean_claim_id: str | None = (
+            _require_non_blank_str(dispatch_claim_id, "dispatch_claim_id")
+            if dispatch_claim_id is not None
+            else None
+        )
         with _acquire_ledger_lock(self._path):
             state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
-            res = state.reservations.get(reservation_id)
+            res = state.reservations.get(clean_res_id)
             if res is None:
                 raise RepairBudgetError(
-                    f"Unknown or missing worker invocation reservation '{reservation_id}'"
+                    f"Unknown or missing worker invocation reservation '{clean_res_id}'"
                 )
             if (
-                dispatch_claim_id is not None
+                clean_claim_id is not None
                 and res.dispatch_claim_id is not None
-                and dispatch_claim_id != res.dispatch_claim_id
+                and clean_claim_id != res.dispatch_claim_id
             ):
                 raise RepairBudgetError(
                     "dispatch_claim_id mismatch for worker invocation consumption"
                 )
             if res.status == "INTERRUPTED":
                 raise RepairBudgetError(
-                    f"Worker invocation reservation '{reservation_id}' is INTERRUPTED and "
+                    f"Worker invocation reservation '{clean_res_id}' is INTERRUPTED and "
                     "cannot be consumed"
                 )
             if res.status == "CONSUMED":
-                if res.consumed_attempt_id == attempt_id:
+                if res.consumed_attempt_id == clean_att_id:
                     return res
                 raise RepairBudgetError(
-                    f"Worker invocation reservation '{reservation_id}' already consumed by "
-                    f"'{res.consumed_attempt_id}'; conflicting attempt '{attempt_id}' rejected"
+                    f"Worker invocation reservation '{clean_res_id}' already consumed by "
+                    f"'{res.consumed_attempt_id}'; conflicting attempt '{clean_att_id}' rejected"
                 )
             now = self._clock()
             consumed = res.model_copy(
                 update={
                     "status": "CONSUMED",
-                    "consumed_attempt_id": attempt_id,
-                    "consumed_worker_id": worker_id,
-                    "consumed_provider": provider,
+                    "consumed_attempt_id": clean_att_id,
+                    "consumed_worker_id": clean_worker_id,
+                    "consumed_provider": clean_provider,
                     "consumed_at": now,
                 }
             )
             new_reservations = dict(state.reservations)
-            new_reservations[reservation_id] = consumed
+            new_reservations[clean_res_id] = consumed
             updated = _with_digest(
                 state.model_copy(update={"reservations": new_reservations, "updated_at": now})
             )
             write_json_atomic(self._path, updated.model_dump(mode="json"))
             return consumed
+
+    def reserve_attempt_budget(
+        self,
+        *,
+        task_id: str,
+        operation_id: str,
+        attempt_id: str,
+        attempt: int = 1,
+        candidate_sha: str = "0" * 40,
+        review_id: str | None = None,
+        route: Literal[
+            "REVIEW_COORDINATOR",
+            "VERIFICATION_FAILURE",
+            "INNER_SELF_CORRECTION",
+            "INITIAL_WORKER_DISPATCH",
+        ] = "REVIEW_COORDINATOR",
+        explicit_root_task: str | None = None,
+        loaded_policy: LoadedReviewGovernancePolicy | None = None,
+        trust_context: PolicyTrustContext | None = None,
+        target_paths: Sequence[str] | None = None,
+        grant_approval_id: str | None = None,
+    ) -> BudgetReservationRecord:
+        """Reserve an operation-correlated attempt budget slot (RESERVED)."""
+        _require_non_blank_str(task_id, "task_id")
+        clean_op = _require_non_blank_str(operation_id, "operation_id")
+        clean_att = _require_non_blank_str(attempt_id, "attempt_id")
+        _require_int_min(attempt, "attempt", 1)
+        _require_non_blank_str(candidate_sha, "candidate_sha")
+        clean_route = _require_non_blank_str(route, "route")
+        if clean_route not in _ATTEMPT_BUDGET_ROUTES:
+            raise RepairBudgetError(f"route must be one of {_ATTEMPT_BUDGET_ROUTES}, got {route!r}")
+        if explicit_root_task is not None:
+            _require_non_blank_str(explicit_root_task, "explicit_root_task")
+        clean_grant_id: str | None = (
+            _require_non_blank_str(grant_approval_id, "grant_approval_id")
+            if grant_approval_id is not None
+            else None
+        )
+        norm_paths = _normalize_target_paths(target_paths)
+        event_id = f"op-{clean_op}"
+        effective_review_id = (
+            _require_non_blank_str(review_id, "review_id") if review_id is not None else event_id
+        )
+
+        with _acquire_ledger_lock(self._path):
+            state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            root_task = self.resolve_root_task(
+                state,
+                task_id=task_id,
+                explicit_root_task=explicit_root_task,
+            )
+            counter = state.registered_roots[root_task]
+            effective_approval_id = (
+                loaded_policy.approval_id if loaded_policy is not None else state.approval_id
+            )
+            effective_policy_sha256 = (
+                loaded_policy.policy_sha256 if loaded_policy is not None else state.policy_sha256
+            )
+
+            auth = trust_context.milestone_trust_context if trust_context is not None else None
+            initial_dispatch = (
+                clean_route == "INITIAL_WORKER_DISPATCH"
+                and state.milestone_id == "milestone-d"
+                and auth is not None
+                and auth.expected_revision is not None
+            )
+            # Queue claims bind dispatch identity; the Worker separately charges CISL pass zero.
+            bucket = "INITIAL_DISPATCH" if initial_dispatch else "OUTER_REPAIR"
+            if initial_dispatch:
+                from aipc.controller.milestone_authorization import (
+                    load_and_verify_milestone_authorization,
+                )
+
+                if attempt != 1 or clean_att != f"att-01-{task_id}" or clean_grant_id is not None:
+                    raise RepairBudgetError(
+                        "Initial dispatch requires the first authorized attempt"
+                    )
+                verified = load_and_verify_milestone_authorization(
+                    auth,
+                    phase_id=auth.required_phase_id,
+                    in_scope_paths=norm_paths or (),
+                    runtime_task_id=task_id,
+                    runtime_source_sha=candidate_sha,
+                    now=self._clock(),
+                )
+                if (
+                    verified.aggregate_worker_invocations is None
+                    or state.milestone_worker_invocations_consumed
+                    >= min(
+                        verified.aggregate_worker_invocations,
+                        state.milestone_worker_invocations_limit,
+                    )
+                    or state.global_worker_invocations_consumed
+                    >= state.global_worker_invocations_limit
+                    or counter.worker_invocations_consumed >= counter.worker_invocations_limit
+                ):
+                    raise RepairBudgetError(
+                        "Initial dispatch Worker invocation allowance exhausted"
+                    )
+
+            existing_res_id = state.event_to_reservation.get(event_id)
+            if existing_res_id is not None:
+                existing = state.reservations[existing_res_id]
+                policy_mismatch = (
+                    existing.approval_id != effective_approval_id
+                    or not hmac.compare_digest(
+                        existing.policy_sha256,
+                        effective_policy_sha256,
+                    )
+                )
+                grant_mismatch = (
+                    (clean_grant_id is not None) != existing.grant_approval_id_explicit
+                ) or (
+                    clean_grant_id is not None
+                    and (
+                        existing.funding_source != "GRANT"
+                        or existing.grant_approval_id != clean_grant_id
+                    )
+                )
+                if (
+                    existing.event_id != event_id
+                    or existing.task_id != task_id
+                    or existing.root_task != root_task
+                    or existing.milestone_id != state.milestone_id
+                    or existing.attempt != attempt
+                    or existing.candidate_sha != candidate_sha
+                    or existing.review_id != effective_review_id
+                    or existing.route != route
+                    or existing.bucket != bucket
+                    or existing.inner_pass_index != 0
+                    or existing.operation_id != clean_op
+                    or existing.attempt_id != clean_att
+                    or existing.target_paths != norm_paths
+                    or grant_mismatch
+                    or policy_mismatch
+                ):
+                    raise RepairBudgetError(
+                        f"Conflicting replay for operation_id '{clean_op}' rejected"
+                    )
+                if existing.status == "RESERVED":
+                    if existing.funding_source == "GRANT" or existing.grant_approval_id is not None:
+                        self._validate_bound_grant(
+                            state,
+                            reservation=existing,
+                            task_id=task_id,
+                            expected_root=root_task,
+                            loaded_policy=loaded_policy,
+                            now=self._clock(),
+                            norm_req_paths=norm_paths,
+                            for_consumption=False,
+                        )
+                    return existing
+                raise RepairBudgetError(
+                    f"Operation '{clean_op}' already transitioned to '{existing.status}'"
+                )
+
+            if not initial_dispatch and state.milestone_consumed >= state.milestone_limit:
+                raise RepairBudgetError(
+                    f"Milestone '{state.milestone_id}' aggregate repair budget exhausted "
+                    f"({state.milestone_consumed}/{state.milestone_limit})"
+                )
+            if not initial_dispatch and counter.consumed >= counter.effective_limit:
+                raise RepairBudgetError(
+                    f"Root lineage '{root_task}' repair budget exhausted "
+                    f"({counter.consumed}/{counter.effective_limit})"
+                )
+
+            now = self._clock()
+            base_used = (
+                counter.base_consumed if counter.base_consumed is not None else counter.consumed
+            )
+            funding_source: Literal["BASE", "GRANT"] = "BASE"
+            selected_idx: int | None = None
+            selected_grant: AppliedExtensionRecord | None = None
+            milestone_base_used = _milestone_base_consumed(state)
+            if initial_dispatch:
+                new_base = counter.base_consumed
+            elif (
+                clean_grant_id is None
+                and base_used < counter.base_limit
+                and milestone_base_used < state.base_milestone_limit
+            ):
+                funding_source = "BASE"
+                new_base = base_used + 1
+            else:
+                match = self._find_eligible_grant(
+                    state,
+                    root_task=root_task,
+                    task_id=task_id,
+                    now=now,
+                    target_paths=norm_paths,
+                    grant_approval_id=clean_grant_id,
+                )
+                if match is None:
+                    if (
+                        clean_grant_id is None
+                        and base_used < counter.base_limit
+                        and milestone_base_used >= state.base_milestone_limit
+                    ):
+                        raise RepairBudgetError(
+                            f"Milestone '{state.milestone_id}' base repair budget exhausted "
+                            f"({milestone_base_used}/{state.base_milestone_limit}) and "
+                            "no eligible active extension grant is available"
+                        )
+                    raise RepairBudgetError(
+                        f"Root lineage '{root_task}' base repair budget exhausted and "
+                        "no eligible active extension grant is available"
+                    )
+                selected_idx, selected_grant = match
+                remaining_root_base = sum(
+                    max(
+                        0,
+                        rc.base_limit
+                        - (rc.base_consumed if rc.base_consumed is not None else rc.consumed),
+                    )
+                    for rc in state.registered_roots.values()
+                )
+                reserved_milestone_base = min(
+                    max(0, state.base_milestone_limit - milestone_base_used),
+                    remaining_root_base,
+                )
+                remaining_milestone_capacity = state.milestone_limit - state.milestone_consumed
+                if remaining_milestone_capacity <= reserved_milestone_base:
+                    raise RepairBudgetError(
+                        f"Grant-funded attempt reservation for root '{root_task}' rejected: "
+                        f"remaining milestone capacity ({remaining_milestone_capacity}) "
+                        f"cannot displace reserved milestone base capacity "
+                        f"({reserved_milestone_base})"
+                    )
+                if not norm_paths:
+                    raise RepairBudgetError(
+                        "Grant-funded attempt reservation requires non-empty target_paths"
+                    )
+                funding_source = "GRANT"
+                new_base = base_used
+
+            op_digest = hashlib.sha256(clean_op.encode("utf-8")).hexdigest()[:12]
+            res_id = f"res-op-{root_task}-att-{attempt:02d}-{op_digest}"
+            record = BudgetReservationRecord(
+                reservation_id=res_id,
+                event_id=event_id,
+                task_id=task_id,
+                root_task=root_task,
+                milestone_id=state.milestone_id,
+                attempt=attempt,
+                candidate_sha=candidate_sha,
+                review_id=effective_review_id,
+                route=route,
+                bucket=bucket,
+                status="RESERVED",
+                operation_id=clean_op,
+                attempt_id=clean_att,
+                funding_source=funding_source,
+                grant_approval_id=(
+                    selected_grant.approval_id if selected_grant is not None else None
+                ),
+                grant_approval_id_explicit=(clean_grant_id is not None),
+                grant_sha256=(selected_grant.grant_sha256 if selected_grant is not None else None),
+                target_paths=norm_paths,
+                approval_id=effective_approval_id,
+                policy_sha256=effective_policy_sha256,
+                created_at=now,
+            )
+            new_counter = counter.model_copy(
+                update={
+                    "consumed": counter.consumed + int(not initial_dispatch),
+                    "base_consumed": new_base,
+                }
+            )
+            new_roots = dict(state.registered_roots)
+            new_roots[root_task] = new_counter
+            new_reservations = dict(state.reservations)
+            new_reservations[res_id] = record
+            new_events = dict(state.event_to_reservation)
+            new_events[event_id] = res_id
+            new_grants = list(state.applied_grants)
+            if selected_idx is not None and selected_grant is not None:
+                if (
+                    selected_grant.consumed_repairs is None
+                    or selected_grant.remaining_repairs is None
+                    or selected_grant.remaining_repairs < 1
+                ):
+                    raise RepairBudgetError(
+                        f"Grant '{selected_grant.approval_id}' capacity invariant invalid"
+                    )
+                new_grants[selected_idx] = selected_grant.model_copy(
+                    update={
+                        "consumed_repairs": selected_grant.consumed_repairs + 1,
+                        "remaining_repairs": selected_grant.remaining_repairs - 1,
+                    }
+                )
+
+            updated = _with_digest(
+                state.model_copy(
+                    update={
+                        "milestone_consumed": state.milestone_consumed + int(not initial_dispatch),
+                        "registered_roots": new_roots,
+                        "reservations": new_reservations,
+                        "event_to_reservation": new_events,
+                        "applied_grants": tuple(new_grants),
+                        "updated_at": now,
+                    }
+                )
+            )
+            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            return record
+
+    def validate_consumption_provenance(
+        self, binding, *, recovery=None, source_sha=None, approval_id=None, queue_task=None
+    ):
+        """Read-only validation of a signed, immutable original charge graph.
+
+        Later reservations may extend the graph, but cannot replace its original
+        vertices. This bounded recovery ledger has no imported or grant charges.
+        """
+        from aipc.adapters.subscription_worker import worker_consumption_provider
+
+        state = self.load()
+        if not isinstance(binding, dict):
+            raise RepairBudgetError("Recovery requires signed consumption provenance")
+        try:
+            task = binding["task_id"]
+            attempt = binding["attempt"]
+            provider = worker_consumption_provider(attempt["provider"])
+            outer = state.reservations[attempt["reservation_id"]]
+            original = binding["reservations"]
+            if (
+                state.project_id != binding["project_id"]
+                or state.milestone_id != binding["milestone_id"]
+                or set(state.registered_roots) != {task}
+                or state.child_to_root
+                or state.imported_receipts
+                or state.imported_milestone_consumed
+                or state.applied_grants
+                or outer.root_task != task
+                or outer.task_id != task
+                or outer.operation_id != attempt["operation_id"]
+                or outer.attempt_id != attempt["attempt_id"]
+                or outer.attempt != attempt["attempt"]
+                or outer.attempt != 1
+                or outer.bucket != "INITIAL_DISPATCH"
+                or outer.route != "INITIAL_WORKER_DISPATCH"
+                or outer.inner_pass_index != 0
+                or attempt["attempt_id"] != f"att-{outer.attempt:02d}-{task}"
+                or outer.status not in ("RESERVED", "CONSUMED")
+                or len(original) != len(set(original))
+                or outer.reservation_id not in original
+            ):
+                raise RepairBudgetError("Original operation/root binding conflict")
+            for key, expected in original.items():
+                row = state.reservations[key].model_dump(mode="json")
+                if key == outer.reservation_id:
+                    for field in (
+                        "status",
+                        "consumed_at",
+                        "consumed_attempt_id",
+                        "consumed_worker_id",
+                        "consumed_provider",
+                    ):
+                        row.pop(field)
+                if row != expected:
+                    raise RepairBudgetError("Original reservation provenance conflict")
+            invocations = [
+                r
+                for r in state.reservations.values()
+                if r.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION") and r.status != "RELEASED"
+            ]
+            originals = [r for r in invocations if r.attempt == outer.attempt]
+            if set(original) != {
+                r.reservation_id
+                for r in state.reservations.values()
+                if r.attempt == outer.attempt and r.status != "RELEASED"
+            } or sorted(r.inner_pass_index for r in originals) != list(range(len(originals))):
+                raise RepairBudgetError("Original invocation set/pass identity conflict")
+            identities = set()
+            for key, row in state.reservations.items():
+                if (
+                    key != row.reservation_id
+                    or row.task_id != task
+                    or row.root_task != task
+                    or row.milestone_id != state.milestone_id
+                    or state.event_to_reservation.get(row.event_id) != key
+                    or row.funding_source != "BASE"
+                    or (
+                        row.status in ("RESERVED", "RELEASED")
+                        and any(
+                            v is not None
+                            for v in (
+                                row.consumed_at,
+                                row.consumed_attempt_id,
+                                row.consumed_worker_id,
+                                row.consumed_provider,
+                            )
+                        )
+                    )
+                ):
+                    raise RepairBudgetError("Reservation map/lineage conflict")
+            if len(state.event_to_reservation) != len(state.reservations):
+                raise RepairBudgetError("Reservation event map is not bijective")
+            for row in invocations:
+                identity = row.attempt, row.inner_pass_index
+                if identity in identities:
+                    raise RepairBudgetError("Duplicate charged invocation")
+                identities.add(identity)
+                if row.attempt == outer.attempt:
+                    if (
+                        row.status != "CONSUMED"
+                        or row.operation_id is not None
+                        or row.attempt_id is not None
+                        or not row.dispatch_claim_id
+                        or row.candidate_sha != outer.candidate_sha
+                        or row.approval_id != outer.approval_id
+                        or row.policy_sha256 != outer.policy_sha256
+                        or row.target_paths != outer.target_paths
+                        or row.consumed_at is None
+                        or row.consumed_at < row.created_at
+                        or row.consumed_worker_id != attempt["worker_id"]
+                        or row.consumed_provider != provider
+                        or row.consumed_attempt_id
+                        != f"att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                        or row.bucket
+                        != (
+                            "INITIAL_INVOCATION"
+                            if row.inner_pass_index == 0
+                            else "INNER_CORRECTION"
+                        )
+                        or row.route
+                        != (
+                            "INITIAL_WORKER_DISPATCH"
+                            if row.inner_pass_index == 0
+                            else "INNER_SELF_CORRECTION"
+                        )
+                        or row.review_id
+                        != f"cisl-att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                    ):
+                        raise RepairBudgetError("Consumed invocation identity conflict")
+            if outer.status == "CONSUMED" and (
+                outer.consumed_attempt_id != attempt["attempt_id"]
+                or outer.consumed_worker_id != attempt["worker_id"]
+                or outer.consumed_provider != attempt["provider"]
+                or outer.consumed_at is None
+                or outer.consumed_at < outer.created_at
+            ):
+                raise RepairBudgetError("Consumed outer operation identity conflict")
+            completion = binding.get("outer_completion")
+            if completion is not None and (
+                outer.status != "CONSUMED"
+                or any(outer.model_dump(mode="json")[k] != v for k, v in completion.items())
+            ):
+                raise RepairBudgetError("Original terminal consumption was changed")
+            if recovery is not None:
+                later = [
+                    r
+                    for r in state.reservations.values()
+                    if r.attempt != outer.attempt and r.status != "RELEASED"
+                ]
+                dispatch = recovery.get("dispatch_binding", {})
+                later_provider = (
+                    worker_consumption_provider(dispatch["provider_id"]) if later else None
+                )
+                passes = sorted(
+                    r.inner_pass_index
+                    for r in later
+                    if r.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                )
+                if passes != list(range(len(passes))) or (
+                    later and sum(r.bucket == "OUTER_REPAIR" for r in later) != 1
+                ):
+                    raise RepairBudgetError("Later recovery invocation set is incomplete")
+                for row in later:
+                    invocation = row.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                    expected_attempt = (
+                        f"att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                        if invocation
+                        else f"att-{row.attempt:02d}-{task}"
+                    )
+                    if (
+                        row.attempt != outer.attempt + 1
+                        or row.candidate_sha != source_sha
+                        or row.approval_id != approval_id
+                        or row.policy_sha256 != recovery["policy_sha256"]
+                        or set(row.target_paths or ()) != set(recovery["contract"]["in_scope"])
+                        or (
+                            invocation
+                            and (
+                                row.inner_pass_index > 1
+                                or row.operation_id is not None
+                                or row.attempt_id is not None
+                                or not row.dispatch_claim_id
+                                or row.bucket
+                                != (
+                                    "INITIAL_INVOCATION"
+                                    if row.inner_pass_index == 0
+                                    else "INNER_CORRECTION"
+                                )
+                                or row.route
+                                != (
+                                    "INITIAL_WORKER_DISPATCH"
+                                    if row.inner_pass_index == 0
+                                    else "INNER_SELF_CORRECTION"
+                                )
+                                or row.review_id
+                                != f"cisl-att-{row.attempt:02d}-pass-{row.inner_pass_index:02d}"
+                            )
+                        )
+                        or (
+                            not invocation
+                            and (
+                                row.bucket != "OUTER_REPAIR"
+                                or row.inner_pass_index != 0
+                                or row.operation_id != recovery["dispatch_operation_id"]
+                                or row.attempt_id != expected_attempt
+                                or row.route != "VERIFICATION_FAILURE"
+                            )
+                        )
+                        or (
+                            row.status in ("CONSUMED", "INTERRUPTED")
+                            and (
+                                row.consumed_attempt_id != expected_attempt
+                                or row.consumed_worker_id != dispatch["worker_id"]
+                                or row.consumed_provider
+                                != (later_provider if invocation else dispatch["provider_id"])
+                                or row.consumed_at is None
+                                or row.consumed_at < row.created_at
+                            )
+                        )
+                    ):
+                        raise RepairBudgetError("Later recovery consumption binding conflict")
+                if queue_task is None or queue_task.contract.task_id != task:
+                    raise RepairBudgetError("Recovery requires its canonical Queue task")
+                queued = queue_task.attempts[outer.attempt :]
+                outers = [r for r in later if r.bucket == "OUTER_REPAIR"]
+                # The only unmatched legal vertex is the native pre-start crash:
+                # Ledger RESERVED, Queue not yet written, no Worker reservation.
+                pending = bool(later and not queued)
+                if pending:
+                    if (
+                        len(later) != 1
+                        or outers[0].status != "RESERVED"
+                        or queue_task.status != "ELIGIBLE"
+                        or queue_task.current_attempt != outer.attempt
+                        or queue_task.active_attempt_id is not None
+                        or queue_task.operation_id != attempt["operation_id"]
+                        or queue_task.blocker_reason is not None
+                        or queue_task.contract.model_dump(mode="json") != recovery["contract"]
+                        or any(
+                            r.attempt != outer.attempt
+                            and r.bucket in ("INITIAL_INVOCATION", "INNER_CORRECTION")
+                            for r in state.reservations.values()
+                        )
+                    ):
+                        raise RepairBudgetError("RECONCILIATION_REQUIRED: orphan recovery charges")
+                elif len(queued) != len(outers):
+                    raise RepairBudgetError("Queue/Ledger recovery graph is not bidirectional")
+                if (
+                    not later
+                    and queue_task.contract.model_dump(mode="json") == recovery["contract"]
+                ):
+                    if (
+                        queue_task.status != "ELIGIBLE"
+                        or queue_task.active_attempt_id is not None
+                        or queue_task.blocker_reason is not None
+                        or queue_task.operation_id != attempt["operation_id"]
+                    ):
+                        raise RepairBudgetError("Recovery admission replay lifecycle conflict")
+                for att, row in zip(queued, outers, strict=not pending):
+                    running = att.dispatch_stage in ("DISPATCHED", "VERIFIED", "REVIEWED")
+                    terminal = att.dispatch_stage == "TERMINAL"
+                    if (
+                        att.reservation_id != row.reservation_id
+                        or att.operation_id != row.operation_id
+                        or att.attempt_id != row.attempt_id
+                        or att.attempt != row.attempt
+                        or att.worker_id != dispatch.get("worker_id")
+                        or att.provider != dispatch.get("provider_id")
+                        or queue_task.operation_id != att.operation_id
+                        or (running and queue_task.status != "RUNNING")
+                        or (not running and queue_task.status in ("RUNNING", "ELIGIBLE", "PENDING"))
+                        or (
+                            not running
+                            and (att.completed_at is None or att.completed_at < att.started_at)
+                        )
+                        or (
+                            terminal
+                            and (
+                                row.status != "CONSUMED"
+                                or att.candidate_sha is None
+                                or not att.evidence_root
+                                or queue_task.last_candidate_sha != att.candidate_sha
+                                or queue_task.last_evidence_root != att.evidence_root
+                            )
+                        )
+                        or (
+                            att.dispatch_stage == "DISPATCHED"
+                            and (
+                                att.candidate_sha not in (None, row.candidate_sha)
+                                or att.completed_at is not None
+                            )
+                        )
+                        or (
+                            att.candidate_sha not in (None, row.candidate_sha)
+                            and (
+                                queue_task.last_candidate_sha != att.candidate_sha
+                                or not att.evidence_root
+                                or queue_task.last_evidence_root != att.evidence_root
+                            )
+                        )
+                        or (
+                            queue_task.status == "RUNNING"
+                            and queue_task.active_attempt_id != att.attempt_id
+                        )
+                        or (
+                            queue_task.status != "RUNNING"
+                            and queue_task.active_attempt_id is not None
+                        )
+                    ):
+                        raise RepairBudgetError("Recovery Queue attempt/charge binding conflict")
+            elif any(
+                r.attempt != outer.attempt and r.status != "RELEASED"
+                for r in state.reservations.values()
+            ):
+                raise RepairBudgetError("Unsigned later consumption in original finalization")
+            counter = state.registered_roots[task]
+            repairs = sum(
+                r.bucket == "OUTER_REPAIR" and r.status != "RELEASED"
+                for r in state.reservations.values()
+            )
+            expected_inner = {
+                str(r.attempt): sum(
+                    s.attempt == r.attempt and s.inner_pass_index > 0 for s in invocations
+                )
+                for r in invocations
+            }
+            if (
+                len(invocations) != counter.worker_invocations_consumed
+                or len(invocations) != state.milestone_worker_invocations_consumed
+                or len(invocations) != state.global_worker_invocations_consumed
+                or len(invocations) > state.milestone_worker_invocations_limit
+                or len(invocations) > state.global_worker_invocations_limit
+                or len(invocations) > counter.worker_invocations_limit
+                or repairs != counter.consumed
+                or repairs != state.milestone_consumed
+                or counter.inner_corrections_by_attempt != expected_inner
+            ):
+                raise RepairBudgetError("Cumulative invocation accounting conflict")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RepairBudgetError("Invalid consumption provenance binding") from exc
+        return state
+
+    def adopt_recovery_authority(self, *, task_id, authority, policy_trust_context, queue_task):
+        """Adopt one signed recovery revision without replacing history or counters."""
+        from aipc.controller.milestone_authorization import load_and_verify_milestone_authorization
+
+        policy = load_policy_trust_context(policy_trust_context)
+        if policy_trust_context.milestone_trust_context != authority:
+            raise RepairBudgetError("Recovery policy and runtime authority differ")
+        grant = load_and_verify_milestone_authorization(
+            authority,
+            phase_id=authority.required_phase_id,
+            in_scope_paths=authority.required_in_scope_paths,
+            runtime_task_id=task_id,
+            runtime_source_sha=json.loads(authority.record_path.read_bytes())["approved_scope"][
+                "baseline_commit_sha"
+            ],
+            now=self._clock(),
+        )
+        plan_bytes = authority.approved_plan_path.read_bytes()
+        if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
+            raise RepairBudgetError("Recovery plan drift")
+        plan = json.loads(plan_bytes)["recovery_admission"]
+        authority_bytes = authority.record_path.read_bytes()
+        if hashlib.sha256(authority_bytes).hexdigest() != grant.record_sha256:
+            raise RepairBudgetError("Recovery authority drift")
+        limits = json.loads(authority_bytes)["budget_limits"]
+        if not isinstance(plan.get("previous_authority_history"), list):
+            raise RepairBudgetError("Recovery requires pinned authority history")
+        expected_history = dict(
+            approval_id=plan["previous_approval_id"],
+            policy_id=plan["previous_policy_id"],
+            policy_sha256=plan["previous_policy_sha256"],
+            previous_ledger_sha256=plan["previous_ledger_sha256"],
+            recovery_authority_sha256=grant.record_sha256,
+        )
+        binding = plan.get("consumption_provenance")
+        if (
+            not isinstance(binding, dict)
+            or binding.get("task_id") != task_id
+            or binding.get("project_id") != grant.project_id
+            or binding.get("milestone_id") != grant.milestone_id
+            or binding.get("contract") != plan.get("previous_contract")
+            or binding.get("contract_history") != plan.get("previous_contract_history")
+            or binding.get("authority_history") != plan.get("previous_authority_history")
+            or binding.get("approval_id") != plan.get("previous_approval_id")
+            or binding.get("policy_id") != plan.get("previous_policy_id")
+            or binding.get("policy_sha256") != plan.get("previous_policy_sha256")
+        ):
+            raise RepairBudgetError("Recovery original authority/contract binding conflict")
+        with _acquire_ledger_lock(self._path):
+            state = self.validate_consumption_provenance(
+                plan.get("consumption_provenance"),
+                recovery=plan,
+                source_sha=grant.record.approved_scope.baseline_commit_sha,
+                approval_id=grant.approval_id,
+                queue_task=queue_task,
+            )
+            if (
+                state.authority_history
+                and state.authority_history[-1].get("recovery_authority_sha256")
+                == grant.record_sha256
+            ):
+                if (
+                    state.authority_history
+                    != (*tuple(plan["previous_authority_history"]), expected_history)
+                    or state.approval_id != grant.approval_id
+                    or state.milestone_worker_invocations_limit != 3
+                    or limits.get("aggregate_worker_invocations") != 3
+                    or not limits["worker_invocations_already_consumed"]
+                    <= state.milestone_worker_invocations_consumed
+                    <= 3
+                    or set(state.registered_roots) != {task_id}
+                    or state.child_to_root
+                    or state.policy_sha256 != plan.get("policy_sha256")
+                ):
+                    raise RepairBudgetError("Recovery replay authority history/budget mismatch")
+                self._verify_policy_binding(state, policy)
+                return state
+            aggregate = limits.get("aggregate_worker_invocations")
+            prior_consumed = limits.get("worker_invocations_already_consumed")
+            additional = limits.get("additional_worker_invocations")
+            if (
+                set(state.registered_roots) != {task_id}
+                or state.child_to_root
+                or grant.project_id != state.project_id
+                or grant.milestone_id != state.milestone_id
+                or plan.get("previous_approval_id") != state.approval_id
+                or state.authority_history != tuple(plan["previous_authority_history"])
+                or state.policy_id != plan["previous_policy_id"]
+                or state.policy_sha256 != plan["previous_policy_sha256"]
+                or plan.get("previous_ledger_sha256")
+                != hashlib.sha256(self._path.read_bytes()).hexdigest()
+                or type(aggregate) is not int
+                or aggregate != 3
+                or aggregate != state.milestone_worker_invocations_limit
+                or type(prior_consumed) is not int
+                or prior_consumed != state.milestone_worker_invocations_consumed
+                or type(additional) is not int
+                or not 1 <= additional <= 2
+                or aggregate - prior_consumed != additional
+                or limits.get("outer_recovery_worker_invocations") != 1
+                or limits.get("cisl_corrections") != 1
+                or limits.get("automatic_outer_repairs") != 0
+                or policy.policy_sha256 != plan.get("policy_sha256")
+                or policy.policy.repair_budget.default_auto_code_repairs_per_task
+                != state.base_per_root_limit + 1
+                or policy.policy.repair_budget.total_auto_code_repairs_per_milestone
+                != state.base_milestone_limit + 1
+                or any(r.status == "RESERVED" for r in state.reservations.values())
+            ):
+                raise RepairBudgetError(
+                    "Recovery authority would reset, enlarge or mismatch budgets"
+                )
+            counter = state.registered_roots[task_id]
+            effective = counter.effective_limit + 1
+            revised = counter.model_copy(
+                update=dict(
+                    base_limit=counter.base_limit + 1,
+                    effective_limit=effective,
+                    max_inner_corrections_per_outer_attempt=1,
+                    worker_invocations_limit=min((effective + 1) * 2, aggregate),
+                )
+            )
+            history = dict(
+                approval_id=state.approval_id,
+                policy_id=state.policy_id,
+                policy_sha256=state.policy_sha256,
+                previous_ledger_sha256=plan["previous_ledger_sha256"],
+                recovery_authority_sha256=grant.record_sha256,
+            )
+            updated = _with_digest(
+                state.model_copy(
+                    update=dict(
+                        approval_id=grant.approval_id,
+                        policy_id=policy.policy.policy_id,
+                        policy_sha256=policy.policy_sha256,
+                        authorized_by=policy.authorized_by,
+                        base_per_root_limit=state.base_per_root_limit + 1,
+                        base_milestone_limit=state.base_milestone_limit + 1,
+                        milestone_limit=state.milestone_limit + 1,
+                        max_inner_corrections_per_outer_attempt=1,
+                        registered_roots={task_id: revised},
+                        authority_history=(*state.authority_history, history),
+                        updated_at=self._clock(),
+                    )
+                )
+            )
+            self._verify_policy_binding(updated, policy)
+            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            return updated
+
+    def finalize_attempt_budget(
+        self,
+        *,
+        operation_id: str | None = None,
+        reservation_id: str | None = None,
+        attempt_id: str | None = None,
+        worker_id: str = "controller",
+        provider: str = "controller",
+        loaded_policy: LoadedReviewGovernancePolicy | None = None,
+        trust_context: PolicyTrustContext | None = None,
+    ) -> BudgetReservationRecord:
+        """Transition a RESERVED attempt budget entry to CONSUMED."""
+        if operation_id is None and reservation_id is None:
+            raise RepairBudgetError(
+                "finalize_attempt_budget requires operation_id or reservation_id"
+            )
+        clean_res_id: str | None = None
+        if reservation_id is not None:
+            if not isinstance(reservation_id, str) or not reservation_id.strip():
+                raise RepairBudgetError("reservation_id must be a non-blank string")
+            clean_res_id = reservation_id.strip()
+        clean_op: str | None = None
+        if operation_id is not None:
+            if not isinstance(operation_id, str) or not operation_id.strip():
+                raise RepairBudgetError("operation_id must be a non-blank string")
+            clean_op = operation_id.strip()
+        clean_att: str | None = None
+        if attempt_id is not None:
+            if not isinstance(attempt_id, str) or not attempt_id.strip():
+                raise RepairBudgetError("attempt_id must be a non-blank string")
+            clean_att = attempt_id.strip()
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise RepairBudgetError("worker_id must be a non-blank string")
+        clean_worker_id = worker_id.strip()
+        if not isinstance(provider, str) or not provider.strip():
+            raise RepairBudgetError("provider must be a non-blank string")
+        clean_provider = provider.strip()
+
+        with _acquire_ledger_lock(self._path):
+            state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            res: BudgetReservationRecord | None = None
+            selected_key: str | None = None
+            if clean_res_id is not None and clean_op is not None:
+                res_by_id = state.reservations.get(clean_res_id)
+                op_matches = [
+                    (k, r) for k, r in state.reservations.items() if r.operation_id == clean_op
+                ]
+                if (
+                    res_by_id is None
+                    or len(op_matches) != 1
+                    or res_by_id.reservation_id != op_matches[0][1].reservation_id
+                    or res_by_id.operation_id != clean_op
+                    or op_matches[0][0] != clean_res_id
+                ):
+                    raise RepairBudgetError(
+                        "Mismatched or unknown reservation_id/operation_id pair "
+                        "in finalize_attempt_budget"
+                    )
+                selected_key = clean_res_id
+                res = res_by_id
+            elif clean_res_id is not None:
+                selected_key = clean_res_id
+                res = state.reservations.get(clean_res_id)
+            elif clean_op is not None:
+                op_matches = [
+                    (k, r) for k, r in state.reservations.items() if r.operation_id == clean_op
+                ]
+                if len(op_matches) == 1:
+                    selected_key, res = op_matches[0]
+                elif len(op_matches) > 1:
+                    raise RepairBudgetError(
+                        f"Ambiguous multiple reservations for operation_id '{clean_op}'"
+                    )
+            if res is None:
+                raise RepairBudgetError(
+                    "Unknown or missing budget reservation for finalize_attempt_budget"
+                )
+            if selected_key != res.reservation_id or (
+                clean_res_id is not None and clean_res_id != selected_key
+            ):
+                raise RepairBudgetError(
+                    f"Reservation map key '{selected_key}' mismatches embedded "
+                    f"reservation_id '{res.reservation_id}'"
+                )
+            if clean_att is not None and res.attempt_id != clean_att:
+                raise RepairBudgetError("attempt_id mismatch finalizing budget reservation")
+            if res.status == "CONSUMED":
+                if clean_att is None or res.consumed_attempt_id == clean_att:
+                    return res
+                raise RepairBudgetError(
+                    f"Reservation '{res.reservation_id}' already CONSUMED by different attempt"
+                )
+            if res.status != "RESERVED":
+                raise RepairBudgetError(
+                    f"Cannot finalize reservation '{res.reservation_id}' from status '{res.status}'"
+                )
+
+            now = self._clock()
+            eff_attempt_id = (
+                clean_att
+                if clean_att is not None
+                else (res.attempt_id or f"att-{res.attempt:02d}-{res.task_id}")
+            )
+            consumed = res.model_copy(
+                update={
+                    "status": "CONSUMED",
+                    "attempt_id": eff_attempt_id,
+                    "consumed_attempt_id": eff_attempt_id,
+                    "consumed_worker_id": clean_worker_id,
+                    "consumed_provider": clean_provider,
+                    "consumed_at": now,
+                }
+            )
+            new_reservations = dict(state.reservations)
+            new_reservations[res.reservation_id] = consumed
+            updated = _with_digest(
+                state.model_copy(update={"reservations": new_reservations, "updated_at": now})
+            )
+            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            return consumed
+
+    def release_attempt_budget(
+        self,
+        *,
+        operation_id: str | None = None,
+        reservation_id: str | None = None,
+        reason: str = "orphan_reservation_released",
+        loaded_policy: LoadedReviewGovernancePolicy | None = None,
+        trust_context: PolicyTrustContext | None = None,
+    ) -> BudgetReservationRecord:
+        """Transition a RESERVED entry to RELEASED and restore reserved budget counters."""
+        if operation_id is None and reservation_id is None:
+            raise RepairBudgetError(
+                "release_attempt_budget requires operation_id or reservation_id"
+            )
+        clean_res_id: str | None = None
+        if reservation_id is not None:
+            if not isinstance(reservation_id, str) or not reservation_id.strip():
+                raise RepairBudgetError("reservation_id must be a non-blank string")
+            clean_res_id = reservation_id.strip()
+        clean_op: str | None = None
+        if operation_id is not None:
+            if not isinstance(operation_id, str) or not operation_id.strip():
+                raise RepairBudgetError("operation_id must be a non-blank string")
+            clean_op = operation_id.strip()
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+        if clean_reason is None:
+            raise RepairBudgetError("release_attempt_budget requires a non-blank reason")
+
+        with _acquire_ledger_lock(self._path):
+            state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            res: BudgetReservationRecord | None = None
+            selected_key: str | None = None
+            if clean_res_id is not None and clean_op is not None:
+                res_by_id = state.reservations.get(clean_res_id)
+                op_matches = [
+                    (k, r) for k, r in state.reservations.items() if r.operation_id == clean_op
+                ]
+                if (
+                    res_by_id is None
+                    or len(op_matches) != 1
+                    or res_by_id.reservation_id != op_matches[0][1].reservation_id
+                    or res_by_id.operation_id != clean_op
+                    or op_matches[0][0] != clean_res_id
+                ):
+                    raise RepairBudgetError(
+                        "Mismatched or unknown reservation_id/operation_id pair "
+                        "in release_attempt_budget"
+                    )
+                selected_key = clean_res_id
+                res = res_by_id
+            elif clean_res_id is not None:
+                selected_key = clean_res_id
+                res = state.reservations.get(clean_res_id)
+            elif clean_op is not None:
+                op_matches = [
+                    (k, r) for k, r in state.reservations.items() if r.operation_id == clean_op
+                ]
+                if len(op_matches) == 1:
+                    selected_key, res = op_matches[0]
+                elif len(op_matches) > 1:
+                    raise RepairBudgetError(
+                        f"Ambiguous multiple reservations for operation_id '{clean_op}'"
+                    )
+            if res is None:
+                raise RepairBudgetError(
+                    "Unknown or missing budget reservation for release_attempt_budget"
+                )
+            if selected_key != res.reservation_id or (
+                clean_res_id is not None and clean_res_id != selected_key
+            ):
+                raise RepairBudgetError(
+                    f"Reservation map key '{selected_key}' mismatches embedded "
+                    f"reservation_id '{res.reservation_id}'"
+                )
+            if res.bucket not in ("OUTER_REPAIR", "INITIAL_DISPATCH"):
+                raise RepairBudgetError(
+                    f"Cannot release reservation '{res.reservation_id}' with bucket "
+                    f"'{res.bucket}'; only dispatch reservations are releasable"
+                )
+            if res.status == "RELEASED":
+                return res
+            if res.status != "RESERVED":
+                raise RepairBudgetError(
+                    f"Cannot release reservation '{res.reservation_id}' from status '{res.status}'"
+                )
+
+            now = self._clock()
+            counter = state.registered_roots[res.root_task]
+            charged = int(res.bucket == "OUTER_REPAIR")
+            new_consumed = max(counter.imported_consumed, counter.consumed - charged)
+            new_base = counter.base_consumed
+            if charged and res.funding_source != "GRANT" and new_base is not None and new_base > 0:
+                new_base = min(new_consumed, new_base - 1)
+            elif new_base is not None and new_base > new_consumed:
+                new_base = new_consumed
+
+            new_counter = counter.model_copy(
+                update={
+                    "consumed": new_consumed,
+                    "base_consumed": new_base,
+                }
+            )
+            new_roots = dict(state.registered_roots)
+            new_roots[res.root_task] = new_counter
+
+            new_grants = list(state.applied_grants)
+            if res.funding_source == "GRANT" and res.grant_approval_id is not None:
+                for idx, grant_rec in enumerate(new_grants):
+                    if (
+                        grant_rec.approval_id == res.grant_approval_id
+                        and grant_rec.consumed_repairs is not None
+                        and grant_rec.remaining_repairs is not None
+                        and grant_rec.consumed_repairs > 0
+                    ):
+                        new_grants[idx] = grant_rec.model_copy(
+                            update={
+                                "consumed_repairs": grant_rec.consumed_repairs - 1,
+                                "remaining_repairs": grant_rec.remaining_repairs + 1,
+                            }
+                        )
+                        break
+
+            released = res.model_copy(
+                update={
+                    "status": "RELEASED",
+                    "released_at": now,
+                    "release_reason": clean_reason,
+                }
+            )
+            new_reservations = dict(state.reservations)
+            new_reservations[res.reservation_id] = released
+            new_ms_consumed = max(
+                state.imported_milestone_consumed, state.milestone_consumed - charged
+            )
+
+            updated = _with_digest(
+                state.model_copy(
+                    update={
+                        "milestone_consumed": new_ms_consumed,
+                        "registered_roots": new_roots,
+                        "reservations": new_reservations,
+                        "applied_grants": tuple(new_grants),
+                        "updated_at": now,
+                    }
+                )
+            )
+            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            return released
 
     def apply_extension_grant(
         self,
@@ -2143,6 +3469,15 @@ def load_policy_trust_context(trust_context: PolicyTrustContext) -> LoadedReview
         raise RepairBudgetError(f"Governance policy check failed: {exc}") from exc
 
 
+def reconcile_queue_and_budget_consistency(queue: Any, ledger: DurableRepairBudgetLedger) -> Any:
+    """Reconcile task queue and repair budget ledger consistency."""
+    from aipc.controller.task_queue import (
+        reconcile_queue_and_budget_consistency as _reconcile,
+    )
+
+    return _reconcile(queue, ledger)
+
+
 __all__ = [
     "AppliedExtensionRecord",
     "BudgetExtensionGrant",
@@ -2154,4 +3489,5 @@ __all__ = [
     "RootBudgetCounter",
     "load_budget_extension_grant",
     "load_policy_trust_context",
+    "reconcile_queue_and_budget_consistency",
 ]

@@ -1016,8 +1016,60 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Refuse to run unless --acceptance-rules supplies criterion-specific rules",
     )
+    parser.add_argument(
+        "--multi-status",
+        action="store_true",
+        help="Inspect read-only multi-project status across --projects-root",
+    )
+    parser.add_argument(
+        "--projects-root",
+        type=str,
+        default=None,
+        help="Path to projects directory for --multi-status (e.g. H:/AIPC_Workspace/projects)",
+    )
+    parser.add_argument(
+        "--verify-evidence",
+        action="store_true",
+        help="Hash-verify raw evidence files during --multi-status",
+    )
+    parser.add_argument(
+        "--run-approved-plan",
+        type=str,
+        default=None,
+        metavar="SPEC_JSON",
+        help=(
+            "Execute an HMAC-approved project plan through the complete native lifecycle "
+            "(intake -> Queue/Ledger -> Worker + CISL -> Evidence -> Reviewer -> terminal state)"
+        ),
+    )
 
     args = parser.parse_args(argv)
+
+    # -1. --run-approved-plan complete native blocking lifecycle
+    if args.run_approved_plan:
+        from aipc.controller.plan_runner import run_approved_plan_lifecycle
+
+        try:
+            report = run_approved_plan_lifecycle(Path(args.run_approved_plan))
+        except Exception as exc:
+            sys.stderr.write(f"Native plan execution error: {exc}\n")
+            return 1
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("gate_outcome") == "PASS" else 1
+
+    # 0. --multi-status read-only multi-project dashboard snapshot
+    if args.multi_status:
+        if not args.projects_root:
+            sys.stderr.write("Error: --projects-root is required for --multi-status\n")
+            return 1
+        from aipc.dashboard.multi_project import discover_and_aggregate_projects
+
+        snapshot = discover_and_aggregate_projects(
+            Path(args.projects_root),
+            verify_evidence=bool(args.verify_evidence),
+        )
+        print(json.dumps(snapshot.model_dump(mode="json"), indent=2))
+        return 0
 
     # 1. --providers report
     if args.providers:
