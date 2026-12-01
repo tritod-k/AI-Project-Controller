@@ -1,0 +1,179 @@
+# AIPC 2.0 Practical User Guide (Personal-Use Baseline v1.4)
+
+This guide documents only the **actual supported commands and native Python entrypoints** verified in AIPC 2.0 (`codex/aipc-2.0-personal-release`). All examples assume Windows PowerShell 5.1 (`;` command separator, never `&&`) and mandatory environment isolation via `tools.sanitized_exec`.
+
+---
+
+## 1. Installation
+
+```powershell
+Set-Location H:\000ProjectCode\AI_Project_Controller
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+Verify Docker verification images are available locally:
+
+```powershell
+docker images --format "{{.Repository}}:{{.Tag}}"
+# Expected: aipc-cisl-verify:py313-v1 (and optionally aipc-verify:py313-v1)
+```
+
+---
+
+## 2. Provider Configuration (`subscription_only`)
+
+AIPC 2.0 runs strictly in `subscription_only` mode with zero paid API key fallback. Always invoke AIPC through `tools.sanitized_exec` so outer shell API keys never leak into child processes:
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$py = 'H:\000ProjectCode\AI_Project_Controller\.venv\Scripts\python.exe'
+& $py -B -m tools.sanitized_exec $py -B -m aipc --providers --container-image aipc-cisl-verify:py313-v1
+```
+
+Inspect active Antigravity CLI subscription models (zero AI calls):
+
+```powershell
+agy models
+# Verified active worker/reviewer model: gemini-4-hydrogen-medium
+```
+
+---
+
+## 3. Project Registration & Template Validation (D01)
+
+Initialize an isolated per-project runtime under `H:\AIPC_Workspace\projects\<project-id>` (identifiers must match `^[a-z0-9][a-z0-9-]{0,63}$`):
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$py = 'H:\000ProjectCode\AI_Project_Controller\.venv\Scripts\python.exe'
+& $py -B -m tools.sanitized_exec $py -B -m aipc.project.scaffolding init `
+  --projects-root H:\AIPC_Workspace\projects `
+  --project-id my-project `
+  --candidate-root H:\000ProjectCode\my-project `
+  --stable-root H:\AIPC_Workspace\stable_c
+```
+
+Validate `PROJECT.yaml` and `review_governance.yaml` before execution:
+
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc.project.scaffolding validate-templates `
+  --project H:\AIPC_Workspace\projects\my-project\PROJECT.yaml `
+  --governance H:\AIPC_Workspace\projects\my-project\review_governance.yaml
+```
+
+---
+
+## 4. Plan Preparation & HMAC-Authenticated Approval
+
+1. Place a draft plan under `H:\AIPC_Workspace\projects\<id>\runtime\plans\proposals\`.
+2. Snapshot the immutable approved plan using `aipc.project.scaffolding.snapshot_approved_plan(...)` into `runtime/plans/approved/plan-v0001/`.
+3. Sign the Commander grant using an external operator HMAC key (stored outside `H:\AIPC_Workspace` and `H:\000ProjectCode`, never committed or passed to Workers/Reviewers) via `aipc.controller.milestone_authorization.sign_approval_record_hmac(...)` and persist it with its `.sha256` sidecar under `runtime/audit/approvals/`.
+4. Initialize `DurableRepairBudgetLedger` (`aipc.controller.repair_budget`) and `PersistentTaskQueue` (`aipc.controller.task_queue`) bound to `MilestoneAuthorizationTrustContext` and `PolicyTrustContext`.
+
+---
+
+## 5. Native Execution
+
+### Single-Phase Operational CLI
+
+Run the 10-stage preflight check before live execution:
+
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc `
+  --project H:\AIPC_Workspace\projects\my-project\PROJECT.yaml `
+  --run-phase phase-01 `
+  --provider gemini-antigravity `
+  --verification-isolation container `
+  --container-image aipc-cisl-verify:py313-v1 `
+  --model gemini-4-hydrogen-medium `
+  --preflight
+```
+
+Execute the phase (blocking single command, no polling loop):
+
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc `
+  --project H:\AIPC_Workspace\projects\my-project\PROJECT.yaml `
+  --run-phase phase-01 `
+  --provider gemini-antigravity `
+  --verification-isolation container `
+  --container-image aipc-cisl-verify:py313-v1 `
+  --model gemini-4-hydrogen-medium
+```
+
+### Authenticated Multi-Project Pipeline (Worker + C.6 Docker CISL + Fresh Read-Only Reviewer)
+
+Native Milestone D orchestration uses:
+- `PersistentTaskQueue.reserve_and_begin_dispatch(...)` (atomic Ledger + Queue reservation with verified plan bytes, zero TOCTOU re-read)
+- `AntigravitySubscriptionWorkerAutomation` (`aipc.adapters.subscription_worker`, `enable_cisl_inner_loop=True`, `cisl_container_image="aipc-cisl-verify:py313-v1"`, `worker_invoker=invoke_antigravity_cli_worker`)
+- `IndependentSubscriptionReviewerGate` (`aipc.review.subscription_reviewer_gate`, `independence_policy="prefer_cross_provider"`, fresh read-only session, `workspace_mutated == False`)
+
+---
+
+## 6. Multi-Project Read-Only Status (D02)
+
+Inspect all registered projects without mutating any state:
+
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc --multi-status --projects-root H:\AIPC_Workspace\projects
+```
+
+Include cryptographic SHA-256 verification of raw evidence files:
+
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc --multi-status --projects-root H:\AIPC_Workspace\projects --verify-evidence
+```
+
+---
+
+## 7. Recovery & Quiescence Checks
+
+Inspect single-project recovery status and recommended action:
+
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc `
+  --project H:\AIPC_Workspace\projects\my-project\PROJECT.yaml `
+  --state H:\AIPC_Workspace\projects\my-project\runtime\state\project_state.json `
+  --inspect-recovery
+```
+
+Verify FINAL-04 Workspace Git quiescence before committing a canonical checkpoint:
+
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc.project.workspace_git_checkpoint H:\AIPC_Workspace
+```
+
+---
+
+## 8. Evidence Inspection, Closeout Backup & Isolated Restore
+
+- Compact immutable receipts live under `projects/<id>/runtime/audit/receipts/` (`worker_receipt.json`, `b02_reviewer_gate_*.json`, and `collected_evidence/**/manifest.json`).
+- Human-readable status is rendered deterministically to `projects/<id>/CURRENT_STATUS.md` via `aipc.project.scaffolding.render_current_status_md(...)`.
+- Export a deterministic LF-safe closeout archive + `.sha256` sidecar via `aipc.project.isolation_and_closeout.export_release_closeout_zip(runtime_root, output_zip)`.
+- Verify and restore into an isolated directory via `aipc.project.isolation_and_closeout.verify_and_restore_closeout_zip(zip_path, restore_target_dir)`.
+
+---
+
+## 9. Self-Hosting (Pinned Engine Controlling Separate Candidate)
+
+Self-hosting strictly preserves Stable/Candidate separation:
+1. Run the controlling engine from a pinned, verified checkout (`H:\AIPC_Workspace\stable_c` or a detached pinned release checkout) with `PYTHONPATH=<pinned_engine>\src`.
+2. Target a separate Candidate repository/worktree (`candidate_worktree != stable_runner_root`).
+3. Verify the controlling engine remained untouched via `aipc.project.isolation_and_closeout.verify_sealed_archive_untouched(pinned_engine_root, baseline_manifest_path)`.
+
+---
+
+## 10. Stable Promotion After Human Commander Approval
+
+Never auto-merge or overwrite `stable_c/` during active runs. After Human Commander (`K.TRITOD`) manually reviews and merges the PR into `master` and post-merge `master` CI passes:
+
+```powershell
+git -C H:\AIPC_Workspace\stable_c fetch origin master
+git -C H:\AIPC_Workspace\stable_c status --short
+git -C H:\AIPC_Workspace\stable_c merge --ff-only origin/master
+git -C H:\AIPC_Workspace\stable_c rev-parse HEAD
+```
+
+Then run a read-only smoke check (`--providers` and `--multi-status`) from `H:\AIPC_Workspace\stable_c`.

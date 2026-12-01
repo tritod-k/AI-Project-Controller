@@ -1,3 +1,34 @@
+# AIPC 2.0 — MILESTONE D CLOSED — PERSONAL-USE MVP ACCEPTED — v1.4
+
+Status: PERSONAL_USE_MVP_ACCEPTED_V1_4 (AWAITING_COMMANDER_PR_MERGE)
+Phase Gate: PASS (Personal-Use Baseline v1.4; Historical Strict v1.2/v1.3 remains DEFERRED / NOT ACCEPTED)
+Timestamp: 2026-12-01 ICT
+Branch: `codex/aipc-2.0-personal-release`
+Verified Executable Engine SHA: `2d973069bb1c72c8fae7949fe4f82301ced27518`
+Last Stable Checkpoint (`master` / `stable_c`): `6671f87c8068f0ff8c937ce1ecab1d2b91ddcbf6` (unchanged until manual Commander merge & promotion)
+
+- **Governance v1.4 Ratified:** Created `H:\AIPC_Workspace\AIPC_2_0_PERSONAL_USE_BASELINE_V1_4.md` (SHA-256 `fcb283c67018305a0008f3f77e785fcec6ef5db79b566092371251e37ac4f13e`) and updated Workspace `AGENTS.md` and `GEMINI.md` consistently while preserving FINAL-04 quiescence, evidence-only backup, secret protection, no-shadow-orchestration, and historical V5 state.
+- **Engine Stabilization (`2d973069bb1c72c8fae7949fe4f82301ced27518`):**
+  - Closed the `reserve_and_begin_dispatch` TOCTOU gap in `src/aipc/controller/task_queue.py` so recovery dispatch consumes the exact SHA-256-verified plan bytes from `_admit_authenticated_recovery_with_plan` without an unverified second disk read, plus 2 focused regression tests in `tests/unit/test_native_worker_recovery.py`.
+  - Added v1.4 governance support in `src/aipc/controller/milestone_c_pipeline.py` while preserving strict v1.3 compatibility.
+  - Wired read-only `--multi-status --projects-root <dir> [--verify-evidence]` in `src/aipc/cli.py` + integration test in `tests/integration/test_cli.py`.
+- **Full Verification (Exact-Source `2d973069`):**
+  - Local Docker Python 3.12 (`--network none`): `1807 passed, 0 failed, 5 skipped` (receipt SHA-256 `7cdc48f1b90171e3f41c385a4cc995654ef44c56f880c978bcf9deaf35fcbf72`).
+  - Local Docker Python 3.13 (`--network none`): `1807 passed, 0 failed, 5 skipped`.
+  - GitHub Actions CI Run `46613128355` (`https://github.com/tritod-k/AI-Project-Controller/actions/runs/46613128355`): **PASS** (Python 3.12 & 3.13).
+- **Live Native Demonstrations (Controlled by Pinned Engine `2d973069`, Receipt SHA-256 `c0a5e900bfb22a7e6346916c61a5b2ec87f57ec8c8df4d31df1c87b6b49e1a53`):**
+  - `demo-alpha` (Project A): **PASS** (`b1d96278af`, `3 passed`, `d02_project_b_untouched_during_project_a: true`, fresh read-only `gemini-4-hydrogen-medium` Reviewer, `reduced_independence` recorded).
+  - `demo-beta` (Project B): **PASS** (`1c4309a647`, `5 passed`, fresh read-only `gemini-4-hydrogen-medium` Reviewer, `reduced_independence` recorded).
+  - `aipc-self-host` (Isolated Candidate `src/aipc/dashboard/health_summary.py` + tests): **PASS** (`630fc248b9`, `3 passed`, fresh read-only `gemini-4-hydrogen-medium` Reviewer, `reduced_independence` recorded, `pinned_engine_untouched_after_self_host: true`).
+  - Budget accounting: `5` of `6` Workers used (`1` preserved failed deprecated-model attempt + `1` alpha + `1` beta + `2` self-host), `5` of `9` Reviewers used (`2` alpha + `2` beta + `1` self-host).
+- **Recovery & Operational Backup/Restore (Receipt SHA-256 `6f7c0669ed722b8a0b3772399f0c9dae8f453c60da29b4ae34dc054d59f52d3b`):**
+  - Deterministic recovery + D02/D03 suites: `169 passed, 0 failed, 0 skipped`.
+  - Lock-coordinated closeout ZIP export + isolated restore + `--multi-status`: **PASS** (`original_workspace_unchanged: true`, all 3 projects restored `COMPLETED`).
+  - Historical V5 runtime (`canonical_queue.json`: `RUNNING`, `repair_budget_ledger.json`: `1` consumed of `3`): **preserved untouched**.
+- **Documentation & Next Action:** Added `docs/USER_GUIDE_AIPC_2_0.md` and `docs/MILESTONE_D_V1_4_ACCEPTANCE_CHECKLIST.md` (executable source `src/` and `tests/` byte-identical to `2d973069`). Ready for Human Commander (`K.TRITOD`) manual PR review, merge to `master`, and subsequent guarded `stable_c` fast-forward promotion.
+
+---
+
 # AIPC 2.0 Milestone D — deferred task finalization
 
 Status: AWAITING_AUTHENTICATED_FINALIZATION
