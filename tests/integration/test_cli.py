@@ -863,3 +863,30 @@ def test_docker_readiness_classification_distinguishes_all_states(
     assert docker_payload["live_verification_rerun"] is False
     assert docker_payload["historical_host_qualification"]["status"] == "CONTAINER_LIVE_VERIFIED"
     assert docker_payload["historical_host_qualification"]["rerun_by_this_command"] is False
+
+
+def test_cli_multi_status_reads_projects_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--multi-status returns read-only multi-project JSON snapshot without mutating state."""
+    projects_root = tmp_path / "projects"
+    proj_a = projects_root / "alpha" / "runtime" / "state"
+    proj_b = projects_root / "beta" / "runtime" / "state"
+    proj_a.mkdir(parents=True)
+    proj_b.mkdir(parents=True)
+    (proj_a / "project_state.json").write_text(
+        json.dumps({"status": "COMPLETED", "current_phase": "01"}), encoding="utf-8"
+    )
+    (proj_b / "project_state.json").write_text(
+        json.dumps({"status": "IDLE", "current_phase": "01"}), encoding="utf-8"
+    )
+
+    rc_missing = main(["--multi-status"])
+    assert rc_missing == 1
+    capsys.readouterr()
+
+    rc = main(["--multi-status", "--projects-root", str(projects_root)])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    ids = [p["project_id"] for p in payload["projects"]]
+    assert ids == ["alpha", "beta"]

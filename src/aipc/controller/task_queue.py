@@ -1438,17 +1438,15 @@ class PersistentTaskQueue:
             if target.recovery_authority_sha256 is not None:
                 if not strict_runtime or self._policy_trust_context is None:
                     raise ControllerError("Recovery dispatch requires its signed runtime authority")
-                self.admit_authenticated_recovery(
+                _, recovery = self._admit_authenticated_recovery_with_plan(
                     ledger=ledger,
                     authority=runtime_ctx,
                     policy_trust_context=self._policy_trust_context,
                 )
-                recovery = json.loads(runtime_ctx.approved_plan_path.read_bytes())[
-                    "recovery_admission"
-                ]
                 binding = recovery.get("dispatch_binding", {})
                 if (
-                    binding.get("worker_id") != worker_id
+                    not isinstance(binding, dict)
+                    or binding.get("worker_id") != worker_id
                     or binding.get("provider_id") != provider
                     or recovery.get("dispatch_operation_id") != operation_id
                 ):
@@ -2099,6 +2097,17 @@ class PersistentTaskQueue:
 
     def admit_authenticated_recovery(self, *, ledger, authority, policy_trust_context):
         """Revise one failed contract under HMAC authority, preserving its lineage."""
+        task, _ = self._admit_authenticated_recovery_with_plan(
+            ledger=ledger,
+            authority=authority,
+            policy_trust_context=policy_trust_context,
+        )
+        return task
+
+    def _admit_authenticated_recovery_with_plan(
+        self, *, ledger, authority, policy_trust_context
+    ) -> tuple[QueuedTaskRecord, dict[str, object]]:
+        """Revise one failed contract and return ``(task, verified_recovery_plan)``."""
         from aipc.adapters.subscription_worker import WorkerAutomationReceipt
         from aipc.controller.milestone_authorization import (
             _resolve_trusted_record_path,
@@ -2219,7 +2228,7 @@ class PersistentTaskQueue:
                     policy_trust_context=policy_trust_context,
                     queue_task=task,
                 )
-                return task
+                return task, plan
             if (
                 len(snap.tasks) != 1
                 or task.status != QueuedTaskStatus.BLOCKED
@@ -2272,7 +2281,7 @@ class PersistentTaskQueue:
                 ),
                 updated,
             )
-            return updated
+            return updated, plan
 
     def finalize_worker_failure(
         self,

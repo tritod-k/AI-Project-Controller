@@ -3477,29 +3477,46 @@ class MilestoneCEndToEndPipeline:
                     "Milestone D Worker limit must match the signed CISL allowance"
                 )
             independence = reviewer_gate.config.independence_policy
+            gov_version = plan.get("governance_version")
+            if gov_version not in ("1.3", "1.4"):
+                raise ControllerError(
+                    "Milestone D governance, invocation budget or evidence binding mismatch"
+                )
             bindings = dict(
-                governance_version="1.3",
                 worker_binding=worker_binding.binding_id,
                 reviewer_binding=reviewer_binding.binding_id if reviewer_binding else None,
                 reviewer_independence_policy=independence,
                 c03_manifest_digest=trusted_manifest.manifest_digest,
                 budget_policy_sha256=policy_trust.expected_sha256,
             )
+            init_workers = limits.get("initial_worker_invocations")
+            task_reviews = limits.get("independent_task_reviews")
+            outer_repairs = limits.get("automatic_outer_repairs")
+            if gov_version == "1.3":
+                limits_ok = (init_workers, task_reviews, outer_repairs) == (1, 1, 0)
+                independence_ok = independence in (
+                    "cross_provider_required",
+                    "prefer_cross_provider",
+                ) and not (reviewer_binding is not None and independence == "prefer_cross_provider")
+            else:
+                limits_ok = (
+                    init_workers == 1
+                    and type(task_reviews) is int
+                    and 1 <= task_reviews <= 3
+                    and type(outer_repairs) is int
+                    and 0 <= outer_repairs <= 2
+                )
+                independence_ok = independence in (
+                    "cross_provider_required",
+                    "prefer_cross_provider",
+                    "same_provider_allowed",
+                )
             if (
                 any(plan.get(key) != value for key, value in bindings.items())
                 or attempt_num != 1
                 or queued_task.contract.max_attempts != 1
-                or tuple(
-                    limits.get(key)
-                    for key in (
-                        "initial_worker_invocations",
-                        "independent_task_reviews",
-                        "automatic_outer_repairs",
-                    )
-                )
-                != (1, 1, 0)
-                or independence not in ("cross_provider_required", "prefer_cross_provider")
-                or (reviewer_binding is not None and independence == "prefer_cross_provider")
+                or not limits_ok
+                or not independence_ok
                 or not Path(reviewer_gate.config.evidence_output_dir)
                 .resolve()
                 .is_relative_to(auth.trusted_external_root.resolve())
@@ -3513,7 +3530,7 @@ class MilestoneCEndToEndPipeline:
                 raise ControllerError("Milestone D requires container verification")
             policy = load_policy_trust_context(policy_trust)
             budget = policy.policy.repair_budget
-            if (
+            if gov_version == "1.3" and (
                 budget.default_auto_code_repairs_per_task
                 or budget.total_auto_code_repairs_per_milestone
             ):

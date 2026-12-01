@@ -1016,8 +1016,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Refuse to run unless --acceptance-rules supplies criterion-specific rules",
     )
+    parser.add_argument(
+        "--multi-status",
+        action="store_true",
+        help="Inspect read-only multi-project status across --projects-root",
+    )
+    parser.add_argument(
+        "--projects-root",
+        type=str,
+        default=None,
+        help="Path to projects directory for --multi-status (e.g. H:/AIPC_Workspace/projects)",
+    )
+    parser.add_argument(
+        "--verify-evidence",
+        action="store_true",
+        help="Hash-verify raw evidence files during --multi-status",
+    )
 
     args = parser.parse_args(argv)
+
+    # 0. --multi-status read-only multi-project dashboard snapshot
+    if args.multi_status:
+        if not args.projects_root:
+            sys.stderr.write("Error: --projects-root is required for --multi-status\n")
+            return 1
+        from aipc.dashboard.multi_project import discover_and_aggregate_projects
+
+        snapshot = discover_and_aggregate_projects(
+            Path(args.projects_root),
+            verify_evidence=bool(args.verify_evidence),
+        )
+        print(json.dumps(snapshot.model_dump(mode="json"), indent=2))
+        return 0
 
     # 1. --providers report
     if args.providers:

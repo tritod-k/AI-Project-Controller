@@ -1445,3 +1445,89 @@ def test_admission_replay_accepts_later_authorized_consumption_within_original_c
     )
     assert ledger.load().milestone_worker_invocations_consumed == 3
     assert (queue.path.read_bytes(), ledger._path.read_bytes()) == before
+
+
+def test_reserve_and_begin_dispatch_uses_verified_plan_bytes_without_toctou_reread(
+    tmp_path, monkeypatch
+):
+    """Regression: reserve_and_begin_dispatch must not re-read approved_plan_path unverified."""
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy_trust = _recovery(root, queue, ledger, path)
+    queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy_trust
+    )
+    queue = PersistentTaskQueue(
+        queue.path,
+        repair_budget_path=ledger._path,
+        policy_trust_context=policy_trust,
+        milestone_trust_context=auth,
+    )
+
+    # Swap the plan file on disk *immediately after* _admit_authenticated_recovery_with_plan
+    # verifies the authenticated bytes. Before the TOCTOU fix, reserve_and_begin_dispatch
+    # re-read approved_plan_path unverified and would either accept forged actor/operation
+    # bindings or fail to use the authenticated bytes.
+    orig_admit = queue._admit_authenticated_recovery_with_plan
+    plan_path = auth.approved_plan_path
+    assert plan_path is not None
+
+    def _admit_then_tamper(*, ledger, authority, policy_trust_context):
+        task_rec, verified_plan = orig_admit(
+            ledger=ledger, authority=authority, policy_trust_context=policy_trust_context
+        )
+        tampered = json.loads(plan_path.read_bytes())
+        tampered["recovery_admission"]["dispatch_operation_id"] = "forged-op"
+        tampered["recovery_admission"]["dispatch_binding"] = {
+            "worker_id": "forged-worker",
+            "provider_id": "forged-provider",
+        }
+        _write(plan_path, tampered)
+        return task_rec, verified_plan
+
+    monkeypatch.setattr(queue, "_admit_authenticated_recovery_with_plan", _admit_then_tamper)
+
+    # A forged actor/operation must be rejected even though disk was tampered to match it.
+    with pytest.raises(ControllerError, match="Recovery dispatch differs from signed"):
+        queue.reserve_and_begin_dispatch(
+            "task",
+            ledger=ledger,
+            worker_id="forged-worker",
+            provider="forged-provider",
+            operation_id="forged-op",
+            candidate_sha="b" * 40,
+            route="VERIFICATION_FAILURE",
+            target_paths=("src/native.py",),
+        )
+
+
+def test_reserve_and_begin_dispatch_rejects_tampered_plan_before_admission(tmp_path):
+    """Tampering approved_plan_path before reserve_and_begin_dispatch fails closed on digest."""
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, policy_trust = _recovery(root, queue, ledger, path)
+    queue.admit_authenticated_recovery(
+        ledger=ledger, authority=auth, policy_trust_context=policy_trust
+    )
+    queue = PersistentTaskQueue(
+        queue.path,
+        repair_budget_path=ledger._path,
+        policy_trust_context=policy_trust,
+        milestone_trust_context=auth,
+    )
+    assert auth.approved_plan_path is not None
+    tampered = json.loads(auth.approved_plan_path.read_bytes())
+    tampered["recovery_admission"]["dispatch_operation_id"] = "forged-op"
+    _write(auth.approved_plan_path, tampered)
+
+    with pytest.raises((ControllerError, MilestoneAuthorizationError)):
+        queue.reserve_and_begin_dispatch(
+            "task",
+            ledger=ledger,
+            worker_id="worker",
+            provider="gemini-antigravity",
+            operation_id="forged-op",
+            candidate_sha="b" * 40,
+            route="VERIFICATION_FAILURE",
+            target_paths=("src/native.py",),
+        )
