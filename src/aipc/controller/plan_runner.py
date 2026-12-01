@@ -26,8 +26,7 @@ from typing import Any
 
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
-    qualify_antigravity_subscription_runtime,
-    qualify_codex_subscription_runtime,
+    qualify_all_subscription_runtimes,
 )
 from aipc.adapters.subscription_worker import (
     AntigravitySubscriptionWorkerAutomation,
@@ -109,19 +108,15 @@ def _parse_pytest_summary(log_text: str) -> TestSummary | None:
 def _build_role_registry(
     *,
     reviewer_provider: str,
+    reviewer_family: str,
+    reviewer_auth_mode: str,
     reviewer_model: str,
     binding_id: str,
 ) -> RoleBasedModelRegistry:
-    if reviewer_provider == "codex":
-        family = "openai_codex"
-        auth_mode = "codex_subscription"
-    else:
-        family = "google_antigravity"
-        auth_mode = "antigravity_subscription"
     obs = ProviderRuntimeObservation(
         provider_id=reviewer_provider,
-        provider_family=family,
-        auth_mode=auth_mode,
+        provider_family=reviewer_family,
+        auth_mode=reviewer_auth_mode,
         operating_profile="subscription_only",
         runtime_state="QUALIFIED",
         supported_models=(reviewer_model,),
@@ -135,11 +130,11 @@ def _build_role_registry(
             binding_id=binding_id,
             role="reviewer",
             provider_id=reviewer_provider,
-            provider_family=family,
+            provider_family=reviewer_family,
             model_id=reviewer_model,
             model_tier="review_strict",
             execution_mode="reviewer",
-            auth_mode=auth_mode,
+            auth_mode=reviewer_auth_mode,
             required_capabilities=("read_only_review",),
             priority=99,
             fallback_order=0,
@@ -272,22 +267,16 @@ def run_approved_plan_lifecycle(
     )
 
     # 3. Native Subscription Worker + C.6 Docker CISL inner verification & bounded correction
-    auth_mode = "codex_subscription" if worker_provider == "codex" else "antigravity_subscription"
     qual_report = qualification_report
+    suite_providers: dict[str, ProviderRuntimeQualificationReport] = {}
     if qual_report is None:
-        qual_report = (
-            qualify_codex_subscription_runtime(
-                operating_profile="subscription_only",
-                auth_mode=auth_mode,
-                allow_api_key_fallback=False,
-            )
-            if worker_provider == "codex"
-            else qualify_antigravity_subscription_runtime(
-                operating_profile="subscription_only",
-                auth_mode=auth_mode,
-                allow_api_key_fallback=False,
-            )
-        )
+        suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
+        suite_providers = dict(suite.providers)
+        qual_report = suite_providers.get(worker_provider)
+        if qual_report is None:
+            raise ControllerError(f"Unsupported or unqualified worker provider: {worker_provider}")
+    auth_mode = str(spec.get("worker_auth_mode") or qual_report.auth_mode)
+    worker_family = str(spec.get("worker_provider_family") or qual_report.provider_family)
 
     worker_evidence_dir = layout.receipt_dir / f"{task_id}-worker"
     worker_evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -461,16 +450,26 @@ def run_approved_plan_lifecycle(
         max_output_bytes=65536,
         allow_api_key_fallback=False,
     )
+    rev_report = suite_providers.get(reviewer_provider)
+    reviewer_family = str(
+        spec.get("reviewer_provider_family")
+        or (rev_report.provider_family if rev_report is not None else worker_family)
+    )
+    reviewer_auth_mode = str(
+        spec.get("reviewer_auth_mode")
+        or (rev_report.auth_mode if rev_report is not None else auth_mode)
+    )
     reviewer_gate = IndependentSubscriptionReviewerGate(
         config=gate_cfg,
         role_registry=_build_role_registry(
             reviewer_provider=reviewer_provider,
+            reviewer_family=reviewer_family,
+            reviewer_auth_mode=reviewer_auth_mode,
             reviewer_model=reviewer_model,
             binding_id=reviewer_binding_id,
         ),
         transport_factory=reviewer_transport_factory,
     )
-    worker_family = "openai_codex" if worker_provider == "codex" else "google_antigravity"
     gate_decision = reviewer_gate.evaluate(
         review_ctx,
         expected_candidate_sha=candidate_sha,
