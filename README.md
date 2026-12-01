@@ -1,302 +1,281 @@
-# AI Project Controller Blueprint
+# AIPC 2.0 — AI Project Controller
 
-This package contains the implementation blueprint v1.1 for a provider-neutral AI Project Controller.
+**Plan once. Let the controller execute. Review the result.**
 
-## Files
+[![CI](https://github.com/tritod-k/AI-Project-Controller/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/tritod-k/AI-Project-Controller/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.12%20%7C%203.13-3776AB)
+![Release](https://img.shields.io/badge/AIPC%202.0-Personal--use%20MVP-22863a)
 
-- `MASTER_PLAN.md` — detailed architecture and phased implementation roadmap
-- `AGENTS.md` — repository-level instructions for Codex/Claude/Gemini coding agents
-- `SKILL.md` — reusable development workflow for this project
+AIPC is a Python-based controller for AI-assisted software development. It turns an approved development task into a bounded workflow of implementation, testing, independent-session review, correction and reporting.
 
-## Recommended Placement
+Instead of asking an AI assistant to supervise every individual step, the owner approves a plan and lets the native Python orchestrator manage execution. AIPC is designed primarily for a single trusted local user, with separate project workspaces, subscription-backed AI runtimes and recoverable Git-backed development.
 
-Place all three files at the root of the new repository:
+**Developed by K.TRITOD.**
 
-```text
-your-project/
-├── MASTER_PLAN.md
-├── AGENTS.md
-├── SKILL.md
-└── ...
+[Quick start](#quick-start) · [Guide for AI supervisors](#guide-for-ai-supervisors) · [Self-hosting](#self-hosting) · [Full user guide](docs/USER_GUIDE_AIPC_2_0.md)
+
+## What AIPC does
+
+- Executes approved tasks through a native, blocking Python lifecycle.
+- Dispatches subscription-authenticated coding workers within an approved project scope.
+- Runs container-based verification and bounded correction loops (CISL).
+- Calls a fresh read-only AI reviewer; cross-provider review is preferred when qualified and available.
+- Tracks task state, invocation budgets, evidence and terminal outcomes.
+- Separates multiple project runtimes and provides read-only status inspection.
+- Supports Git checkpoints, recovery, evidence backup and isolated restore.
+- Supports self-hosting: a pinned controller can develop a separate AIPC candidate.
+
+AIPC is not a new AI model, a hosted coding service or a guarantee of unlimited AI usage. It coordinates existing AI runtimes using their available subscription capacity.
+
+## How it works
+
+```mermaid
+flowchart TD
+    H["Human Commander<br/>Goal, scope and budget"] --> S["AI Supervisor<br/>Analyze, prepare plan, launch"]
+    S --> A["Human approves plan"]
+    A --> Q["Native AIPC / Python<br/>Approved plan, Queue and Ledger"]
+    Q --> W["Subscription Worker<br/>Implement in candidate"]
+    W --> T["Docker / CISL<br/>Tests and verification"]
+    T -->|Tests fail; budget available| W
+    T -->|Verified| R["Fresh read-only AI Reviewer"]
+    T -->|Cannot proceed| B["Blocked / failed result"]
+    R -->|Actionable REVISE; budget available| W
+    R -->|PASS| C["Completed result"]
+    R -->|Unresolved blocker or exhausted budget| B
+    C --> E["State, evidence and report"]
+    B --> E
+    E --> S2["Supervisor reports to Commander"]
 ```
 
-Then give Codex the initial instruction found in Section 34 of `MASTER_PLAN.md`.
+| Role | Responsibility |
+| --- | --- |
+| Human Commander | Approve objectives, scope and budget; authorize consequential actions and final merges. |
+| AI Supervisor | Understand requirements, prepare an executable plan, launch AIPC and report results. |
+| Python Orchestrator | Own dispatch, verification, bounded correction, review and state transitions. |
+| Worker | Implement the assigned change in the authorized candidate workspace. |
+| Reviewer | Evaluate the candidate and evidence in a fresh, read-only session. |
 
-## Important
+The supervisor should not implement its own Worker/Reviewer scheduling loop. Native AIPC owns the execution lifecycle.
 
-The project intentionally builds the provider-neutral core and normalization boundary before adding real providers.
+## Quick start
 
+### 1. Requirements
 
-## v1.1 Additions
+- Git and Python 3.11+ (the accepted release CI tested Python 3.12 and 3.13).
+- Windows PowerShell for the examples below; adapt paths for your environment.
+- Docker with a suitable verification image and any project-specific dependencies.
+- A supported, authenticated subscription CLI. The v1.4 live demonstrations used Google Antigravity CLI (agy) and Gemini 4 Hydrogen Medium for both Worker and Reviewer.
+- An AI supervisor with local filesystem and terminal access, or an operator able to prepare and approve plans manually.
 
-Version 1.1 adds:
+Provider and model availability can change. Check the actual runtime before spending invocations. Do not use separately billed API-key fallback in the personal-use subscription workflow.
 
-- Git-backed Version Manager
-- pre-phase, attempt, and stable checkpoints
-- safe rollback rules
-- Git worktree/branch-oriented isolation guidance
-- Recovery Manager
-- crash/network/provider/quota recovery
-- resume after machine restart
-- heartbeat/liveness model
-- provider fallback hooks
-- protection against overwriting unknown human edits
+### 2. Install the engine
 
-
-## v1.2 Additions
-
-Version 1.2 adds:
-
-- `CURRENT_STATE.md` as a standard human/agent handoff and resume summary
-- mandatory state updates after meaningful work/phase attempts
-- explicit separation between worker completion and Phase Gate PASS
-- Git attempt commits for resumable work across Codex sessions
-- commit hash/message included in Phase Completion Reports
-- stable PASS checkpoint/tag only after external reviewer/controller approval
-- a manual-bootstrap handoff flow for sending phase results to ChatGPT for review
-
-## Phase 00 Bootstrap
-
-Phase 00 established the Python package foundation. Use Python 3.11+
-and a project-local environment:
+For a new installation, keep the controller separate from target project source. This example uses a local folder under your home directory; existing installations should reuse their established paths.
 
 ```powershell
-py -3.13 -m venv .venv
-.venv\Scripts\python.exe -m pip install -e '.[dev]'
-.venv\Scripts\python.exe -m aipc --help
-.venv\Scripts\pytest.exe
-.venv\Scripts\python.exe -m ruff check .
-.venv\Scripts\python.exe -m ruff format --check .
+$workspace = Join-Path $HOME 'AIPC_Workspace'
+$stable = Join-Path $workspace 'stable_c'
+$projects = Join-Path $workspace 'projects'
+
+New-Item -ItemType Directory -Force $workspace | Out-Null
+git clone https://github.com/tritod-k/AI-Project-Controller.git $stable
+Set-Location $stable
+
+# Pin the accepted AIPC 2.0 engine (2026-12-01).
+git switch --detach cb11fae47eab4a360a5d648b1fbc197d9cff4019
+
+python -m venv .venv
+$py = Join-Path $stable '.venv\Scripts\python.exe'
+& $py -m pip install -e '.[dev]'
+
+$env:PYTHONDONTWRITEBYTECODE = '1'
+& $py -B -m tools.sanitized_exec $py -B -m aipc --help
 ```
 
-The installed `aipc` command also displays help. Operational commands, canonical
-models and provider integrations were deferred by the bootstrap.
+For an existing Stable installation, do not clone over it or upgrade it during an active run. Use the guarded promotion procedure in the [full user guide](docs/USER_GUIDE_AIPC_2_0.md#10-stable-promotion-after-human-commander-approval).
 
-See [operations](docs/OPERATIONS.md), [bootstrap architecture](docs/ARCHITECTURE.md)
-and [current state](CURRENT_STATE.md) for setup and review handoff.
+### 3. Check the runtime
 
-## Phase 01 Canonical Contracts
+```powershell
+docker images
+agy models
 
-Phase 01 adds provider-independent TaskRequest, AgentResult, ReviewResult and
-ApprovalRequest models with explicit schema version 1.0, validation and JSON round trips.
-Install/update the same project environment with `pip install -e '.[dev]'`.
-Check generated schemas with `python -m aipc.domain.schemas --check`.
+& $py -B -m tools.sanitized_exec $py -B -m aipc --providers --container-image aipc-cisl-verify:py313-v1
+```
 
-See [canonical contracts](docs/CANONICAL_MODELS.md) and
-[future adapter boundaries](docs/PROVIDER_ADAPTER_GUIDE.md). Provider integrations,
-normalization, reviewers and orchestration remain deferred.
+The release workflow expects a qualified container image, such as aipc-cisl-verify:py313-v1. The repository includes a [basic Python verification Dockerfile](docker/Dockerfile.verify). Prepare the appropriate image for the target project and confirm readiness before execution. See the [Antigravity integration guide](docs/ANTIGRAVITY_CLI_INTEGRATION_GUIDE.md) for runtime setup.
 
-## Phase 02 Project Definition and State
+### 4. Register a project
 
-Phase 02 adds PROJECT.yaml loading, phase dependency validation, explicit project
-state transitions, retry bookkeeping and atomic JSON persistence. A harmless example
-definition lives in `projects/example_project/PROJECT.yaml`. Check its generated
-contracts with `python -m aipc.project.schemas --check`.
+Choose an existing, separate Git candidate repository. The path below is an example; it must point to your actual target checkout, not the running engine.
 
-See [project/state contracts](docs/PROJECT_STATE.md). The CLI stays help-only;
-no agent integration or controller loop is implemented.
+```powershell
+$projectId = 'my-project'
+$candidate = Join-Path $HOME 'Code\my-project'
+$project = Join-Path $projects $projectId
 
-## Phase 03 Agent Adapter and Mock
+& $py -B -m tools.sanitized_exec $py -B -m aipc.project.scaffolding init @(
+    '--projects-root', $projects,
+    '--project-id', $projectId,
+    '--candidate-root', $candidate,
+    '--stable-root', $stable
+)
 
-The provider-neutral adapter interface, capabilities, run/raw envelopes and registry
-are implemented with a deterministic mock. The mock simulates success, task failure,
-timeout, approval and malformed output without real tools or provider communication.
-Raw results pass through Phase 04 normalization; the CLI remains help-only. See
-[adapter contracts](docs/AGENT_ADAPTERS.md). Run shared checks with
-`pytest tests/contract/test_agent_adapters.py`.
+# Customize the generated project definition and review governance first.
+& $py -B -m tools.sanitized_exec $py -B -m aipc.project.scaffolding validate-templates @(
+    '--project', (Join-Path $project 'PROJECT.yaml'),
+    '--governance', (Join-Path $project 'review_governance.yaml')
+)
+```
 
-## Phase 04 Normalization
+### 5. Prepare and approve a task
 
-The shared normalizer Protocol/context and canonical validator support explicit
-mock status mapping. Malformed input and pending approval fail explicitly; terminal
-outputs are validated AgentResult objects. Raw diagnostics remain external references.
-Five different test-only raw formats demonstrate canonical equivalence. See
-[normalization contracts](docs/NORMALIZATION.md). No real providers or controller
-loop are introduced.
+Have the supervisor inspect the target repository and propose a small, testable task with a clear objective, allowed paths, acceptance criteria, validation commands and invocation limits.
 
-## Phase 05 Prompt Engine
+After human approval, prepare the immutable plan snapshot, HMAC-authenticated authorization, policy trust context, admitted Queue contract, Ledger and execution_spec.json using the existing native APIs. Keep the operator signing key outside both source and runtime repositories.
 
-The deterministic PromptEngine renders phase and repair instructions from typed
-project/state/review contracts. Caller-supplied context adds scope, files, checks and
-checkpoint/attempt information without schema changes. Both paths preserve the
-completion report and mandatory stop condition. No agent or command is executed.
-See [prompt contracts and examples](docs/PROMPT_ENGINE.md).
+This preparation is required: project registration alone does not create a runnable approved plan. The execution command consumes an already prepared specification; it does not generate or sign one.
 
-## Phase 06 Evidence Collector
+See [plan preparation in the user guide](docs/USER_GUIDE_AIPC_2_0.md#4-plan-preparation--hmac-authenticated-approval), the [native runner](src/aipc/controller/plan_runner.py) and the [deterministic integration fixture](tests/integration/test_run_approved_plan_cli.py) for the actual input structure. The fixture uses fake providers for testing; it is not a production signing or dispatch script.
 
-The observational EvidenceCollector consumes revalidated canonical task/result records
-and an authorized workspace. It stores read-only Git evidence, declared command/test
-data, parsed logs and safely copied artifacts in a hashed attempt manifest. Missing
-evidence stays visible; existing attempts are never overwritten. It executes no worker
-commands and makes no phase verdict. See [evidence contracts](docs/EVIDENCE_COLLECTOR.md).
+### 6. Run the approved task
 
-## Phase 07 Version & Checkpoint Manager
+Once the supervisor and operator have prepared the authorized execution specification:
 
-The provider-neutral VersionManager stores immutable pre-phase, attempt and explicitly
-approved stable checkpoints. It validates Git/metadata identity and ancestry, refuses
-unknown edits, and creates isolated attempt/restore worktrees without resetting the
-active checkout. Metadata survives reload using existing atomic JSON storage.
-See [version and checkpoint contracts](docs/VERSION_MANAGER.md). The CLI remains
-help-only; Phase 08 adds explicit recovery preparation below. Later orchestration is deferred.
+```powershell
+$spec = Join-Path $project 'runtime\plans\approved\plan-v0001\execution_spec.json'
+& $py -B -m tools.sanitized_exec $py -B -m aipc --run-approved-plan $spec
+```
 
-## Phase 08 Recovery Manager
+This is the recommended native entrypoint for the approved Worker → verification → fresh AI Reviewer workflow. It blocks until the task returns a result. A non-zero exit or a blocked result requires inspection, not blind re-dispatch.
 
-RecoveryManager separates read-only diagnosis from explicitly journaled recovery execution.
-It validates persistent project/attempt/checkpoint/worktree facts, preserves known partial
-work, reports provider waits, refuses ambiguous edits/ownership, and prepares isolated
-restores through VersionManager. Durable publication intents permit narrowly proven
-metadata reconciliation; stale locks require dead-owner evidence and remain audited.
-No provider, Reviewer or Phase Gate is executed. See [recovery contracts](docs/RECOVERY_MANAGER.md).
+Do not confuse it with the older --run-phase path, which uses the deterministic reviewer rather than the full subscription-backed review lifecycle.
 
-## Phase 09 Reviewer + Phase Gate
+### 7. Inspect results
 
-The provider-neutral reference Reviewer evaluates explicit objective criteria against
-validated canonical results and Phase 06 evidence. A separate read-only Phase Gate
-binds structured reviews to the exact Phase 07 attempt and returns logical PASS,
-repair or resolution actions. It does not execute those actions. Arbitrary semantic
-criteria remain UNVERIFIED; no LLM reviewer, provider call or Controller loop is
-included. See [review and gate contracts](docs/REVIEW_GATE.md).
+```powershell
+& $py -B -m tools.sanitized_exec $py -B -m aipc --multi-status --projects-root $projects
+```
 
-## Phase 10 Controller Orchestration Loop
+Add --verify-evidence when evidence hashes need checking. Inspect CURRENT_STATUS.md, canonical Queue/Ledger and audit receipts for the exact task outcome. Do not treat a successful Worker exit as final acceptance.
 
-The library-level Controller composes the existing components for one explicitly
-authorized phase, using isolated attempt worktrees, canonical results, actual
-evidence, bound reviews and Gate authorizations. Stable publication precedes state
-completion; bounded repair retains previous work. Typed outcomes distinguish
-approval/provider/human waits and infrastructure failures. Durable stage journals
-support guarded restart without guessing external side effects or auto-running
-the next phase. See [Controller contracts](docs/CONTROLLER.md). The CLI remains
-help-only; real providers and LLM review remain deferred.
+## Guide for AI supervisors
 
-## Phase 11 Approval Router
+Codex, Antigravity or another local coding assistant can act as the outer supervisor. Start the session in the operator's Workspace, not in a mutable AIPC engine checkout.
 
-The provider-neutral ApprovalRouter revalidates canonical requests, classifies
-structured risk and applies explicit scoped policy. LOW alone grants no permission;
-deny and human rules precede automatic rules. Atomic audits bind exact action/run
-identity without retaining command text. Optional Controller integration records
-response intents/acknowledgements, resumes the same Mock run and stops on ambiguous
-effects. Approval never grants phase PASS or extra tool authority. See
-[approval policy and lifecycle](docs/APPROVAL_POLICY.md). Real providers remain Phase 12.
+Use the following starter prompt (replace the project ID and objective):
 
-## Phase 12 First Real Provider: Codex Adapter
+```text
+Act as the AIPC 2.0 Outer Supervisor.
 
-The optional pinned official Python SDK integration adds an exact-workspace Codex
-worker and provider-specific normalizer. Raw events stop at the canonical boundary;
-existing core modules and schemas are unchanged. Default sandbox/network/tool policy
-is conservative, native approvals are denied, and approval_events is false because
-no safe AIPC bridge is exposed. Durable thread/turn binding supports guarded resume
-and confirmed cancellation without replacement dispatch. The CLI remains help-only.
-Install the optional extra with `pip install -e '.[dev,codex]'`; ordinary tests remain
-offline. See [Codex setup, safety and lifecycle](docs/CODEX_ADAPTER.md) and
-[Phase 12 evidence](docs/PHASE_12_EVIDENCE.md). Independent LLM review remains Phase 13.
+Read the README, full user guide, applicable AGENTS.md / GEMINI.md,
+and the target project's current state. Use the installed, pinned Stable
+engine and the current Workspace policies.
 
-## Phase 13 Independent LLM Reviewer
+Target project: <project-id>
+Objective: <describe the requested change>
 
-The independent reviewer combines bounded semantic evidence judgment with existing
-objective checks and emits the unchanged canonical ReviewResult. Its optional
-official OpenAI Responses transport has no tools, worker session or hidden context.
-Audit records bind exact attempt/input hashes and guard ambiguous paid-call resume;
-the existing Gate retains authorization authority. Install with
-`pip install -e '.[dev,reviewer]'`; model/authentication are explicit and live smoke
-is opt-in. No fallback, consensus or Phase 14 provider is implemented. See
-[reviewer boundaries and restart limits](docs/INDEPENDENT_LLM_REVIEWER.md).
+Inspect the repository and prepare a bounded plan with allowed paths,
+acceptance criteria, test commands and Worker/Reviewer budgets.
+Ask me to approve the overall plan once.
 
-## Phase 14 Claude Adapter
+After approval, prepare the required native authenticated intake and
+execution specification. Verify provider, Docker and workspace readiness,
+then execute the approved task using AIPC --run-approved-plan.
 
-The optional Claude SDK transport, exact session journal, raw projection and normalizer
-use existing provider-neutral interfaces. Install `pip install -e '.[dev,claude]'`.
-Offline same-session approval tests exercise the existing Router/Controller boundary.
-The official transport currently advertises approval_events=false and denies tools
-until supported-runtime interception is verified. Native Windows lacks the required
-sandbox; live Claude execution is blocked without downgrading isolation. See
-[Claude setup, permissions and readiness limits](docs/CLAUDE_ADAPTER.md).
+Let Python own Worker, verification, correction, review and state transitions.
+Prefer a qualified cross-provider Reviewer if available; otherwise use
+a fresh read-only same-provider session when policy permits.
 
-## Phase 15 Gemini Adapter
+Do not write target code yourself, invent approval, manually mark PASS,
+reset counters, launch duplicate tasks or create a shadow orchestrator.
+Keep secrets out of children, logs and Git.
 
-The optional provider-local Gemini adapter adds exact session/turn journals,
-bounded ACP JSON-RPC and canonical normalization. Offline lifecycle and wire tests
-require no Node/Gemini runtime. The default transport cannot launch Gemini until
-effective policy/sandbox and real denial behavior are qualified; all production
-tool/approval capabilities remain false. This host lacks Gemini CLI/authentication.
-No routing/fallback is added. See [Gemini boundary and readiness](docs/GEMINI_ADAPTER.md).
+Return one concise report with the actual result, changed files, tests,
+review verdict, provider invocation usage, evidence and Git handoff.
+Stop for a real unresolved blocker or scope expansion.
+Do not automatically merge or deploy.
+```
 
-## Phase 16 Agent Router + Fallback
+Use the existing signing and intake mechanisms. Do not ask the operator to share a signing secret in chat. A supervisor without local tools can help prepare a plan, but cannot execute local AIPC commands by merely reading this repository.
 
-The deterministic Router filters existing Registry agents by required static support,
-proven capability status and runtime readiness before configured priority/preferences.
-Optional Controller integration journals exact assignments and bounded fallback only
-after terminal no-effect start failure and Recovery clearance. Approval denial,
-cancellation, review failure and ambiguous effects never switch providers. Claude and
-Gemini production coding capabilities remain blocked. See
-[routing, policy and restart contracts](docs/AGENT_ROUTER.md).
+## Workspace layout
 
-## Phase 17 Multi-Reviewer / Consensus
+```text
+AIPC_Workspace/
+  stable_c/                   # Pinned controller and its virtual environment
+  projects/
+    my-project/
+      PROJECT.yaml
+      review_governance.yaml
+      CURRENT_STATUS.md
+      runtime/
+        plans/                # Proposals and immutable approved plans
+        state/                # ProjectState, Queue and Ledger
+        audit/                # Approvals, receipts and evidence
 
-Multi-Reviewer Consensus enables multi-model and multi-evaluator review orchestration
-under four configurable modes (single, primary_with_veto, all_required, majority).
-Reviewer isolation and worker self-review prohibition fail closed. Infrastructure errors
-and context blockers take strict precedence over majority votes. Aggregated reviews satisfy
-canonical ReviewResult contracts and Phase Gate criteria evaluation without schema changes.
-See [consensus review contracts](docs/CONSENSUS_REVIEW.md).
+Code/
+  my-project/                 # Separate candidate Git repository
+```
 
-## Phase 18 Cost, Usage, and Performance Tracking
+These are example locations; actual workspace configuration is authoritative. Keep the operator key elsewhere. Back up source and eligible private evidence separately, and publish consistent runtime snapshots only after the appropriate lock/quiescence checks. Never publish credentials or private project data to this public source repository.
 
-Phase 18 introduces provider-neutral observability (`src/aipc/observability`) for tracking
-token usage (input, output, cached), wall time, agent turns, tool calls, and model costs.
-Telemetry extraction occurs exclusively within provider adapters (`aipc/adapters/<provider>/telemetry.py`),
-preserving strict provider-neutrality in core logic. Telemetry never fabricates missing metrics;
-unreported values remain strictly `None`. Durable atomic persistence via `MetricsStore` writes
-to `{project_id}.metrics.json` with idempotent replay matching and in-place gate finalization.
-`AgentStatistics` exposes read-only historical metrics with an explicit `sufficient_historical_data`
-boundary (default 10 runs) ensuring `AgentRouter` remains purely deterministic and static.
-See [cost and usage tracking contracts](docs/COST_AND_USAGE_TRACKING.md).
+## Self-hosting
 
-## Phase 19 Dashboard/API
+AIPC can manage development of its own next version without modifying the controller that is currently executing.
 
-Phase 19 adds a provider-neutral, real-time HTTP Dashboard and REST API (`src/aipc/dashboard`)
-for observing project status, phase progression, active worker and reviewer states, approval
-queues, test execution status, event timelines, retry counts, cost/usage summaries, structured
-logs, and historical phase outcomes. Built strictly with the Python standard library
-(`http.server`, `urllib.parse`, `html`, `json`) with zero new runtime dependencies. The dashboard
-is strictly read-only: all non-`GET` requests are rejected with `405 Method Not Allowed`, and
-orchestration business logic is completely isolated. Automatic secret redaction (`[REDACTED]`)
-and strict HTML escaping ensure diagnostic safety without credential leaks or XSS vulnerabilities.
-See [Dashboard & REST API contracts](docs/DASHBOARD_API.md).
+```mermaid
+flowchart LR
+    S["Pinned Stable AIPC"] --> W["Native Worker / Tests / Reviewer"]
+    W --> C["Separate AIPC Candidate"]
+    C --> P["Verified candidate + PR"]
+    P --> H["Human approval"]
+    H --> N["Guarded Stable promotion"]
+```
 
-## Phase 20 MCP / Shared Tool Layer
+If the controlling engine itself is defective, explicitly authorized direct maintenance may repair it. Return ordinary execution to native AIPC once functional. Never overwrite an active Stable engine or auto-promote a candidate.
 
-Phase 20 introduces a provider-neutral Model Context Protocol (MCP) and Shared Tool Layer (`src/aipc/mcp`)
-for exposing vetted tools to compatible worker agents. Implemented with zero new runtime dependencies
-using Python standard library and canonical contracts. Enforces least-privilege security boundaries:
-sensitive, live-production, and high/critical-risk tools can never be enabled by default. Live financial
-or production actions (such as `mt5.live_order`) strictly require verified human approval (`human_approved=True`
-and valid `approval_id`). Workspace path containment ensures tools cannot traverse outside authorized workspaces
-or read `.git` / `.env` files. Outputs are automatically scrubbed via `redact_secrets()`, and all calls
-are immutably logged to an audit trail. See [MCP Tool Layer contracts](docs/MCP_TOOL_LAYER.md).
+## Verification and release status
 
-## Phase 21 Production Hardening
+**AIPC 2.0 Personal-use MVP — Milestone D closed under baseline v1.4 (2026-12-01).**
 
-Phase 21 hardens the controller for production operation with enterprise resilience, concurrency,
-and recovery controls (`src/aipc/hardening`). Concurrency protection is provided by owner-aware,
-directory-based file locks with PID, hostname, owner release tokens, and TTL staleness breaking.
-Deterministic append-only event journals and replay engines provide idempotent duplicate suppression,
-ordering regression detection, and completed-once phase guarantees. Pre-phase state backups compute
-cryptographic SHA-256 digests, and `ForcedTerminationRecoveryCoordinator` recovers project state from
-forced process crashes during worker execution, normalization, review, approval wait, and state write
-without data corruption. Schema migration manages version transformations while blocking downgrades,
-automatic log redaction scrubs secrets from log messages and context fields, and deep secret scanning
-blocks credential leakage. Production CI validates builds across Python versions.
-See [Production Hardening documentation](docs/PRODUCTION_HARDENING.md).
+| Evidence | Result |
+| --- | --- |
+| Release PR | [#11 merged](https://github.com/tritod-k/AI-Project-Controller/pull/11) |
+| Accepted Stable engine | [cb11fae](https://github.com/tritod-k/AI-Project-Controller/commit/cb11fae47eab4a360a5d648b1fbc197d9cff4019) |
+| Post-merge CI | [Python 3.12 / 3.13 PASS](https://github.com/tritod-k/AI-Project-Controller/actions/runs/46632891845) |
+| Live component demonstrations | Two external projects and one isolated self-hosting task; Gemini Workers and fresh Gemini Reviewers |
+| Final native runner | Deterministic integration and CI coverage, including bounded review correction and failure handling |
+| Workspace | Consistent demonstration state and isolated backup/restore reported verified |
 
-## Phase 22 Plugin / Super-App Extension Model
+### Current limitations
 
-Phase 22 implements the final roadmap phase: a predictable, provider-neutral Plugin and Super-App
-Extension Model (`src/aipc/plugins`). Adding a 3rd-party or future AI provider requires primarily a
-self-contained `ProviderPluginPackage` comprising adapter, normalizer, capability declarations,
-`ProviderPluginManifest` with configuration schema, optional telemetry extractors, and optional
-custom MCP tools. `verify_provider_plugin` enforces protocol conformance, async coroutine lifecycle
-methods, manifest identity alignment, and probe normalization. `PluginRegistry` supplies composition
-bridges into `AgentRegistry`, `AgentRouter` qualifications, `MetricsTracker`, and `SharedToolRegistry`.
-Registering or operating plugins requires zero edits to core orchestration (`phase_manager.py`,
-`phase_gate.py`, `state_manager.py`) or the canonical domain schemas.
-See [Plugin Extension Model documentation](docs/PLUGIN_EXTENSION_MODEL.md).
+- The three live demonstrations predate the final native runner integration; the final runner was verified with deterministic tests and CI, not a repeat live provider run at the final SHA.
+- Codex was not the Reviewer in the v1.4 live demonstrations. Other provider/model combinations require runtime qualification; provider-neutral interfaces do not imply every combination is live-verified.
+- Multi-project separation is demonstrated; concurrent multi-project execution is not required for this personal-use acceptance.
+- Reported invocation counts are distinct from provider-billed tokens or remaining subscription quota. Unavailable usage data must remain unknown.
+- The release is for trusted single-user operation, not hostile multi-tenant or enterprise production security. Historical strict v1.2/v1.3 acceptance remains deferred.
+- A task can still fail or wait for a provider; preserve its state and evidence and inspect recovery rather than resetting counters.
+
+The project designation AIPC 2.0 refers to the accepted engineering release, not a claim that Python package metadata or a distributable package has been versioned as 2.0.
+
+## Documentation
+
+| Document | Start here for |
+| --- | --- |
+| [Practical user guide](docs/USER_GUIDE_AIPC_2_0.md) | Installation, approval, execution, recovery, self-hosting and promotion |
+| [Current state](CURRENT_STATE.md) | Release and engineering handoff |
+| [Milestone D v1.4 acceptance checklist](docs/MILESTONE_D_V1_4_ACCEPTANCE_CHECKLIST.md) | Release criteria and demonstration evidence |
+| [Architecture](docs/ARCHITECTURE.md) / [Controller](docs/CONTROLLER.md) | Core design and contracts |
+| [Dashboard and REST API](docs/DASHBOARD_API.md) | Read-only monitoring interfaces |
+| [Recovery Manager](docs/RECOVERY_MANAGER.md) / [Evidence Collector](docs/EVIDENCE_COLLECTOR.md) | Failure diagnosis, checkpoints and evidence |
+| [Cost and usage tracking](docs/COST_AND_USAGE_TRACKING.md) | Observability and available usage metrics |
+| [AGENTS.md](AGENTS.md) / [SKILL.md](SKILL.md) | Repository development instructions |
+| [Master Plan](MASTER_PLAN.md) | Historical roadmap and design background |
+
+The older phase documents describe the architecture as it evolved. For current operation, begin with this README and the AIPC 2.0 user guide, then inspect the actual installed engine and applicable Workspace governance.
+
+---
+
+AIPC 2.0 · Developed by K.TRITOD
