@@ -1,0 +1,424 @@
+"""Deterministic integration tests for native `aipc --run-approved-plan` lifecycle."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+import yaml
+
+from aipc.adapters.subscription_qualification import (
+    ProviderRuntimeQualificationReport,
+    SandboxConstraintSummary,
+    SurfaceCapabilitySummary,
+)
+from aipc.adapters.subscription_worker import (
+    ContainerSnapshotVerificationReceipt,
+    WorkerInvocationResponse,
+)
+from aipc.cli import main as cli_main
+from aipc.controller.errors import ControllerError
+from aipc.controller.milestone_authorization import (
+    ApprovedMilestoneScope,
+    ControllerMilestoneAuthorizationRecord,
+    MilestoneAuthorizationError,
+    MilestoneAuthorizationTrustContext,
+    sign_approval_record_hmac,
+)
+from aipc.controller.plan_runner import run_approved_plan_lifecycle
+from aipc.controller.repair_budget import DurableRepairBudgetLedger
+from aipc.controller.task_queue import ApprovedTaskContract, PersistentTaskQueue
+from aipc.domain.models import TestSummary as DomainTestSummary
+from aipc.project.scaffolding import initialize_project_runtime, snapshot_approved_plan
+from aipc.review.governance_policy import (
+    PolicyTrustContext,
+    default_review_governance_policy,
+    load_review_governance_policy,
+)
+from aipc.review.llm.models import LLMReviewRawResult
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_SYSTEM=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+    )
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=env).strip()
+
+
+def _write_lf(path: Path, text: str) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = text.replace("\r\n", "\n").encode("utf-8")
+    path.write_bytes(raw)
+    return raw
+
+
+def _make_fake_qual_report() -> ProviderRuntimeQualificationReport:
+    return ProviderRuntimeQualificationReport(
+        provider_id="gemini-antigravity",
+        provider_family="google_antigravity",
+        operating_profile="subscription_only",
+        auth_mode="antigravity_subscription",
+        eligibility_state="QUALIFIED",
+        available=True,
+        cli_executable="agy",
+        runtime_version="1.5.20",
+        sdk_version=None,
+        subscription_auth_present=True,
+        supported_model_ids=("gemini-4-hydrogen-medium",),
+        unverified_or_unavailable_model_ids=(),
+        account_independent_metadata={"secret_read_performed": False, "sanitized_child_env": True},
+        surfaces=SurfaceCapabilitySummary(
+            desktop_ui_present=False,
+            desktop_ui_callable_headlessly=False,
+            cli_headless_present=True,
+            sdk_present=False,
+            headless_worker_supported=True,
+            headless_reviewer_supported=True,
+            headless_planner_supported=True,
+        ),
+        sandbox_constraints=SandboxConstraintSummary(
+            os_kernel_sandbox_verified=False,
+            workspace_isolation_mode="filesystem_only_deny_rules",
+            allowed_modes=("plan", "accept-edits"),
+            shell_execution="BLOCKED",
+            git_execution="BLOCKED",
+            network_access="BLOCKED",
+            verification_isolation_default="blocked",
+        ),
+        capability_evidence={
+            "filesystem_read": "AVAILABLE",
+            "filesystem_write": "AVAILABLE",
+            "streaming_json": "AVAILABLE",
+            "readonly_plan_mode": "AVAILABLE",
+            "shell": "BLOCKED",
+            "git": "BLOCKED",
+            "network": "BLOCKED",
+        },
+        role_eligibility={
+            "planner": "QUALIFIED",
+            "worker": "QUALIFIED",
+            "reviewer": "QUALIFIED",
+        },
+        model_eligibility={"gemini-4-hydrogen-medium": "QUALIFIED"},
+        reasons=("Deterministic offline test qualification",),
+    )
+
+
+def _setup_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@local")
+    _write_lf(repo / "src" / "app.py", "def add(a: int, b: int) -> int:\n    return a + b\n")
+    _write_lf(
+        repo / "tests" / "test_app.py",
+        "from src.app import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    stable_root = tmp_path / "stable_engine"
+    stable_root.mkdir()
+    projects_root = tmp_path / "workspace" / "projects"
+    projects_root.mkdir(parents=True)
+    hmac_key_path = tmp_path / "operator" / "hmac.key"
+    hmac_key_path.parent.mkdir(parents=True)
+    hmac_key_path.write_bytes(secrets.token_bytes(32))
+
+    project_id = "demo-native"
+    task_id = "task-native-01"
+    approval_id = "grant-native-01"
+    in_scope = ("src/app.py", "tests/test_app.py")
+
+    layout = initialize_project_runtime(
+        projects_root=projects_root,
+        project_id=project_id,
+        candidate_root=repo,
+        stable_root=stable_root,
+    )
+    proj_dir = layout.project_root
+    proj_yaml = {
+        "schema_version": "1.0",
+        "project": {"id": project_id, "name": "Demo Native", "workspace": str(repo)},
+        "controller": {"max_phase_retries": 2, "stop_on_blocked": True},
+        "agents": {"planner": "p", "worker": "aipc-implementation-worker", "reviewer": "r"},
+        "phases": [
+            {
+                "id": "phase-01",
+                "name": "Add multiply",
+                "objective": "Add multiply(a, b) to src/app.py and test it.",
+                "depends_on": [],
+                "acceptance_criteria": [
+                    {"id": "ac-01", "statement": "Tests pass", "required": True}
+                ],
+            }
+        ],
+    }
+    _write_lf(proj_dir / "PROJECT.yaml", yaml.safe_dump(proj_yaml, sort_keys=False))
+
+    gov = default_review_governance_policy(owner="K.TRITOD").model_dump(mode="json")
+    gov_bytes = _write_lf(proj_dir / "review_governance.yaml", yaml.safe_dump(gov, sort_keys=False))
+    gov_sha = hashlib.sha256(gov_bytes).hexdigest()
+
+    plan_payload = {
+        "governance_version": "1.4",
+        "project_id": project_id,
+        "milestone_id": "milestone-d",
+        "phase_id": "d03",
+        "task_id": task_id,
+        "title": "Add multiply helper",
+        "objective": "Add multiply(a, b) to src/app.py and test it.",
+        "base_commit_sha": base_sha,
+        "in_scope": list(in_scope),
+        "validation_commands": ["python3 -m pytest -q"],
+    }
+    proposal = layout.runtime_root / "plans" / "proposals" / "plan.json"
+    _write_lf(proposal, json.dumps(plan_payload, indent=2) + "\n")
+    snap = snapshot_approved_plan(
+        layout.runtime_root,
+        plan_version="plan-v0001",
+        source_plan_path=proposal,
+        approved_by="K.TRITOD",
+        project_id=project_id,
+        milestone_id="milestone-d",
+    )
+    approved_plan = Path(snap.master_plan_path)
+    plan_sha = hashlib.sha256(approved_plan.read_bytes()).hexdigest()
+
+    now = datetime.now(UTC)
+    approvals_dir = layout.audit_dir / "approvals"
+    approvals_dir.mkdir(parents=True, exist_ok=True)
+    record_path = approvals_dir / f"{approval_id}.signed.json"
+    raw_rec = ControllerMilestoneAuthorizationRecord(
+        record_id="auth-native-01",
+        approval_id=approval_id,
+        project_id=project_id,
+        milestone_id="milestone-d",
+        commander_id="K.TRITOD",
+        decision="APPROVED",
+        approved_scope=ApprovedMilestoneScope(
+            workstreams=("d01", "d02", "d03"),
+            allowed_path_prefixes=in_scope,
+            baseline_commit_sha=base_sha,
+            task_ids=(task_id,),
+            plan_sha256=plan_sha,
+        ),
+        approval_digest=plan_sha,
+        issued_at=now,
+        expires_at=now + timedelta(days=7),
+    ).model_dump(mode="json")
+    raw_rec["revision"] = 1
+    raw_rec["budget_limits"] = {
+        "initial_worker_invocations": 1,
+        "cisl_corrections": 1,
+        "independent_task_reviews": 3,
+        "automatic_outer_repairs": 1,
+        "aggregate_worker_invocations": 2,
+    }
+    signed = sign_approval_record_hmac(
+        raw_rec, hmac_key_path, forbidden_roots=(repo.resolve(), stable_root.resolve())
+    )
+    rec_bytes = _write_lf(record_path, json.dumps(signed, indent=2, sort_keys=True) + "\n")
+    rec_sha = hashlib.sha256(rec_bytes).hexdigest()
+    _write_lf(Path(f"{record_path}.sha256"), f"{rec_sha}  {record_path.name}\n")
+
+    auth_ctx = MilestoneAuthorizationTrustContext(
+        record_path=record_path.resolve(),
+        expected_record_sha256=rec_sha,
+        expected_approval_digest=plan_sha,
+        expected_project_id=project_id,
+        expected_milestone_id="milestone-d",
+        expected_commander_id="K.TRITOD",
+        expected_approval_id=approval_id,
+        expected_revision=1,
+        trusted_external_root=proj_dir.resolve(),
+        excluded_roots=(repo.resolve(), stable_root.resolve()),
+        hmac_key_path=hmac_key_path.resolve(),
+        approved_plan_path=approved_plan.resolve(),
+        required_phase_id="d03",
+        required_in_scope_paths=in_scope,
+    )
+    policy_ctx = PolicyTrustContext(
+        policy_path=(proj_dir / "review_governance.yaml").resolve(),
+        expected_sha256=gov_sha,
+        trusted_external_root=proj_dir.resolve(),
+        excluded_roots=(repo.resolve(), stable_root.resolve()),
+        approval_path=record_path.resolve(),
+        expected_approval_id=approval_id,
+        expected_owner="K.TRITOD",
+        expected_project_id=project_id,
+        expected_milestone_id="milestone-d",
+        milestone_trust_context=auth_ctx,
+    )
+    loaded_policy = load_review_governance_policy(policy_ctx)
+    ledger = DurableRepairBudgetLedger(layout.budget_ledger_path)
+    ledger.initialize(
+        loaded_policy=loaded_policy,
+        registered_roots=[task_id],
+        trusted_external_root=proj_dir.resolve(),
+        excluded_roots=(repo.resolve(), stable_root.resolve()),
+    )
+    queue = PersistentTaskQueue(
+        layout.queue_path,
+        repair_budget_path=layout.budget_ledger_path,
+        policy_trust_context=policy_ctx,
+        milestone_trust_context=auth_ctx,
+    )
+    queue.initialize(
+        project_id=project_id,
+        milestone_id="milestone-d",
+        contracts=(
+            ApprovedTaskContract(
+                task_id=task_id,
+                phase_id="d03",
+                milestone_id="milestone-d",
+                title="Add multiply helper",
+                objective="Add multiply(a, b) to src/app.py and test it.",
+                in_scope=in_scope,
+                validation_commands=("python3 -m pytest -q",),
+                max_attempts=1,
+                approval_id=approval_id,
+                approval_evidence_path=str(record_path.resolve()),
+            ),
+        ),
+        approval_id=approval_id,
+        approval_evidence_path=str(record_path.resolve()),
+    )
+
+    spec_path = tmp_path / "execution_spec.json"
+    spec_payload = {
+        "projects_root": str(projects_root),
+        "project_id": project_id,
+        "candidate_repo": str(repo),
+        "stable_root": str(stable_root),
+        "task_id": task_id,
+        "milestone_trust_context": auth_ctx.model_dump(mode="json"),
+        "policy_trust_context": policy_ctx.model_dump(mode="json"),
+    }
+    _write_lf(spec_path, json.dumps(spec_payload, indent=2) + "\n")
+    return spec_path, repo, approved_plan
+
+
+def test_run_approved_plan_end_to_end_and_replay_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Native `aipc --run-approved-plan` runs full lifecycle and rejects replay."""
+    spec_path, repo, _ = _setup_fixture(tmp_path)
+
+    async def _fake_worker(task, config, env, resolved_model):
+        _write_lf(
+            repo / "src" / "app.py",
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+        )
+        _write_lf(
+            repo / "tests" / "test_app.py",
+            "from src.app import add, multiply\n\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_multiply() -> None:\n    assert multiply(3, 4) == 12\n",
+        )
+        return WorkerInvocationResponse(
+            session_id="sess-worker-01",
+            model_used=resolved_model,
+            summary="Added multiply helper and unit test.",
+        )
+
+    def _fake_cisl(*_args, **kwargs):
+        return ContainerSnapshotVerificationReceipt(
+            container_image=kwargs.get("container_image", "aipc-cisl-verify:py313-v1"),
+            container_runtime=kwargs.get("container_runtime", "docker"),
+            commands_executed=tuple(kwargs.get("commands", ("python3 -m pytest -q",))),
+            exit_codes=(0,),
+            passed=True,
+            log_text="2 passed in 0.05s\n",
+            tests_summary=DomainTestSummary(total=2, passed=2, failed=0, skipped=0),
+            host_git_diff_check_passed=True,
+            host_git_diff_output="",
+            pre_snapshot_hashes={},
+            post_snapshot_hashes={},
+            snapshot_immutable=True,
+        )
+
+    class _FakeReviewerTransport:
+        async def review(self, request):
+            payload = {
+                "request_id": request.request_id,
+                "verdict": "PASS",
+                "criteria": [
+                    {
+                        "criterion_id": "ac-01",
+                        "status": "PASS",
+                        "reason": "2 passed in Docker.",
+                        "evidence_ids": ["test_log"],
+                        "required_fix": None,
+                    }
+                ],
+                "risks": [],
+                "blocker": None,
+            }
+            return LLMReviewRawResult(
+                request_id=request.request_id,
+                provider="gemini",
+                response_id="resp-native-01",
+                model="gemini-4-hydrogen-medium",
+                status="completed",
+                payload=json.dumps(payload),
+                usage={},
+            )
+
+    def _fake_transport_factory(*args, **kwargs):
+        return _FakeReviewerTransport()
+
+    # Patch run_approved_plan_lifecycle defaults inside cli dispatch to use offline fakes
+    import aipc.controller.plan_runner as pr_mod
+
+    orig_run = pr_mod.run_approved_plan_lifecycle
+
+    def _bound_run(path):
+        return orig_run(
+            path,
+            qualification_report=_make_fake_qual_report(),
+            worker_invoker=_fake_worker,
+            cisl_verifier=_fake_cisl,
+            reviewer_transport_factory=_fake_transport_factory,
+        )
+
+    monkeypatch.setattr(pr_mod, "run_approved_plan_lifecycle", _bound_run)
+
+    rc = cli_main(["--run-approved-plan", str(spec_path)])
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["gate_outcome"] == "PASS"
+    assert report["queue_status"] == "COMPLETED"
+    assert report["project_status"] == "COMPLETED"
+    assert report["candidate_sha"] != report["base_sha"]
+    assert Path(report["status_md_path"]).is_file()
+
+    # Re-running the same completed plan must fail closed (no duplicate dispatch)
+    rc_replay = cli_main(["--run-approved-plan", str(spec_path)])
+    assert rc_replay == 1
+
+
+def test_run_approved_plan_rejects_tampered_plan_bytes(tmp_path: Path) -> None:
+    """Tampering approved plan bytes on disk fails closed before dispatch."""
+    spec_path, _, approved_plan = _setup_fixture(tmp_path)
+    tampered = json.loads(approved_plan.read_bytes())
+    tampered["objective"] = "TAMPERED OBJECTIVE"
+    _write_lf(approved_plan, json.dumps(tampered, indent=2) + "\n")
+
+    with pytest.raises((ControllerError, MilestoneAuthorizationError)):
+        run_approved_plan_lifecycle(
+            spec_path,
+            qualification_report=_make_fake_qual_report(),
+        )

@@ -12,6 +12,7 @@ Last Stable Checkpoint (`master` / `stable_c`): `6671f87c8068f0ff8c937ce1ecab1d2
   - Closed the `reserve_and_begin_dispatch` TOCTOU gap in `src/aipc/controller/task_queue.py` so recovery dispatch consumes the exact SHA-256-verified plan bytes from `_admit_authenticated_recovery_with_plan` without an unverified second disk read, plus 2 focused regression tests in `tests/unit/test_native_worker_recovery.py`.
   - Added v1.4 governance support in `src/aipc/controller/milestone_c_pipeline.py` while preserving strict v1.3 compatibility.
   - Wired read-only `--multi-status --projects-root <dir> [--verify-evidence]` in `src/aipc/cli.py` + integration test in `tests/integration/test_cli.py`.
+  - Wired single-command native operational lifecycle `--run-approved-plan <SPEC_JSON>` (`src/aipc/controller/plan_runner.py` + `src/aipc/cli.py`) executing authenticated plan intake, atomic Queue/Ledger reservation, Subscription Worker + Docker CISL correction, clean EvidenceCollector packaging, fresh read-only IndependentSubscriptionReviewerGate, and terminal Queue/ProjectState/`CURRENT_STATUS.md` updates, verified by `tests/integration/test_run_approved_plan_cli.py`.
 - **Full Verification (Exact-Source `2d973069`):**
   - Local Docker Python 3.12 (`--network none`): `1807 passed, 0 failed, 5 skipped` (receipt SHA-256 `7cdc48f1b90171e3f41c385a4cc995654ef44c56f880c978bcf9deaf35fcbf72`).
   - Local Docker Python 3.13 (`--network none`): `1807 passed, 0 failed, 5 skipped`.

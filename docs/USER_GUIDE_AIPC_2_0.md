@@ -76,7 +76,19 @@ Validate `PROJECT.yaml` and `review_governance.yaml` before execution:
 
 ## 5. Native Execution
 
-### Single-Phase Operational CLI
+### Complete Approved-Plan Native Lifecycle (Recommended — Single Blocking Command)
+
+Execute an HMAC-approved project plan through the **complete native lifecycle** (plan digest + HMAC grant verification -> atomic Queue/Ledger reservation -> Subscription Worker + C.6 Docker CISL verification & bounded correction -> clean `EvidenceCollector` packaging -> fresh read-only AI `IndependentSubscriptionReviewerGate` -> terminal Queue/Ledger/`ProjectState` + `CURRENT_STATUS.md`) without Supervisor-managed sequencing:
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$py = 'H:\000ProjectCode\AI_Project_Controller\.venv\Scripts\python.exe'
+& $py -B -m tools.sanitized_exec $py -B -m aipc --run-approved-plan H:\AIPC_Workspace\projects\my-project\runtime\plans\approved\plan-v0001\execution_spec.json
+```
+
+The command returns exit code `0` when the fresh Reviewer Gate returns `PASS` (recording `COMPLETED` in Queue and `ProjectState`) and non-zero otherwise, printing a compact JSON summary receipt.
+
+### Single-Phase Operational CLI (Deterministic Reviewer Only)
 
 Run the 10-stage preflight check before live execution:
 
