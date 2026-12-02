@@ -1,3 +1,17 @@
+# AIPC v1.4.1 — External Project Admission Compatibility
+
+Status: DEVELOPMENT / NOT QUALIFIED / NOT ACCEPTED
+Phase Gate: BLOCKED_BOOTSTRAP_AUTHORITY
+Branch: codex/aipc-v1.4.1-external-admission
+Stable baseline: 22b827cf18290266a1615fd6e7cbc4467ec68e60
+Date: 2026-12-02 (Bangkok)
+
+The active Operational Workspace passed native FINAL-04. This source commit updates operational paths, policy discovery, documentation and the CLI help example. Stable and external Candidates remain pinned. Native admission implementation and its tests, review and release gates are pending.
+
+Stable's historical validation rejects external milestone identities before approved-plan dispatch. The repository's Outer Supervisor policy places a strict direct-authoring ceiling on a maintenance bootstrap. The correction spans native registration and signed scope, Queue, Ledger, Worker and approved-plan validation. The isolated bootstrap needs an explicit scope-specific exception to the direct-authoring ceiling before the full repair and required tests.
+
+---
+
 # AIPC 2.0 — MILESTONE D CLOSED — PERSONAL-USE MVP ACCEPTED — v1.4
 
 Status: PERSONAL_USE_MVP_ACCEPTED_V1_4 (AWAITING_COMMANDER_PR_MERGE)

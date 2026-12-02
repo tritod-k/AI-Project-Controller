@@ -4,6 +4,8 @@ This file defines mandatory operating rules for any coding agent working in this
 
 These instructions apply to Codex, Claude Code, Gemini CLI, and any future coding agent.
 
+For Outer Supervisor operations on active external projects, load the policy at H:\AIPC_Operational_Workspace\AGENTS.md and use its projects directory. H:\AIPC_Workspace preserves historical records and hosts pinned Stable. Do not initialize or execute active projects under the historical root.
+
 ---
 
 # 1. Mission

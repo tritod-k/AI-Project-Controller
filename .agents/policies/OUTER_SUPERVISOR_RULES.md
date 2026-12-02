@@ -42,7 +42,8 @@ Never bypass AIPC by directly authoring substantive implementation or test suite
 - Current Milestone C paths (milestone-specific, not universal defaults):
   - **Stable Controller:** `H:/AIPC_Workspace/stable_c` (pinned; never modify or hot-patch)
   - **Candidate AIPC:** `H:/000ProjectCode/AI_Project_Controller`
-  - **Runtime Root:** `H:/AIPC_Workspace/runtime_c`
+  - **Active External Projects Root:** `H:/AIPC_Operational_Workspace/projects`
+  - **Historical Runtime:** `H:/AIPC_Workspace/runtime_c` (preserve as historical evidence)
 - Preserve strict import-origin and worktree isolation between Stable Controller and Candidate AIPC.
 
 ## 6. Session Restart Protocol & Scope Discipline

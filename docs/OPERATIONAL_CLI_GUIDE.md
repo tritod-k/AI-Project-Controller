@@ -9,6 +9,8 @@ This beginner-friendly operating guide explains how to run **AI Project Controll
 
 ---
 
+For active external projects on the designated Windows installation, start supervision at H:\AIPC_Operational_Workspace and use H:\AIPC_Operational_Workspace\projects for discovery and runtime. Use the pinned Stable Engine and interpreter under H:\AIPC_Workspace. The examples in this guide cover the experimental single-phase CLI. For authenticated approved-plan execution and FINAL-04 publication, follow the [AIPC 2.0 user guide](USER_GUIDE_AIPC_2_0.md).
+
 ## 1. Starting Docker Desktop & Preparing the Verification Image
 
 Before running live verification phases, start **Docker Desktop** on Windows and confirm the Linux Engine (WSL2) and the `aipc-verify:py313-v1` image are ready.

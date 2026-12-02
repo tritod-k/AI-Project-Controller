@@ -93,7 +93,21 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 & $py -B -m tools.sanitized_exec $py -B -m aipc --help
 ```
 
-For an existing Stable installation, do not clone over it or upgrade it during an active run. Use the guarded promotion procedure in the [full user guide](docs/USER_GUIDE_AIPC_2_0.md#10-stable-promotion-after-human-commander-approval).
+For the existing Commander-designated Windows installation, use these paths instead of the installation example.
+
+```powershell
+$workspace = 'H:\AIPC_Operational_Workspace'
+$projects = Join-Path $workspace 'projects'
+$stable = 'H:\AIPC_Workspace\stable_c'
+$py = 'H:\AIPC_Workspace\.venv_stable\Scripts\python.exe'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:PYTHONPATH = Join-Path $stable 'src'
+Set-Location -LiteralPath $stable
+```
+
+Start new Outer Supervisor sessions in the active root and load its AGENTS.md or GEMINI.md. Run the Engine commands from the pinned Stable checkout with the explicit Projects Root. The historical Workspace contains the Stable installation and preserved evidence. Do not create or run active projects in it.
+
+Use the existing Stable installation throughout an active run. Use the guarded promotion procedure in the [full user guide](docs/USER_GUIDE_AIPC_2_0.md#10-stable-promotion-after-human-commander-approval).
 
 ### 3. Check the runtime
 
@@ -162,7 +176,7 @@ Add --verify-evidence when evidence hashes need checking. Inspect CURRENT_STATUS
 
 ## Guide for AI supervisors
 
-Codex, Antigravity or another local coding assistant can act as the outer supervisor. Start the session in the operator's Workspace, not in a mutable AIPC engine checkout.
+Codex, Antigravity or another local coding assistant can act as the outer supervisor. Start the session in the active Operational Workspace and read its local policies. On the designated Windows installation use H:\AIPC_Operational_Workspace.
 
 Use the following starter prompt (replace the project ID and objective):
 
@@ -203,8 +217,11 @@ Use the existing signing and intake mechanisms. Do not ask the operator to share
 ## Workspace layout
 
 ```text
-AIPC_Workspace/
-  stable_c/                   # Pinned controller and its virtual environment
+AIPC_Workspace/               # Historical Workspace
+  stable_c/                   # Pinned Stable Engine
+  .venv_stable/                # Stable Python
+
+AIPC_Operational_Workspace/   # Canonical active Workspace
   projects/
     my-project/
       PROJECT.yaml

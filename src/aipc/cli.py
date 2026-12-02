@@ -1025,7 +1025,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--projects-root",
         type=str,
         default=None,
-        help="Path to projects directory for --multi-status (e.g. H:/AIPC_Workspace/projects)",
+        help="Projects directory, for example H:/AIPC_Operational_Workspace/projects",
     )
     parser.add_argument(
         "--verify-evidence",
