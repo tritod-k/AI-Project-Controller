@@ -168,7 +168,10 @@ def _validate_request_and_sha(
         raise LLMConfigurationError("transport request/configuration integrity mismatch")
     if request.manifest.git_commit != config.expected_candidate_sha:
         raise LLMReviewError("stale_context")
-    return config.evaluate_independence(request.manifest.worker_provider)
+    author_provider = request.manifest.bootstrap_author_provider or request.manifest.worker_provider
+    if author_provider is None:
+        raise LLMConfigurationError("review request is missing its author provider")
+    return config.evaluate_independence(author_provider)
 
 
 RunnerCallable = Callable[

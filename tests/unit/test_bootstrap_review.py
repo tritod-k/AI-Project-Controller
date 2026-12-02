@@ -1,0 +1,550 @@
+"""Deterministic bootstrap review tests. Provider and signing material are synthetic."""
+
+import hashlib
+import json
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from tests.llm.support import proposal
+from tests.review.conftest import review_case as review_case
+from tests.unit.test_c7_rce01_reviewer_cli import (
+    _build_job_bundle,
+    _init_git_worktree,
+    _probe,
+    _truthful_transport_factory,
+)
+
+from aipc.controller.self_dev_runner import (
+    CandidateImportOriginReport,
+    CandidateVerificationReceipt,
+    StableCandidateConfig,
+)
+from aipc.domain.enums import ReviewVerdict
+from aipc.review.bootstrap import (
+    BOOTSTRAP_MILESTONE,
+    BOOTSTRAP_TASK_TYPE,
+    BootstrapReviewAuthority,
+    BootstrapReviewTrust,
+    bootstrap_review_trust,
+    build_bootstrap_evidence,
+    load_retained_bootstrap_decision,
+    sign_bootstrap_review_authority,
+)
+from aipc.review.context import checked_context, digest
+from aipc.review.errors import PhaseGateError, ReviewContextError
+from aipc.review.gate import PhaseGate
+from aipc.review.llm.errors import LLMReviewError
+from aipc.review.llm.models import LLMReviewRawResult
+from aipc.review.models import BootstrapEvidence, BootstrapReviewPreparation, CriterionRule
+from aipc.review.reviewer import DeterministicReviewer, bind_review
+from aipc.review.subscription_reviewer_gate import (
+    EXIT_MALFORMED_JOB,
+    EXIT_PASS,
+    C7ReviewJob,
+    _codex_bootstrap_output,
+    run_subscription_reviewer_job,
+)
+from aipc.review.trusted_acceptance_harness import (
+    CriterionExecutionReceipt,
+    SelfDevelopmentDogfoodingCoordinator,
+    TrustedAcceptanceHarnessValidator,
+    build_trusted_harness_manifest,
+)
+
+
+def test_bootstrap_authority_requires_a_bounded_window():
+    now = datetime.now(UTC)
+    fields = {
+        "commander_id": "K.TRITOD",
+        "approval_id": "approval-bootstrap",
+        "project_id": "test",
+        "phase_id": "bootstrap",
+        "task_id": "review",
+        "issued_at": now,
+        "expires_at": now + timedelta(hours=2),
+        "context_sha256": "a" * 64,
+        "job_sha256": "b" * 64,
+        "harness_sha256": "c" * 64,
+    }
+    assert BootstrapReviewAuthority(**fields).commander_id == "K.TRITOD"
+    for expiry in (now, now - timedelta(seconds=1), now + timedelta(hours=25)):
+        with pytest.raises(ValueError, match="validity window"):
+            BootstrapReviewAuthority(**(fields | {"expires_at": expiry}))
+
+
+@pytest.fixture
+def bootstrap_case(tmp_path, review_case, request):
+    _, worker_job, workspace, stable = _build_job_bundle(review_case, tmp_path)
+    worker = worker_job.review_context
+    private = tmp_path / "operator"
+    private.mkdir()
+    key = private / "synthetic-key.txt"
+    key.write_bytes(b"synthetic-local-signing-key")
+    package = workspace / "src" / "aipc"
+    package.mkdir(parents=True)
+    import_file = package / "__init__.py"
+    import_file.write_text("def release_marker():\n    return 42\n", encoding="utf-8")
+    test_file = workspace / "tests" / "trusted" / "test_scope.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        "from aipc import release_marker\n\ndef test_scope():\n    assert release_marker() == 42\n",
+        encoding="utf-8",
+    )
+    baseline = _init_git_worktree(workspace)
+    candidate = _init_git_worktree(workspace, "x = 2\n")
+    subprocess.run(
+        ["git", "clone", "--quiet", "--no-local", str(workspace), str(stable)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(stable), "checkout", "--quiet", "--detach", baseline],
+        check=True,
+        capture_output=True,
+    )
+    stable_sha = baseline
+    import_report = CandidateImportOriginReport(
+        verified=True,
+        expected_candidate_src=str(package),
+        actual_imported_file=str(import_file),
+    )
+    author_session = str(uuid4())
+    task = worker.task.model_copy(
+        update={
+            "task_type": BOOTSTRAP_TASK_TYPE,
+            "allowed_tools": [],
+            "phase_id": "bootstrap-review",
+            "task_id": "review-engine-bootstrap",
+        }
+    )
+    project = worker.project.model_dump(mode="json")
+    project["phases"][0]["id"] = task.phase_id
+    project["phases"][0]["acceptance_criteria"] = [
+        criterion
+        for criterion in project["phases"][0]["acceptance_criteria"]
+        if criterion["required"]
+    ]
+    state = worker.state.model_copy(
+        update={"current_phase": task.phase_id, "active_task_id": task.task_id}
+    )
+    receipt = CandidateVerificationReceipt(
+        candidate_sha=candidate,
+        isolation_mode="isolated_subprocess",
+        import_origin_verified=True,
+        import_origin_report=import_report,
+        sanitized_env_verified=True,
+        exit_code=0,
+        passed=True,
+        status_code="OK",
+        summary="Synthetic isolated verification receipt",
+    )
+    receipt_path = tmp_path / "isolated-verification.json"
+    receipt_path.write_text(receipt.model_dump_json(), encoding="utf-8")
+    test_log = tmp_path / "native-pytest.log"
+    test_log.write_bytes(b"10 passed in 0.1s\n")
+    preparation = BootstrapReviewPreparation(
+        project=project,
+        state=state,
+        task=task,
+        checkpoint=worker.checkpoint.model_copy(
+            update={
+                "git_commit": candidate,
+                "phase_id": task.phase_id,
+                "checkpoint_id": f"phase-{task.phase_id}-attempt-01",
+                "git_ref": f"refs/tags/aipc/{task.project_id}/phase-{task.phase_id}/attempt-01",
+                "parent_checkpoint": f"phase-{task.phase_id}-pre",
+            }
+        ),
+        phase_stage=worker.phase_stage,
+        rules=(
+            CriterionRule(criterion_id="AC-tests", kind="artifact", target="criterion-AC-tests"),
+        ),
+        evidence_root=str(tmp_path / "bootstrap-evidence"),
+        bootstrap=BootstrapEvidence(
+            task_id=task.task_id,
+            author_id="fixture-supervisor",
+            author_provider="openai",
+            author_session_id=author_session,
+            baseline_sha=baseline,
+            candidate_sha=candidate,
+            allowed_paths=("candidate.py",),
+            tests=worker.agent_result.tests,
+        ),
+    )
+    grant = private / "commander-review.json"
+    policy = private / "external-policy.yaml"
+    policy.write_bytes(worker_job.trust_context.policy_path.read_bytes())
+    manifest = build_trusted_harness_manifest(
+        project_id=task.project_id,
+        milestone_id=BOOTSTRAP_MILESTONE,
+        workspace=workspace,
+        protected_rel_paths=("tests/trusted/test_scope.py",),
+        manifest_id="bootstrap-synthetic",
+        approval_id="bootstrap-approval",
+        approval_evidence_path=grant,
+        trusted_manifest_file=private / "trusted-harness.json",
+        required_criterion_ids=("AC-tests", "AC-design"),
+        criterion_test_nodes={
+            "AC-tests": ("tests/trusted/test_scope.py::test_scope",),
+            "AC-design": ("tests/trusted/test_scope.py::test_scope",),
+        },
+    )
+    if getattr(request, "param", False):
+        criterion_receipts = TrustedAcceptanceHarnessValidator().execute_and_record_criteria(
+            manifest=manifest,
+            workspace=workspace,
+            candidate_sha=candidate,
+            phase_id=task.phase_id,
+            task_id=task.task_id,
+            attempt=task.attempt,
+        )
+    else:
+        criterion_receipts = tuple(
+            CriterionExecutionReceipt(
+                criterion_id=criterion,
+                candidate_sha=candidate,
+                manifest_digest=manifest.manifest_digest,
+                test_node_id=nodes[0],
+                exit_code=0,
+                passed=True,
+                log_sha256="a" * 64,
+                phase_id=task.phase_id,
+                task_id=task.task_id,
+                attempt=task.attempt,
+                source_tree_sha256="b" * 64,
+                test_file_sha256="c" * 64,
+            )
+            for criterion, nodes in manifest.criterion_test_nodes.items()
+        )
+    context = build_bootstrap_evidence(
+        context=preparation,
+        verification_receipt_path=receipt_path,
+        test_log_path=test_log,
+        criterion_receipts=criterion_receipts,
+    )
+    job = C7ReviewJob.model_validate(
+        worker_job.model_dump(mode="json")
+        | {
+            "review_context": context.model_dump(mode="json"),
+            "expected_candidate_sha": candidate,
+            "worker_agent_id": None,
+            "worker_provider_family": None,
+            "worker_session_id": None,
+            "planner_provider_family": None,
+            "planner_session_id": None,
+            "explicit_binding_id": "reviewer-codex-strict",
+            "cli_receipt_path": str(private / "cli.json"),
+            "gate_config": worker_job.gate_config.model_dump(mode="json")
+            | {
+                "evidence_output_dir": str(private),
+                "independence_policy": "allow_isolated_same_provider_fallback",
+            },
+            "trust_context": worker_job.trust_context.model_dump(mode="json")
+            | {
+                "policy_path": str(policy),
+                "trusted_external_root": str(private),
+                "approval_path": str(grant),
+                "expected_approval_id": "bootstrap-approval",
+                "expected_milestone_id": BOOTSTRAP_MILESTONE,
+            },
+            "task_contract": worker_job.task_contract.model_dump(mode="json")
+            | {
+                "phase_id": task.phase_id,
+                "task_id": task.task_id,
+                "milestone_id": BOOTSTRAP_MILESTONE,
+                "title": "Review authenticated bootstrap",
+                "objective": "Review this exact bootstrap",
+                "in_scope": ["candidate.py"],
+                "approval_id": "bootstrap-approval",
+                "approval_evidence_path": str(grant),
+                "max_attempts": 1,
+            },
+        }
+    )
+    job_path = private / "engine-review-job.json"
+    job_path.write_text(job.model_dump_json(), encoding="utf-8")
+    now = datetime.now(UTC)
+    approval = BootstrapReviewAuthority(
+        commander_id="K.TRITOD",
+        approval_id="bootstrap-approval",
+        project_id=task.project_id,
+        phase_id=task.phase_id,
+        task_id=task.task_id,
+        issued_at=now - timedelta(minutes=1),
+        expires_at=now + timedelta(hours=1),
+        context_sha256=digest(context),
+        job_sha256=digest(job),
+        harness_sha256=digest(manifest),
+    )
+    claim = private / "claim.json"
+    gate_receipt = private / f"b02_reviewer_gate_{task.task_id}_att_{task.attempt:02d}.json"
+
+    def establish(grant_override=None, *, corrupt_signature=False):
+        signed = sign_bootstrap_review_authority(
+            grant_override or approval,
+            key,
+            forbidden_roots=(workspace, stable),
+        )
+        if corrupt_signature:
+            signed = signed.model_copy(update={"hmac_sha256": "0" * 64})
+        raw_grant = signed.model_dump_json().encode()
+        grant.write_bytes(raw_grant)
+        spec = BootstrapReviewTrust(
+            grant_path=grant,
+            grant_sha256=hashlib.sha256(raw_grant).hexdigest(),
+            hmac_key_path=key,
+            expected_commander_id=approval.commander_id,
+            gate_receipt_path=gate_receipt,
+            cli_receipt_path=Path(job.cli_receipt_path),
+            invocation_claim_path=claim,
+            excluded_roots=(workspace, stable),
+        )
+        spec_path = private / "private-trust.json"
+        raw_spec = spec.model_dump_json().encode()
+        spec_path.write_bytes(raw_spec)
+        return spec_path, hashlib.sha256(raw_spec).hexdigest()
+
+    return SimpleNamespace(
+        job=job,
+        worker_job=worker_job,
+        context=context,
+        manifest=manifest,
+        receipt=receipt,
+        approval=approval,
+        establish=establish,
+        job_path=job_path,
+        workspace=workspace,
+        claim=claim,
+        stable=stable,
+        stable_sha=stable_sha,
+        import_report=import_report,
+        criterion_receipts=criterion_receipts,
+    )
+
+
+def _run(case, trust, *, returned_session=None, calls=None):
+    async def runner(request, _environment, _session):
+        if calls is not None:
+            calls.append(request)
+        body = json.loads(request.input_json)
+        assert "agent_result" not in body and "worker" not in body
+        assert body["authorship"]["category"] == "SUPERVISOR_AUTHORED_BOOTSTRAP"
+        assert request.config.schema_retries == 0
+        response = proposal(request)
+        for criterion in response["criteria"]:
+            if criterion["status"] == "PASS":
+                criterion["evidence_ids"] = [f"criterion-{criterion['criterion_id']}"]
+        return LLMReviewRawResult(
+            request_id=request.request_id,
+            provider="openai",
+            model=request.config.model,
+            response_id=returned_session or str(uuid4()),
+            status="completed",
+            payload=json.dumps(response),
+        )
+
+    return run_subscription_reviewer_job(
+        case.job_path,
+        bootstrap_trust=trust,
+        runtime_probe=lambda: _probe(codex_ok=True, agy_ok=True),
+        transport_factory=_truthful_transport_factory(runner),
+    )
+
+
+def test_valid_bootstrap_review_uses_native_gate_and_consumes_one_claim(bootstrap_case):
+    case = bootstrap_case
+    trust = case.establish()
+    calls = []
+    code, result = _run(case, trust, calls=calls)
+    assert result is not None
+    assert code == EXIT_PASS, result.reasons
+    assert len(calls) == 1
+    assert result.session_isolation_audit.worker_session_id is None
+    assert (
+        result.session_isolation_audit.bootstrap_author_session_id
+        == case.context.bootstrap.author_session_id
+    )
+    assert (
+        result.session_isolation_audit.reviewer_session_id
+        != case.context.bootstrap.author_session_id
+    )
+    with bootstrap_review_trust(*trust):
+        gate = load_retained_bootstrap_decision(case.context)
+        assert PhaseGate().evaluate(gate.bound_review, case.context) == gate.phase_gate_decision
+    rerun, _ = _run(case, trust, calls=calls)
+    assert rerun != EXIT_PASS
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("which", ["missing", "invalid", "expired", "commander", "job"])
+def test_invalid_bootstrap_authority_is_rejected_before_dispatch(bootstrap_case, which):
+    case = bootstrap_case
+    now = datetime.now(UTC)
+    updates = {
+        "expired": {"issued_at": now - timedelta(hours=2), "expires_at": now - timedelta(hours=1)},
+        "commander": {"commander_id": "different-commander"},
+        "job": {"job_sha256": "0" * 64},
+    }
+    trust = (
+        None
+        if which == "missing"
+        else case.establish(
+            case.approval.model_copy(update=updates.get(which, {})),
+            corrupt_signature=which == "invalid",
+        )
+    )
+
+    def unexpected_probe():
+        pytest.fail("Native runtime probe executed with invalid Commander authority")
+
+    code, _ = run_subscription_reviewer_job(
+        case.job_path, bootstrap_trust=trust, runtime_probe=unexpected_probe
+    )
+    assert code == EXIT_MALFORMED_JOB
+    assert not case.claim.exists()
+
+
+@pytest.mark.parametrize(
+    "field", ["author_session_id", "candidate_sha", "baseline_sha", "allowed_paths"]
+)
+def test_wrong_bootstrap_subject_rejected(bootstrap_case, field):
+    case = bootstrap_case
+    trust = case.establish()
+    values = {
+        "author_session_id": "wrong-session",
+        "candidate_sha": "f" * 40,
+        "baseline_sha": "f" * 40,
+        "allowed_paths": ("another.py",),
+    }
+    modified = case.context.model_copy(
+        update={
+            "bootstrap": case.context.bootstrap.model_copy(update={field: values[field]}),
+        }
+    )
+    with bootstrap_review_trust(*trust), pytest.raises(ReviewContextError):
+        checked_context(modified)
+
+
+@pytest.mark.parametrize("file_name", ["git.diff", "candidate-verification.json", "test.log"])
+def test_tampered_retained_bootstrap_bytes_rejected(bootstrap_case, file_name):
+    case = bootstrap_case
+    trust = case.establish()
+    path = Path(case.context.evidence_root) / file_name
+    path.write_bytes(path.read_bytes() + b"tampered")
+    with bootstrap_review_trust(*trust), pytest.raises(ReviewContextError):
+        checked_context(case.context)
+
+
+def test_ordinary_context_cannot_claim_typed_bootstrap_task(bootstrap_case):
+    worker = bootstrap_case.worker_job.review_context
+    task = worker.task.model_copy(update={"task_type": BOOTSTRAP_TASK_TYPE})
+    with pytest.raises(ReviewContextError):
+        checked_context(worker.model_copy(update={"task": task}))
+
+
+def _acceptance(case, context, receipt=None):
+    return TrustedAcceptanceHarnessValidator().evaluate_candidate(
+        manifest=case.manifest,
+        workspace=case.workspace,
+        task_id=context.task.task_id,
+        candidate_sha=context.bootstrap.candidate_sha,
+        changed_files=context.evidence.git.changes,
+        tests_summary=context.bootstrap.tests,
+        verification_receipt=receipt or case.receipt,
+        review_context=context,
+    )
+
+
+def test_bootstrap_release_requires_native_independent_review_and_consistent_evidence(
+    bootstrap_case,
+):
+    case = bootstrap_case
+    trust = case.establish()
+    with bootstrap_review_trust(*trust):
+        synthetic = DeterministicReviewer().review(case.context)
+        synthetic = synthetic.model_copy(
+            update={
+                "verdict": "PASS",
+                "required_fixes": [],
+                "next_phase_allowed": True,
+                "criteria": [
+                    criterion.model_copy(update={"status": "PASS", "evidence": ["git_summary"]})
+                    if criterion.criterion_id == "AC-design"
+                    else criterion
+                    for criterion in synthetic.criteria
+                ],
+            }
+        )
+        bound = bind_review(case.context, synthetic, authority="reference")
+        with pytest.raises(PhaseGateError, match="independent native bootstrap review"):
+            PhaseGate().evaluate(bound, case.context)
+        with pytest.raises(ReviewContextError, match="requires native bootstrap Reviewer"):
+            _acceptance(case, case.context)
+        with pytest.raises(ReviewContextError, match="differ from approved bootstrap evidence"):
+            _acceptance(
+                case, case.context, case.receipt.model_copy(update={"candidate_sha": "f" * 40})
+            )
+
+
+def test_codex_reviewer_session_collision_fails_closed(bootstrap_case):
+    case = bootstrap_case
+    code, _ = _run(
+        case, case.establish(), returned_session=case.context.bootstrap.author_session_id
+    )
+    assert case.claim.is_file()
+    assert code != EXIT_PASS
+
+
+def test_codex_bootstrap_uses_actual_jsonl_thread_id():
+    actual_session = str(uuid4())
+    events = [
+        {"type": "thread.started", "thread_id": actual_session},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}},
+        {"type": "turn.completed"},
+    ]
+    assert _codex_bootstrap_output("\n".join(map(json.dumps, events))) == (actual_session, "{}")
+    with pytest.raises(LLMReviewError, match="response_identity"):
+        _codex_bootstrap_output("\n".join(map(json.dumps, events[1:])))
+
+
+@pytest.mark.parametrize("bootstrap_case", [True], indirect=True)
+def test_bootstrap_trusted_acceptance_reaches_only_human_merge_review(bootstrap_case):
+    case = bootstrap_case
+    trust = case.establish()
+    code, result = _run(case, trust)
+    assert code == EXIT_PASS, None if result is None else result.reasons
+    config = StableCandidateConfig(
+        stable_root=str(case.stable),
+        candidate_worktree_root=str(case.workspace),
+        pinned_stable_sha=case.stable_sha,
+        candidate_sha=case.context.bootstrap.candidate_sha,
+        verification_isolation="isolated_subprocess",
+        allow_auto_promote_stable=False,
+    )
+    with bootstrap_review_trust(*trust):
+        gate = load_retained_bootstrap_decision(case.context)
+        bundle = SelfDevelopmentDogfoodingCoordinator().run_dogfooding_audit(
+            stable_candidate_config=config,
+            manifest=case.manifest,
+            task_id=case.context.task.task_id,
+            changed_files=case.context.evidence.git.changes,
+            tests_summary=case.context.bootstrap.tests,
+            import_origin_report=case.import_report,
+            verification_receipt=case.receipt,
+            review_verdict=ReviewVerdict.PASS,
+            gate_verdict="PASS",
+            reviewer_gate_decision=gate,
+            review_context=case.context,
+            criterion_test_nodes=case.manifest.criterion_test_nodes,
+            criterion_execution_receipts=case.criterion_receipts,
+        )
+        assert bundle.next_authorized_action == "HUMAN_MERGE_REVIEW", (
+            bundle.blockers,
+            bundle.trusted_acceptance.findings,
+        )
+        assert bundle.trusted_acceptance.passed
+        assert not bundle.auto_promote_stable_performed

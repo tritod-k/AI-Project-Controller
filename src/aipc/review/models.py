@@ -3,7 +3,7 @@
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StrictBool, StrictInt, model_validator
+from pydantic import Field, StrictBool, StrictInt, model_serializer, model_validator
 
 from aipc.domain.enums import ReviewVerdict
 from aipc.domain.models import (
@@ -13,6 +13,7 @@ from aipc.domain.models import (
     PositiveInt,
     ReviewResult,
     TaskRequest,
+    TestSummary,
 )
 from aipc.evidence.models import EvidenceBundle
 from aipc.evidence.paths import relative_path
@@ -47,12 +48,10 @@ class CriterionRule(CanonicalRecord):
         return self
 
 
-class ReviewContext(CanonicalRecord):
+class _ReviewInputs(CanonicalRecord):
     project: ProjectDefinition
     state: ProjectState
     task: TaskRequest
-    agent_result: AgentResult
-    evidence: EvidenceBundle
     evidence_root: NonBlank
     checkpoint: CheckpointMetadata
     phase_stage: PhaseReviewStage
@@ -61,6 +60,48 @@ class ReviewContext(CanonicalRecord):
     blockers: tuple[NonBlank, ...] = ()
     max_artifact_bytes: Annotated[StrictInt, Field(ge=1, le=16 * 1024 * 1024)] = 16 * 1024 * 1024
     max_total_bytes: Annotated[StrictInt, Field(ge=1, le=64 * 1024 * 1024)] = 64 * 1024 * 1024
+
+
+class ReviewContext(_ReviewInputs):
+    agent_result: AgentResult
+    evidence: EvidenceBundle
+
+
+CommitSHA = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{40}$")]
+
+
+class BootstrapEvidence(CanonicalRecord):
+    """Truthful Supervisor authorship and exact source-bound verification claims."""
+
+    task_id: NonBlank
+    author_id: NonBlank
+    author_provider: NonBlank
+    author_session_id: NonBlank
+    baseline_sha: CommitSHA
+    candidate_sha: CommitSHA
+    allowed_paths: tuple[NonBlank, ...] = Field(min_length=1)
+    tests: TestSummary
+
+    @model_validator(mode="after")
+    def validate_paths(self) -> Self:
+        if len({relative_path(p).as_posix() for p in self.allowed_paths}) != len(
+            self.allowed_paths
+        ):
+            raise ValueError("bootstrap file paths must be unique")
+        if any(relative_path(p).as_posix() != p for p in self.allowed_paths):
+            raise ValueError("bootstrap file paths must be canonical")
+        return self
+
+
+class BootstrapReviewPreparation(_ReviewInputs):
+    bootstrap: BootstrapEvidence
+
+
+class BootstrapReviewContext(BootstrapReviewPreparation):
+    evidence: EvidenceBundle
+
+
+ReviewSubject = ReviewContext | BootstrapReviewContext
 
 
 class BoundReview(CanonicalRecord):
@@ -79,8 +120,26 @@ class ReviewProvenance(CanonicalRecord):
     task_id: NonBlank
     attempt_checkpoint_id: NonBlank
     git_commit: NonBlank
-    agent_result_digest: Digest
+    agent_result_digest: Digest | None = None
+    bootstrap_evidence_digest: Digest | None = None
     evidence_digest: Digest
+
+    @model_validator(mode="after")
+    def exactly_one_subject_digest(self) -> Self:
+        if (self.agent_result_digest is None) == (self.bootstrap_evidence_digest is None):
+            raise ValueError("review provenance requires exactly one typed subject digest")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_unused_digest(self, handler):
+        data = handler(self)
+        unused = (
+            "agent_result_digest"
+            if self.agent_result_digest is None
+            else "bootstrap_evidence_digest"
+        )
+        data.pop(unused, None)
+        return data
 
 
 class GateAction(StrEnum):

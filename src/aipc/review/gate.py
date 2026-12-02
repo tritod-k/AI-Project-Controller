@@ -1,16 +1,24 @@
 """Read-only gate evaluation; application, Git and dispatch remain caller operations."""
 
 from aipc.domain.models import ReviewResult
+from aipc.review.bootstrap import verify_bootstrap_review_submission
 from aipc.review.context import checked_context, context_fingerprint, digest, review_provenance
 from aipc.review.errors import PhaseGateError, ReviewContextError
 from aipc.review.evaluators import evaluate_criterion, test_outcome
-from aipc.review.models import BoundReview, GateAction, PhaseGateDecision, ReviewContext
+from aipc.review.models import (
+    BootstrapReviewContext,
+    BoundReview,
+    GateAction,
+    PhaseGateDecision,
+    ReviewContext,
+    ReviewSubject,
+)
 from aipc.review.reviewer import blockers
 from aipc.version.models import StableCheckpointAuthorization
 
 
 class PhaseGate:
-    def evaluate(self, submission: BoundReview, context: ReviewContext) -> PhaseGateDecision:
+    def evaluate(self, submission: BoundReview, context: ReviewSubject) -> PhaseGateDecision:
         """Recheck current facts; return deterministic logical authorizations only."""
         if not isinstance(submission, BoundReview):
             raise PhaseGateError("expected a typed bound review, never a bare verdict")
@@ -80,15 +88,21 @@ class PhaseGate:
             }
             if any(c.criterion_id in required and c.status != "PASS" for c in review.criteria):
                 raise PhaseGateError("required non-PASS criterion forbids promotion")
-            if (
-                blockers(context)
-                or context.agent_result.status != "COMPLETED"
+            if isinstance(context, BootstrapReviewContext):
+                try:
+                    verify_bootstrap_review_submission(context, submission)
+                except (OSError, ValueError) as exc:
+                    raise PhaseGateError(
+                        "independent native bootstrap review is missing or inconsistent"
+                    ) from exc
+            worker_failed = isinstance(context, ReviewContext) and (
+                context.agent_result.status != "COMPLETED"
                 or context.agent_result.errors
-                or context.evidence.errors
                 or any(
                     command.exit_code not in (0, None) for command in context.agent_result.commands
                 )
-            ):
+            )
+            if blockers(context) or worker_failed or context.evidence.errors:
                 raise PhaseGateError(
                     "unresolved completion, approval, operational or evidence errors"
                 )

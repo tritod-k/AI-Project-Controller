@@ -372,7 +372,20 @@ def load_review_governance_policy(
 
     aggregate = None
     try:
-        if ctx.milestone_trust_context is None:
+        from aipc.review.bootstrap import BOOTSTRAP_MILESTONE, require_bootstrap_identity
+
+        if ctx.expected_milestone_id == BOOTSTRAP_MILESTONE:
+            approval = require_bootstrap_identity(
+                project_id=ctx.expected_project_id,
+                approval_id=ctx.expected_approval_id,
+                approval_path=resolved_approval,
+            )
+            approval_id = approval.approval_id
+            operator = approval.commander_id
+            project_id = approval.project_id
+            milestone_id = BOOTSTRAP_MILESTONE
+            evidence_digest = hashlib.sha256(resolved_approval.read_bytes()).hexdigest()
+        elif ctx.milestone_trust_context is None:
             approval = load_milestone_authorization_evidence(resolved_approval)
             if approval.decision != "APPROVED":
                 raise ReviewGovernancePolicyError(

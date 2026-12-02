@@ -5,9 +5,19 @@ import json
 from pathlib import Path
 
 from aipc.project.state_manager import StateManager
+from aipc.review.bootstrap import (
+    BOOTSTRAP_TASK_TYPE,
+    check_bootstrap_observations,
+    require_bootstrap_authority,
+)
 from aipc.review.errors import ReviewContextError
 from aipc.review.evidence import checked_evidence
-from aipc.review.models import ReviewContext, ReviewProvenance
+from aipc.review.models import (
+    BootstrapReviewContext,
+    ReviewContext,
+    ReviewProvenance,
+    ReviewSubject,
+)
 
 
 def digest(value) -> str:
@@ -17,11 +27,17 @@ def digest(value) -> str:
     ).hexdigest()
 
 
-def checked_context(context: ReviewContext) -> tuple[ReviewContext, dict[str, bytes]]:
-    if not isinstance(context, ReviewContext):
-        raise ReviewContextError("expected typed ReviewContext")
+def checked_context(context: ReviewSubject) -> tuple[ReviewSubject, dict[str, bytes]]:
+    if not isinstance(context, (ReviewContext, BootstrapReviewContext)):
+        raise ReviewContextError("expected typed review context")
     try:
-        context = ReviewContext.model_validate(context)
+        context = type(context).model_validate(context)
+        is_bootstrap = isinstance(context, BootstrapReviewContext)
+        subject = context.bootstrap if is_bootstrap else context.agent_result
+        if is_bootstrap:
+            require_bootstrap_authority(context)
+        elif context.task.task_type == BOOTSTRAP_TASK_TYPE:
+            raise ValueError("Worker contexts cannot use the bootstrap review task type")
         StateManager._checked(context.project, context.state)
         task, state, bundle, checkpoint = (
             context.task,
@@ -43,9 +59,7 @@ def checked_context(context: ReviewContext) -> tuple[ReviewContext, dict[str, by
             raise ValueError("phase identity mismatch")
         if not (task.attempt == state.current_attempt == bundle.attempt == checkpoint.attempt):
             raise ValueError("attempt identity mismatch")
-        if not (
-            task.task_id == context.agent_result.task_id == bundle.task_id == state.active_task_id
-        ):
+        if not (task.task_id == subject.task_id == bundle.task_id == state.active_task_id):
             raise ValueError("task identity mismatch")
         if state.run_id != bundle.run_id:
             raise ValueError("run identity mismatch")
@@ -55,10 +69,11 @@ def checked_context(context: ReviewContext) -> tuple[ReviewContext, dict[str, by
             raise ValueError("review needs an attempt checkpoint")
         if bundle.git.status == "collected" and bundle.git.head != checkpoint.git_commit:
             raise ValueError("Git evidence and approved attempt commit mismatch")
-        if bundle.tests.structured != context.agent_result.tests:
+        if bundle.tests.structured != subject.tests:
             raise ValueError("test claims differ from canonical result")
+        commands = () if is_bootstrap else context.agent_result.commands
         if [(c.command, c.exit_code) for c in bundle.commands] != [
-            (c.command, c.exit_code) for c in context.agent_result.commands
+            (c.command, c.exit_code) for c in commands
         ]:
             raise ValueError("command claims differ from canonical result")
         rule_ids = [r.criterion_id for r in context.rules]
@@ -66,19 +81,30 @@ def checked_context(context: ReviewContext) -> tuple[ReviewContext, dict[str, by
             c.id for c in phase.acceptance_criteria
         }:
             raise ValueError("duplicate/unknown criterion rules")
+        evidence = checked_evidence(context)
+        if is_bootstrap:
+            check_bootstrap_observations(context, evidence)
+    except ReviewContextError:
+        raise
     except Exception as exc:
         raise ReviewContextError(
             "invalid canonical review context or identity association"
         ) from exc
-    return context, checked_evidence(context)
+    return context, evidence
 
 
-def context_fingerprint(context: ReviewContext) -> str:
+def context_fingerprint(context: ReviewSubject) -> str:
     """Caller must first revalidate actual evidence; hash is not origin authentication."""
     return digest(context)
 
 
-def review_provenance(context: ReviewContext) -> ReviewProvenance:
+def review_provenance(context: ReviewSubject) -> ReviewProvenance:
+    is_bootstrap = isinstance(context, BootstrapReviewContext)
+    subject_digests = (
+        {"bootstrap_evidence_digest": digest(context.bootstrap)}
+        if is_bootstrap
+        else {"agent_result_digest": digest(context.agent_result)}
+    )
     return ReviewProvenance(
         project_id=context.task.project_id,
         run_id=context.state.run_id,
@@ -87,6 +113,6 @@ def review_provenance(context: ReviewContext) -> ReviewProvenance:
         task_id=context.task.task_id,
         attempt_checkpoint_id=context.checkpoint.checkpoint_id,
         git_commit=context.checkpoint.git_commit,
-        agent_result_digest=digest(context.agent_result),
+        **subject_digests,
         evidence_digest=digest(context.evidence),
     )

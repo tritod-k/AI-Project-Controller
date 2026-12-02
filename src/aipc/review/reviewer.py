@@ -6,7 +6,7 @@ from aipc.domain.models import CriterionResult, ReviewResult
 from aipc.review import evaluators
 from aipc.review.context import checked_context, context_fingerprint, digest, review_provenance
 from aipc.review.errors import ReviewContextError
-from aipc.review.models import BoundReview, ReviewContext, ReviewProvenance
+from aipc.review.models import BoundReview, ReviewContext, ReviewProvenance, ReviewSubject
 
 
 @runtime_checkable
@@ -16,19 +16,21 @@ class Reviewer(Protocol):
 
 def blockers(context):
     reasons = list(context.blockers)
-    if context.agent_result.status not in ("COMPLETED", "FAILED"):
-        reasons.append(
-            "Worker is not successfully reviewable; resolve operational completion/approval first."
-        )
-    if context.agent_result.approval_requests:
-        reasons.append("Unresolved approval requests require external resolution.")
+    if isinstance(context, ReviewContext):
+        if context.agent_result.status not in ("COMPLETED", "FAILED"):
+            reasons.append(
+                "Worker is not successfully reviewable; "
+                "resolve operational completion/approval first."
+            )
+        if context.agent_result.approval_requests:
+            reasons.append("Unresolved approval requests require external resolution.")
     if context.state.current_phase in context.state.blocked_phases:
         reasons.append("Current phase is blocked in project state.")
     return reasons
 
 
 def bind_review(
-    context: ReviewContext,
+    context: ReviewSubject,
     review: ReviewResult,
     *,
     authority: str,
@@ -70,7 +72,7 @@ def bind_review(
 class DeterministicReviewer:
     """Checks explicit objective facts; never infers semantic success from prose."""
 
-    def review(self, context: ReviewContext) -> ReviewResult:
+    def review(self, context: ReviewSubject) -> ReviewResult:
         context, evidence_bytes = checked_context(context)
         phase = next(p for p in context.project.phases if p.id == context.task.phase_id)
         review_id = "reference-" + context_fingerprint(context)
@@ -112,12 +114,15 @@ class DeterministicReviewer:
         global_issues = []
         if test_status != "PASS":
             global_issues.append("Required tests: " + test_notes)
-        if context.agent_result.status == "FAILED" or context.agent_result.errors:
-            global_issues.append("Worker reported failure/errors; resolve and recollect evidence.")
-        if any(command.exit_code not in (0, None) for command in context.agent_result.commands):
-            global_issues.append(
-                "A worker command reports failure; investigate and recollect evidence."
-            )
+        if isinstance(context, ReviewContext):
+            if context.agent_result.status == "FAILED" or context.agent_result.errors:
+                global_issues.append(
+                    "Worker reported failure/errors; resolve and recollect evidence."
+                )
+            if any(command.exit_code not in (0, None) for command in context.agent_result.commands):
+                global_issues.append(
+                    "A worker command reports failure; investigate and recollect evidence."
+                )
         if context.evidence.errors:
             global_issues.append(
                 "Evidence collection reported errors; repair and recollect evidence."

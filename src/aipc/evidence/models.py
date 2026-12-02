@@ -146,7 +146,6 @@ class EvidenceBundle(CanonicalRecord):
         item_ids = [record.evidence_id for record in self.items]
         required = {
             "task",
-            "agent_result",
             "commands",
             "artifact_index",
             "git_status",
@@ -156,7 +155,8 @@ class EvidenceBundle(CanonicalRecord):
             "terminal_log",
             "raw_output",
         }
-        if not required.issubset(item_ids):
+        snapshots = {"agent_result", "bootstrap_evidence"}.intersection(item_ids)
+        if len(snapshots) != 1 or not required.issubset(item_ids):
             raise ValueError("manifest is missing required evidence availability records")
         if (
             len(set(paths)) != len(paths)
@@ -168,7 +168,7 @@ class EvidenceBundle(CanonicalRecord):
             if item.status == "collected" and item.path not in paths:
                 raise ValueError("collected evidence must reference an indexed artifact")
         by_id = {item.evidence_id: item for item in self.items}
-        for name in ("task", "agent_result", "commands", "artifact_index"):
+        for name in ("task", *snapshots, "commands", "artifact_index"):
             if by_id[name].status != "collected":
                 raise ValueError("mandatory canonical/index snapshots must be collected")
         for name in ("git_status", "git_diff", "git_summary"):

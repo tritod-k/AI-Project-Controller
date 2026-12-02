@@ -11,6 +11,18 @@ The Commander granted a one-time direct-authoring exception for this maintenance
 
 Genuine subscription-provider qualification requires a separate authenticated and budgeted dispatch. Fresh independent review, exact-source CI, release acceptance, and Stable promotion remain separate gates. The previous accepted Stable is the rollback point.
 
+## Bootstrap review intake correction
+
+The separate maintenance correction adds authenticated Supervisor-authored evidence to the
+native Codex review and PhaseGate. A private Commander HMAC grant binds the exact author,
+source, scope, evidence, review job and trusted harness. The development branch preserves
+the predecessor with the original unsigned qualification inputs. Genuine qualification and
+review remain pending. Installed Stable is the rollback point.
+
+The pre-release audit found that the trusted acceptance source scanner rejects the existing
+environment-conditioned skip calls in the External Admission test diff. Keep this Engine
+Candidate in development until the Commander resolves that acceptance boundary.
+
 ---
 
 # AIPC 2.0 — MILESTONE D CLOSED — PERSONAL-USE MVP ACCEPTED — v1.4

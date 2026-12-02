@@ -48,10 +48,16 @@ from aipc.domain.models import (
 )
 from aipc.hardening.env_isolation import assert_child_env_isolated, build_sanitized_child_env
 from aipc.hardening.secrets import assert_no_secrets
-from aipc.review.context import context_fingerprint, digest, review_provenance
+from aipc.review.bootstrap import (
+    BOOTSTRAP_MILESTONE,
+    load_retained_bootstrap_decision,
+    require_bootstrap_authority,
+    require_bootstrap_identity,
+)
+from aipc.review.context import checked_context, context_fingerprint, digest, review_provenance
 from aipc.review.errors import PhaseGateError, ReviewContextError
 from aipc.review.gate import PhaseGate
-from aipc.review.models import Digest, ReviewContext
+from aipc.review.models import BootstrapReviewContext, Digest, ReviewSubject
 from aipc.review.reviewer import bind_review
 from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateDecision
 from aipc.version.models import Commit
@@ -207,6 +213,20 @@ def assert_milestone_c_scope_authorized(
 ) -> None:
     """Fail closed if Milestone D (without external trust) or any unauthorized scope is used."""
     norm_milestone = milestone_id.strip().lower()
+    if norm_milestone == BOOTSTRAP_MILESTONE:
+        if phase_id is not None or task_id is not None:
+            require_bootstrap_identity(
+                project_id=project_id,
+                approval_id=approval_id,
+                approval_path=approval_evidence_path,
+                phase_id=phase_id,
+                task_id=task_id,
+            )
+        elif project_id is None or not approval_id or approval_evidence_path is None:
+            raise ValueError(
+                "bootstrap harness preparation requires a project and approval identity"
+            )
+        return
     if norm_milestone in _MILESTONE_D_IDS and milestone_trust_context is not None:
         if _STRICTLY_UNAUTHORIZED_FUTURE_RE.search(norm_milestone):
             raise ValueError(
@@ -1807,6 +1827,71 @@ def _scan_candidate_runner_shadowing(ws: Path) -> None:
             )
 
 
+_BOOTSTRAP_MAINTENANCE_HARNESS_FILES = frozenset(
+    {"src/aipc/review/gate.py", "src/aipc/review/trusted_acceptance_harness.py"}
+)
+
+
+def _verify_bootstrap_acceptance_inputs(
+    context: BootstrapReviewContext,
+    manifest: TrustedHarnessManifest,
+    workspace: Path,
+    task_id: str,
+    candidate_sha: str,
+    changed_files: tuple[FileChange, ...],
+    tests_summary: TestSummary | None,
+    verification_receipt: CandidateVerificationReceipt | None,
+) -> None:
+    context, retained = checked_context(context)
+    approval = require_bootstrap_authority(context)
+    phase = next(phase for phase in context.project.phases if phase.id == context.task.phase_id)
+    required = {
+        criterion.id
+        for criterion in phase.acceptance_criteria
+        if criterion.required or context.require_optional
+    }
+    touched_protection = _BOOTSTRAP_MAINTENANCE_HARNESS_FILES.intersection(
+        context.bootstrap.allowed_paths
+    )
+    default_protection = set(_DEFAULT_PROTECTED_HARNESS_GLOBS)
+    protected = set(manifest.protected_harness_globs)
+    if (
+        approval.harness_sha256 != digest(manifest)
+        or manifest.milestone_id != BOOTSTRAP_MILESTONE
+        or manifest.approval_id != approval.approval_id
+        or not default_protection - touched_protection <= protected
+        or not (default_protection - protected) <= set(manifest.pinned_file_sha256)
+        or not manifest.require_behavioral_assertions
+        or not manifest.manifest_digest
+        or not manifest.trusted_manifest_path
+        or not required
+        or not required <= set(manifest.required_criterion_ids)
+        or not required <= set(manifest.criterion_test_nodes)
+        or manifest.project_id != context.task.project_id
+        or Path(workspace).resolve() != Path(context.task.workspace).resolve()
+        or task_id != context.task.task_id
+        or candidate_sha != context.bootstrap.candidate_sha
+        or tests_summary != context.bootstrap.tests
+        or tuple(changed_files) != context.evidence.git.changes
+        or verification_receipt
+        != CandidateVerificationReceipt.model_validate_json(retained["verification_receipt"])
+    ):
+        raise ReviewContextError(
+            "trusted acceptance inputs differ from approved bootstrap evidence"
+        )
+    try:
+        decision = load_retained_bootstrap_decision(context)
+        if (
+            decision.bound_review is None
+            or PhaseGate().evaluate(decision.bound_review, context) != decision.phase_gate_decision
+        ):
+            raise ValueError("bootstrap PhaseGate decision mismatch")
+    except (OSError, ValueError, PhaseGateError) as exc:
+        raise ReviewContextError(
+            "trusted acceptance requires native bootstrap Reviewer and PhaseGate PASS"
+        ) from exc
+
+
 class TrustedAcceptanceHarnessValidator:
     """Validates candidate changes against trusted harness integrity and anti-reward-hacking."""
 
@@ -3355,7 +3440,7 @@ class TrustedAcceptanceHarnessValidator:
         tests_summary: TestSummary | None,
         criterion_results: tuple[CriterionResult, ...] | dict[str, bool] | None = None,
         verification_receipt: CandidateVerificationReceipt | None = None,
-        review_context: ReviewContext | None = None,
+        review_context: ReviewSubject | None = None,
         trusted_manifest_file: Path | None = None,
         criterion_execution_receipts: tuple[CriterionExecutionReceipt, ...] = (),
         criterion_test_nodes: Mapping[str, str | Sequence[str]] | None = None,
@@ -3363,6 +3448,24 @@ class TrustedAcceptanceHarnessValidator:
         require_source_bound_receipts: bool = False,
     ) -> TrustedAcceptanceEvaluation:
         """Evaluate candidate changes and test evidence against TrustedHarnessManifest."""
+        if manifest.milestone_id == BOOTSTRAP_MILESTONE and not isinstance(
+            review_context, BootstrapReviewContext
+        ):
+            raise ReviewContextError(
+                "bootstrap trusted acceptance requires its authenticated context"
+            )
+        if isinstance(review_context, BootstrapReviewContext):
+            _verify_bootstrap_acceptance_inputs(
+                review_context,
+                manifest,
+                workspace,
+                task_id,
+                candidate_sha,
+                changed_files,
+                tests_summary,
+                verification_receipt,
+            )
+            require_source_bound_receipts = True
         assert_milestone_c_scope_authorized(
             manifest.milestone_id,
             phase_id=review_context.task.phase_id if review_context is not None else None,
@@ -3658,7 +3761,10 @@ class TrustedAcceptanceHarnessValidator:
                     and review_context.task.task_id == task_id
                     and review_context.state.project_id == manifest.project_id
                     and review_context.checkpoint.git_commit == candidate_sha
-                    and review_context.agent_result.task_id == task_id
+                    and (
+                        isinstance(review_context, BootstrapReviewContext)
+                        or review_context.agent_result.task_id == task_id
+                    )
                     and review_context.evidence.git.head == candidate_sha
                     and review_context.evidence.phase_id == review_context.task.phase_id
                     and review_context.checkpoint.phase_id == review_context.task.phase_id
@@ -4176,7 +4282,7 @@ class SelfDevelopmentDogfoodingCoordinator:
         reviewer_gate_decision: SubscriptionReviewerGateDecision | None = None,
         verify_stable_git_integrity: bool = True,
         criterion_results: tuple[CriterionResult, ...] | dict[str, bool] | None = None,
-        review_context: ReviewContext | None = None,
+        review_context: ReviewSubject | None = None,
         criterion_execution_receipts: Sequence[CriterionExecutionReceipt] = (),
         criterion_test_nodes: Mapping[str, str | Sequence[str]] | None = None,
     ) -> DogfoodingAuditBundle:
@@ -4195,6 +4301,11 @@ class SelfDevelopmentDogfoodingCoordinator:
             raise ValueError("Stable root and Candidate worktree root must be disjoint")
         if stable_candidate_config.allow_auto_promote_stable is not False:
             raise ValueError("allow_auto_promote_stable must be False")
+        if isinstance(review_context, BootstrapReviewContext) and (
+            stable_candidate_config.pinned_stable_sha != review_context.bootstrap.baseline_sha
+            or stable_candidate_config.candidate_sha != review_context.bootstrap.candidate_sha
+        ):
+            raise ReviewContextError("bootstrap release config differs from approved Git pins")
 
         effective_criterion_results = criterion_results
         if (
@@ -4205,7 +4316,7 @@ class SelfDevelopmentDogfoodingCoordinator:
         ):
             effective_criterion_results = tuple(reviewer_gate_decision.review_result.criteria)
 
-        gate_ctx: ReviewContext | None = None
+        gate_ctx: ReviewSubject | None = None
         if review_context is not None:
             gate_ctx = (
                 review_context
@@ -4216,7 +4327,11 @@ class SelfDevelopmentDogfoodingCoordinator:
             )
 
         effective_exec_receipts = tuple(criterion_execution_receipts)
-        if criterion_test_nodes and not effective_exec_receipts:
+        if (
+            criterion_test_nodes
+            and not effective_exec_receipts
+            and not isinstance(gate_ctx, BootstrapReviewContext)
+        ):
             effective_exec_receipts = self._validator.execute_and_record_criteria(
                 manifest=manifest,
                 workspace=c_root,
@@ -4359,15 +4474,17 @@ class SelfDevelopmentDogfoodingCoordinator:
                         if (
                             gate_ctx.task.task_id != task_id
                             or gate_ctx.checkpoint.git_commit != cand_sha
-                            or gate_ctx.agent_result.task_id != task_id
-                            or gate_ctx.agent_result.tests != tests_summary
+                            or (
+                                gate_ctx.bootstrap
+                                if isinstance(gate_ctx, BootstrapReviewContext)
+                                else gate_ctx.agent_result
+                            ).tests
+                            != tests_summary
                             or gate_ctx.evidence.git.head != cand_sha
                             or bound_rev.context_digest != context_fingerprint(gate_ctx)
                             or bound_rev.review_digest
                             != digest(reviewer_gate_decision.review_result)
                             or bound_rev.provenance != review_provenance(gate_ctx)
-                            or bound_rev.provenance.agent_result_digest
-                            != digest(gate_ctx.agent_result)
                             or bound_rev.provenance.evidence_digest != digest(gate_ctx.evidence)
                             or rebound != bound_rev
                             or PhaseGate().evaluate(bound_rev, gate_ctx) != gate_dec

@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 from aipc.domain.models import ReviewResult
 from aipc.review.context import checked_context, context_fingerprint
@@ -58,7 +59,9 @@ class IndependentLLMReviewer:
         with ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="aipc-independent-review"
         ) as executor:
-            return executor.submit(lambda: asyncio.run(self.review_async(context))).result()
+            return executor.submit(
+                copy_context().run, lambda: asyncio.run(self.review_async(context))
+            ).result()
 
     async def review_async(self, context) -> ReviewResult:
         caller_context = context

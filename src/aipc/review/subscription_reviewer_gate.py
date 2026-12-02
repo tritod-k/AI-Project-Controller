@@ -89,9 +89,16 @@ import tempfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Self
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from pydantic import Field, StrictBool, StrictInt, ValidationError, model_validator
+from pydantic import (
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationError,
+    model_serializer,
+    model_validator,
+)
 
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
@@ -121,6 +128,14 @@ from aipc.hardening.env_isolation import (
 )
 from aipc.hardening.errors import ChildEnvironmentIsolationError, SecretExposureError
 from aipc.hardening.secrets import assert_no_secrets
+from aipc.review.bootstrap import (
+    BOOTSTRAP_MILESTONE,
+    bootstrap_review_trust,
+    bound_bootstrap_job,
+    claim_bootstrap_review,
+    native_bootstrap_submission,
+    require_bootstrap_job,
+)
 from aipc.review.consensus import (
     ConsensusDecision,
     ConsensusEngine,
@@ -144,13 +159,14 @@ from aipc.review.governance_triage import (
     evaluate_review_triage,
 )
 from aipc.review.llm import subscription_transports as _sub_tr
-from aipc.review.llm.errors import LLMReviewError
+from aipc.review.llm.errors import LLMConfigurationError, LLMReviewError
 from aipc.review.llm.models import (
     LLMReviewerConfig,
     LLMReviewRawResult,
     LLMReviewRequest,
     ReviewProposal,
 )
+from aipc.review.llm.request import build_request
 from aipc.review.llm.subscription_transports import (
     LIVE_REVIEW_UNVERIFIED,
     AntigravitySubscriptionReviewerTransport,
@@ -161,7 +177,13 @@ from aipc.review.llm.subscription_transports import (
     snapshot_candidate_workspace,
 )
 from aipc.review.llm.transport import LLMReviewerTransport
-from aipc.review.models import BoundReview, Digest, PhaseGateDecision, ReviewContext
+from aipc.review.models import (
+    BootstrapReviewContext,
+    BoundReview,
+    Digest,
+    PhaseGateDecision,
+    ReviewSubject,
+)
 from aipc.review.reviewer import DeterministicReviewer, bind_review
 from aipc.storage.json_store import load_json, write_json_atomic
 from aipc.version.models import Commit
@@ -330,9 +352,12 @@ class SessionIsolationAuditReceipt(CanonicalRecord):
     audit_id: NonBlank
     task_id: NonBlank
     candidate_commit_sha: Commit
-    worker_agent_id: NonBlank
-    worker_provider_family: NonBlank
+    worker_agent_id: NonBlank | None
+    worker_provider_family: NonBlank | None
     worker_session_id: str | None = None
+    bootstrap_author_id: NonBlank | None = None
+    bootstrap_author_provider_family: NonBlank | None = None
+    bootstrap_author_session_id: NonBlank | None = None
     planner_provider_family: str | None = None
     planner_session_id: str | None = None
     reviewer_binding_id: NonBlank
@@ -352,8 +377,31 @@ class SessionIsolationAuditReceipt(CanonicalRecord):
     rejection_code: ReviewerRejectionCode | None = None
     rejection_reason: str | None = None
 
+    @model_serializer(mode="wrap")
+    def omit_unused_bootstrap_fields(self, handler):
+        data = handler(self)
+        if self.bootstrap_author_id is None:
+            for key in (
+                "bootstrap_author_id",
+                "bootstrap_author_provider_family",
+                "bootstrap_author_session_id",
+            ):
+                data.pop(key, None)
+        return data
+
     @model_validator(mode="after")
     def validate_receipt(self) -> Self:
+        author = (
+            self.bootstrap_author_id,
+            self.bootstrap_author_provider_family,
+            self.bootstrap_author_session_id,
+        )
+        worker = (self.worker_agent_id, self.worker_provider_family)
+        if any(author):
+            if not all(author) or any((*worker, self.worker_session_id)):
+                raise ValueError("bootstrap review audit cannot claim Worker authorship")
+        elif not all(worker):
+            raise ValueError("Worker review audit requires Worker identity and provider")
         assert_no_secrets(self.model_dump(mode="json"))
         return self
 
@@ -433,6 +481,17 @@ class SubscriptionReviewerGateDecision(CanonicalRecord):
                     "PASS gate_outcome requires PhaseGateDecision matching review and provenance"
                 )
             audit = self.session_audit
+            author = audit.bootstrap_author_id or audit.worker_agent_id
+            author_family = audit.bootstrap_author_provider_family or audit.worker_provider_family
+            if (prov.bootstrap_evidence_digest is not None) != (
+                audit.bootstrap_author_id is not None
+            ):
+                raise ValueError("review gate provenance and authorship audit disagree")
+            if audit.bootstrap_author_id is not None and (
+                audit.reviewer_provider_family != "openai_codex"
+                or self.review_result.metadata.get("response_id") != audit.reviewer_session_id
+            ):
+                raise ValueError("bootstrap PASS requires the actual Codex session")
             if (
                 audit.task_id != self.task_id
                 or audit.candidate_commit_sha != self.candidate_commit_sha
@@ -442,16 +501,21 @@ class SubscriptionReviewerGateDecision(CanonicalRecord):
                 or audit.workspace_mutated is not False
                 or audit.workspace_snapshot_before_sha256 != audit.workspace_snapshot_after_sha256
                 or audit.independence_level not in ("cross_provider", "reduced_independence")
-                or audit.reviewer_binding_id == audit.worker_agent_id
-                or audit.reviewer_provider_id == audit.worker_agent_id
-                or audit.reviewer_session_id in (audit.worker_session_id, audit.planner_session_id)
+                or audit.reviewer_binding_id == author
+                or audit.reviewer_provider_id == author
+                or audit.reviewer_session_id
+                in (
+                    audit.worker_session_id,
+                    audit.planner_session_id,
+                    audit.bootstrap_author_session_id,
+                )
                 or audit.rejection_code is not None
                 or audit.rejection_reason is not None
             ):
                 raise ValueError("PASS gate_outcome failed SessionIsolationAuditReceipt validation")
             if audit.independence_level == "cross_provider" and (
                 audit.reduced_independence is not False
-                or audit.reviewer_provider_family == audit.worker_provider_family
+                or audit.reviewer_provider_family == author_family
             ):
                 raise ValueError(
                     "PASS gate_outcome cross_provider audit requires distinct provider families"
@@ -564,6 +628,29 @@ def _classify_cli_error(stderr_text: str) -> str:
     return "service"
 
 
+def _codex_bootstrap_output(stdout: str) -> tuple[str, str]:
+    """Read actual provider-session identity and final message from native JSONL events."""
+    threads: list[str] = []
+    messages: list[str] = []
+    completed = False
+    try:
+        for line in stdout.splitlines():
+            event = json.loads(line)
+            if event.get("type") == "thread.started":
+                threads.append(str(UUID(event["thread_id"])))
+            elif event.get("type") == "item.completed":
+                item = event.get("item", {})
+                if item.get("type") == "agent_message":
+                    messages.append(item["text"])
+            elif event.get("type") == "turn.completed":
+                completed = True
+        if len(threads) != 1 or not messages or not completed:
+            raise ValueError("missing Codex event")
+        return threads[0], _strip_code_fences(messages[-1])
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise LLMReviewError("response_identity") from exc
+
+
 def _build_codex_cli_runner(
     reviewer_config: SubscriptionReviewerConfig,
     *,
@@ -635,6 +722,8 @@ def _build_codex_cli_runner(
                 argv.extend(["--add-dir", str(add_dir)])
             if effective_model is not None:
                 argv.extend(["-m", effective_model])
+            if request.manifest.bootstrap_author_id is not None:
+                argv.append("--json")
             argv.extend(["--output-schema", str(schema_path), "-"])
             assert_argv_no_credentials(argv)
 
@@ -652,7 +741,12 @@ def _build_codex_cli_runner(
         if returncode != 0:
             raise LLMReviewError(_classify_cli_error(stderr_text))
 
-        payload_text = _strip_code_fences(stdout_text)
+        if request.manifest.bootstrap_author_id is not None:
+            session_id, payload_text = _codex_bootstrap_output(stdout_text)
+            if session_id in reviewer_config.worker_session_ids:
+                raise LLMReviewError("response_identity")
+        else:
+            payload_text = _strip_code_fences(stdout_text)
         return LLMReviewRawResult(
             request_id=request.request_id,
             provider=reviewer_config.llm_config.provider,
@@ -841,7 +935,7 @@ class IndependentSubscriptionReviewerGate:
 
     def evaluate(
         self,
-        context: ReviewContext,
+        context: ReviewSubject,
         *,
         expected_candidate_sha: str | None = None,
         worker_agent_id: str | None = None,
@@ -862,17 +956,23 @@ class IndependentSubscriptionReviewerGate:
 
         task_id = context.task.task_id
         candidate_sha = context.checkpoint.git_commit
-        worker_id = worker_agent_id or context.agent_result.agent_id
-        effective_worker_family = _normalize_family(
-            worker_provider_family
-            or str(context.agent_result.metadata.get("provider_family") or "")
-            or str(context.agent_result.provider or "google")
-        )
-        effective_worker_session = worker_session_id or (
-            str(context.agent_result.metadata.get("session_id"))
-            if context.agent_result.metadata.get("session_id")
-            else None
-        )
+        bootstrap = context.bootstrap if isinstance(context, BootstrapReviewContext) else None
+        if bootstrap is not None:
+            worker_id = bootstrap.author_id
+            effective_worker_family = _normalize_family(bootstrap.author_provider)
+            effective_worker_session = bootstrap.author_session_id
+        else:
+            worker_id = worker_agent_id or context.agent_result.agent_id
+            effective_worker_family = _normalize_family(
+                worker_provider_family
+                or str(context.agent_result.metadata.get("provider_family") or "")
+                or str(context.agent_result.provider or "google")
+            )
+            effective_worker_session = worker_session_id or (
+                str(context.agent_result.metadata.get("session_id"))
+                if context.agent_result.metadata.get("session_id")
+                else None
+            )
         effective_planner_family = (
             _normalize_family(planner_provider_family)
             if planner_provider_family
@@ -1015,6 +1115,10 @@ class IndependentSubscriptionReviewerGate:
 
         binding = role_decision.selected_binding
         reviewer_family = _normalize_family(binding.provider_family)
+        if bootstrap is not None and reviewer_family != "openai_codex":
+            raise ValueError(
+                "bootstrap independent review requires the qualified native Codex binding"
+            )
         att_num = checked_ctx.task.attempt
         fresh_nonce = uuid4().hex[:8]
         default_sess = (
@@ -1173,6 +1277,7 @@ class IndependentSubscriptionReviewerGate:
             model=binding.model_id,
             timeout_seconds=float(self.config.timeout_seconds),
             max_request_bytes=self.config.max_prompt_bytes,
+            schema_retries=0 if bootstrap is not None else 1,
         )
         sub_cfg = SubscriptionReviewerConfig(
             llm_config=llm_cfg,
@@ -1197,7 +1302,24 @@ class IndependentSubscriptionReviewerGate:
             transport,
             audit_root=audit_root,
         )
+        if bootstrap is not None:
+            build_request(checked_ctx, llm_cfg)
+            claim_bootstrap_review(checked_ctx)
         semantic_review = sub_reviewer.review(checked_ctx)
+        if bootstrap is not None and semantic_review.verdict in ("PASS", "REVISE"):
+            actual_session = semantic_review.metadata.get("response_id")
+            if (
+                not isinstance(actual_session, str)
+                or not actual_session
+                or actual_session.casefold()
+                in {
+                    session.casefold()
+                    for session in (effective_worker_session, effective_planner_session)
+                    if session
+                }
+            ):
+                raise ValueError("native Codex bootstrap reviewer session is unverified or shared")
+            reviewer_session_id = actual_session
 
         after_snap = snapshot_candidate_workspace(c_root)
         after_hash = _hash_snapshot(after_snap)
@@ -1382,9 +1504,16 @@ class IndependentSubscriptionReviewerGate:
             audit_id=f"aud-{task_id}-att-{checked_ctx.task.attempt:02d}-{candidate_sha[:8]}",
             task_id=task_id,
             candidate_commit_sha=candidate_sha,
-            worker_agent_id=worker_id,
-            worker_provider_family=effective_worker_family,
-            worker_session_id=effective_worker_session,
+            worker_agent_id=worker_id if bootstrap is None else None,
+            worker_provider_family=effective_worker_family if bootstrap is None else None,
+            worker_session_id=effective_worker_session if bootstrap is None else None,
+            bootstrap_author_id=bootstrap.author_id if bootstrap is not None else None,
+            bootstrap_author_provider_family=effective_worker_family
+            if bootstrap is not None
+            else None,
+            bootstrap_author_session_id=bootstrap.author_session_id
+            if bootstrap is not None
+            else None,
             planner_provider_family=effective_planner_family,
             planner_session_id=effective_planner_session,
             reviewer_binding_id=binding.binding_id,
@@ -1436,7 +1565,9 @@ class IndependentSubscriptionReviewerGate:
                 update={"state": checked_ctx.state.model_copy(update={"last_review": None})}
             )
         )
-        if final_review.review_id.startswith("reference-"):
+        if bootstrap is not None:
+            final_review = final_review.model_copy(update={"review_id": semantic_review.review_id})
+        elif final_review.review_id.startswith("reference-"):
             final_review = final_review.model_copy(
                 update={"review_id": "reference-" + context_fingerprint(gate_ctx)}
             )
@@ -1447,7 +1578,11 @@ class IndependentSubscriptionReviewerGate:
                 authority=self.config.reviewer_authority,
                 reviewed=review_provenance(gate_ctx),
             )
-            gate_dec = self.phase_gate.evaluate(bound, gate_ctx)
+            if bootstrap is None:
+                gate_dec = self.phase_gate.evaluate(bound, gate_ctx)
+            else:
+                with native_bootstrap_submission(bound):
+                    gate_dec = self.phase_gate.evaluate(bound, gate_ctx)
         except (ReviewContextError, PhaseGateError) as exc:
             failed_audit = session_audit.model_copy(
                 update={
@@ -1492,7 +1627,7 @@ class IndependentSubscriptionReviewerGate:
 
     def _build_objective_companion_review(
         self,
-        context: ReviewContext,
+        context: ReviewSubject,
         semantic_review: ReviewResult,
     ) -> ReviewResult:
         """Build objective companion review enforcing context.rules and global checks."""
@@ -1559,7 +1694,7 @@ class IndependentSubscriptionReviewerGate:
     def _fail_closed(
         self,
         *,
-        context: ReviewContext,
+        context: ReviewSubject,
         candidate_sha: str,
         worker_id: str,
         worker_family: str,
@@ -1615,13 +1750,19 @@ class IndependentSubscriptionReviewerGate:
                 },
             )
 
+        bootstrap = context.bootstrap if isinstance(context, BootstrapReviewContext) else None
         audit = SessionIsolationAuditReceipt(
             audit_id=f"aud-{context.task.task_id}-att-{context.task.attempt:02d}-{candidate_sha[:8]}",
             task_id=context.task.task_id,
             candidate_commit_sha=candidate_sha,
-            worker_agent_id=worker_id,
-            worker_provider_family=worker_family,
-            worker_session_id=worker_session,
+            worker_agent_id=worker_id if bootstrap is None else None,
+            worker_provider_family=worker_family if bootstrap is None else None,
+            worker_session_id=worker_session if bootstrap is None else None,
+            bootstrap_author_id=bootstrap.author_id if bootstrap is not None else None,
+            bootstrap_author_provider_family=worker_family if bootstrap is not None else None,
+            bootstrap_author_session_id=bootstrap.author_session_id
+            if bootstrap is not None
+            else None,
             planner_provider_family=planner_family,
             planner_session_id=planner_session,
             reviewer_binding_id=binding.binding_id if binding is not None else "none",
@@ -1709,7 +1850,7 @@ class C7ReviewJob(CanonicalRecord):
 
     schema_version: Literal["1.0"] = "1.0"
     job_id: NonBlank
-    review_context: ReviewContext
+    review_context: ReviewSubject
     gate_config: SubscriptionReviewerGateConfig
     expected_candidate_sha: Commit
     worker_agent_id: NonBlank | None = None
@@ -1738,9 +1879,33 @@ class C7ReviewJob(CanonicalRecord):
             raise ValueError("task_contract.task_id must match review_context.task.task_id")
         if self.task_contract.phase_id != self.review_context.task.phase_id:
             raise ValueError("task_contract.phase_id must match review_context.task.phase_id")
-        recorded_session = self.review_context.agent_result.metadata.get("session_id")
-        if recorded_session and self.worker_session_id not in (None, recorded_session):
-            raise ValueError("worker session does not match the canonical Worker record")
+        if isinstance(self.review_context, BootstrapReviewContext):
+            if (
+                any((self.worker_agent_id, self.worker_provider_family, self.worker_session_id))
+                or self.task_contract.milestone_id != BOOTSTRAP_MILESTONE
+                or self.trust_context.expected_milestone_id != BOOTSTRAP_MILESTONE
+                or self.trust_context.expected_approval_id != self.task_contract.approval_id
+                or self.trust_context.approval_path
+                != Path(self.task_contract.approval_evidence_path or ".")
+                or self.expected_candidate_sha != self.review_context.bootstrap.candidate_sha
+                or not self.task_contract.require_independent_review
+                or set(self.task_contract.in_scope)
+                != set(self.review_context.bootstrap.allowed_paths)
+                or not self.explicit_binding_id
+                or not self.gate_config.require_deterministic_objective_check
+                or Path(self.gate_config.candidate_worktree).resolve()
+                != Path(self.review_context.task.workspace).resolve()
+            ):
+                raise ValueError("invalid Commander bootstrap reviewer job binding")
+        else:
+            if BOOTSTRAP_MILESTONE in (
+                self.task_contract.milestone_id,
+                self.trust_context.expected_milestone_id,
+            ):
+                raise ValueError("Worker jobs cannot use the bootstrap review authority")
+            recorded_session = self.review_context.agent_result.metadata.get("session_id")
+            if recorded_session and self.worker_session_id not in (None, recorded_session):
+                raise ValueError("worker session does not match the canonical Worker record")
         if self.gate_config.operating_profile != "subscription_only":
             raise ValueError("operating_profile must be 'subscription_only'")
         if self.gate_config.allow_api_key_fallback:
@@ -2061,10 +2226,21 @@ def _assert_safe_output_path(
 def run_subscription_reviewer_job(
     job_path: Path | str,
     *,
+    bootstrap_trust: tuple[Path, str] | None = None,
     runtime_probe: RuntimeProbeCallable | None = None,
     transport_factory: TransportFactoryCallable | None = None,
 ) -> tuple[int, C7ReviewerCliReceipt | None]:
     """Validate and execute a C7ReviewJob via IndependentSubscriptionReviewerGate."""
+    if bootstrap_trust is not None:
+        try:
+            with bootstrap_review_trust(*bootstrap_trust):
+                return _run_subscription_reviewer_job(job_path, runtime_probe, transport_factory)
+        except (OSError, ValueError):
+            return EXIT_MALFORMED_JOB, None
+    return _run_subscription_reviewer_job(job_path, runtime_probe, transport_factory)
+
+
+def _run_subscription_reviewer_job(job_path, runtime_probe, transport_factory):
     try:
         raw_job = load_json(Path(job_path))
         assert_no_secrets(raw_job)
@@ -2118,6 +2294,16 @@ def run_subscription_reviewer_job(
         )
     except (ValueError, SubscriptionReviewerGateError):
         return EXIT_MALFORMED_JOB, None
+
+    bootstrap = isinstance(job.review_context, BootstrapReviewContext)
+    if bootstrap:
+        try:
+            require_bootstrap_job(
+                job.review_context, job_digest, gate_receipt_path, cli_receipt_path
+            )
+            checked_context(job.review_context)
+        except (OSError, ValueError, StateError, ReviewContextError):
+            return EXIT_MALFORMED_JOB, None
 
     def _emit_and_return(
         *,
@@ -2219,20 +2405,21 @@ def run_subscription_reviewer_job(
             transport_factory=effective_transport_factory,
             exclusive_receipt_creation=True,
         )
-        decision = gate.evaluate(
-            job.review_context,
-            expected_candidate_sha=job.expected_candidate_sha,
-            worker_agent_id=job.worker_agent_id,
-            worker_provider_family=job.worker_provider_family,
-            worker_session_id=job.worker_session_id,
-            planner_provider_family=job.planner_provider_family,
-            planner_session_id=job.planner_session_id,
-            proposed_reviewer_session_id=job.proposed_reviewer_session_id,
-            inherited_chat_history=False,
-            read_only_sandbox=True,
-            attempted_binding_ids=job.attempted_binding_ids,
-            explicit_binding_id=job.explicit_binding_id,
-        )
+        with bound_bootstrap_job(job_digest):
+            decision = gate.evaluate(
+                job.review_context,
+                expected_candidate_sha=job.expected_candidate_sha,
+                worker_agent_id=job.worker_agent_id,
+                worker_provider_family=job.worker_provider_family,
+                worker_session_id=job.worker_session_id,
+                planner_provider_family=job.planner_provider_family,
+                planner_session_id=job.planner_session_id,
+                proposed_reviewer_session_id=job.proposed_reviewer_session_id,
+                inherited_chat_history=False,
+                read_only_sandbox=True,
+                attempted_binding_ids=job.attempted_binding_ids,
+                explicit_binding_id=job.explicit_binding_id,
+            )
 
         post_hash = _hash_snapshot(snapshot_candidate_workspace(c_root))
         tree_mutated = pre_hash != post_hash
@@ -2269,6 +2456,17 @@ def run_subscription_reviewer_job(
             exit_code = EXIT_REVISE_OR_BLOCKED
             cli_outcome: ReviewerGateOutcome = "BLOCKED"
             reasons = (*decision.reasons, f"Governance triage failed: {triage_error}")
+        elif (
+            bootstrap
+            and triage_decision is not None
+            and (triage_decision.release_blockers or triage_decision.needs_triage_findings)
+        ):
+            exit_code = EXIT_REVISE_OR_BLOCKED
+            cli_outcome = "BLOCKED"
+            reasons = (
+                *decision.reasons,
+                "Bootstrap governance findings require Commander disposition.",
+            )
         elif decision.gate_outcome == "PASS":
             exit_code = EXIT_PASS
             cli_outcome = "PASS"
@@ -2298,6 +2496,10 @@ def run_subscription_reviewer_job(
         )
     except SubscriptionReviewerGateError:
         return EXIT_MALFORMED_JOB, None
+    except (OSError, ValueError, LLMConfigurationError):
+        if not bootstrap:
+            raise
+        return EXIT_MALFORMED_JOB, None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2307,8 +2509,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Run the C.7 RCE01 Independent Subscription Reviewer Gate CLI.",
     )
     parser.add_argument("review_job", type=Path, help="Path to C7ReviewJob JSON file.")
+    parser.add_argument("--bootstrap-trust", type=Path)
+    parser.add_argument("--bootstrap-trust-sha256")
     args = parser.parse_args(list(argv) if argv is not None else None)
-    exit_code, receipt = run_subscription_reviewer_job(args.review_job)
+    if (args.bootstrap_trust is None) != (args.bootstrap_trust_sha256 is None):
+        parser.error("bootstrap trust file and independent SHA-256 pin must be supplied together")
+    trust = (args.bootstrap_trust, args.bootstrap_trust_sha256) if args.bootstrap_trust else None
+    exit_code, receipt = run_subscription_reviewer_job(args.review_job, bootstrap_trust=trust)
     summary: dict[str, Any] = {
         "exit_code": exit_code,
         "gate_outcome": receipt.gate_outcome if receipt is not None else "MALFORMED_JOB",

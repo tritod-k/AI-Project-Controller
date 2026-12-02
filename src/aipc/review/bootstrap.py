@@ -1,0 +1,498 @@
+"""Native Commander authority and integrity-bound Supervisor review evidence."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Self
+
+from pydantic import Field, model_validator
+
+from aipc.domain.models import CanonicalRecord, NonBlank, Timestamp
+from aipc.evidence.git_diff import observe_git
+from aipc.evidence.models import ArtifactRecord, EvidenceBundle, EvidenceItem, TestEvidence
+from aipc.evidence.paths import authorized_root, check_ancestors, exclusive_directory, source_file
+from aipc.evidence.test_parser import PytestResultParser
+from aipc.review.models import (
+    BootstrapReviewContext,
+    BootstrapReviewPreparation,
+    BoundReview,
+    Digest,
+)
+
+if TYPE_CHECKING:
+    from aipc.review.trusted_acceptance_harness import CriterionExecutionReceipt
+
+BOOTSTRAP_MILESTONE = "v141-bootstrap-review"
+BOOTSTRAP_TASK_TYPE = "supervisor_bootstrap_review"
+BOOTSTRAP_AUTHORSHIP = "SUPERVISOR_AUTHORED_BOOTSTRAP"
+_MAX_METADATA_BYTES = 128 * 1024
+
+
+def _canonical(value: CanonicalRecord) -> bytes:
+    return json.dumps(
+        value.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode()
+
+
+def _read(path: Path, limit: int) -> bytes:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("bootstrap paths must be absolute and traversal-free")
+    path = source_file(authorized_root(path.parent), path.name)
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("bootstrap input exceeds its byte budget")
+    return raw
+
+
+class BootstrapReviewAuthority(CanonicalRecord):
+    """Commander grant dedicated to a single review of one exact bootstrap."""
+
+    purpose: Literal["AIPC_SUPERVISOR_BOOTSTRAP_REVIEW_V1"] = "AIPC_SUPERVISOR_BOOTSTRAP_REVIEW_V1"
+    commander_id: NonBlank
+    approval_id: NonBlank
+    project_id: NonBlank
+    phase_id: NonBlank
+    task_id: NonBlank
+    issued_at: Timestamp
+    expires_at: Timestamp
+    context_sha256: Digest
+    job_sha256: Digest
+    harness_sha256: Digest
+    reviewer_invocations: Literal[1] = 1
+
+    @model_validator(mode="after")
+    def bounded_window(self) -> Self:
+        if not timedelta(0) < self.expires_at - self.issued_at <= timedelta(days=1):
+            raise ValueError("invalid bootstrap authority validity window")
+        return self
+
+
+class SignedBootstrapReviewAuthority(CanonicalRecord):
+    approval: BootstrapReviewAuthority
+    hmac_sha256: Digest
+
+
+class BootstrapReviewTrust(CanonicalRecord):
+    """Private Controller input pinned independently of the review job."""
+
+    grant_path: Path
+    grant_sha256: Digest
+    hmac_key_path: Path
+    expected_commander_id: NonBlank
+    gate_receipt_path: Path
+    cli_receipt_path: Path
+    invocation_claim_path: Path
+    excluded_roots: tuple[Path, ...] = Field(min_length=2)
+
+
+class _ActiveTrust:
+    def __init__(self, trust: BootstrapReviewTrust, root: Path):
+        self.config = trust
+        self.root = root
+
+
+_trust: ContextVar[_ActiveTrust | None] = ContextVar("bootstrap_review_trust", default=None)
+
+
+def _check_private(path: Path, root: Path) -> None:
+    check_ancestors(path)
+    if not path.is_absolute() or ".." in path.parts or not path.is_relative_to(root):
+        raise ValueError("bootstrap grant, claim and output must use the private Controller root")
+
+
+@contextmanager
+def bootstrap_review_trust(spec_path: Path, expected_sha256: str) -> Iterator[None]:
+    """Establish trust from an operator-chosen file and separately pinned digest."""
+    raw = _read(spec_path, _MAX_METADATA_BYTES)
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256):
+        raise ValueError("bootstrap Controller trust specification digest mismatch")
+    config = BootstrapReviewTrust.model_validate_json(raw)
+    root = authorized_root(spec_path.parent)
+    for excluded in config.excluded_roots:
+        if not excluded.is_absolute() or root.is_relative_to(excluded.resolve()):
+            raise ValueError("bootstrap trust files cannot reside inside a protected root")
+    paths = (
+        spec_path,
+        config.grant_path,
+        config.gate_receipt_path,
+        config.cli_receipt_path,
+        config.invocation_claim_path,
+    )
+    if len(set(paths)) != len(paths) or config.hmac_key_path in paths:
+        raise ValueError("bootstrap trust files must be distinct")
+    for path in paths:
+        _check_private(path, root)
+    handle = _trust.set(_ActiveTrust(config, root))
+    try:
+        yield
+    finally:
+        _trust.reset(handle)
+
+
+def sign_bootstrap_review_authority(
+    approval: BootstrapReviewAuthority, key_path: Path, *, forbidden_roots: tuple[Path, ...]
+) -> SignedBootstrapReviewAuthority:
+    """Operator-owned signing function. The Controller verifies with the same private key."""
+    from aipc.controller.milestone_authorization import load_operator_hmac_key
+
+    approval = BootstrapReviewAuthority.model_validate(approval)
+    key = load_operator_hmac_key(key_path, forbidden_roots=forbidden_roots)
+    return SignedBootstrapReviewAuthority(
+        approval=approval, hmac_sha256=hmac.digest(key, _canonical(approval), "sha256").hex()
+    )
+
+
+def _authenticated_grant() -> BootstrapReviewAuthority:
+    from aipc.controller.milestone_authorization import load_operator_hmac_key
+    from aipc.domain.errors import StateError
+
+    trust = _trust.get()
+    if trust is None:
+        raise ValueError("missing independent Controller bootstrap trust")
+    raw = _read(trust.config.grant_path, _MAX_METADATA_BYTES)
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), trust.config.grant_sha256):
+        raise ValueError("bootstrap authority file digest mismatch")
+    signed = SignedBootstrapReviewAuthority.model_validate_json(raw)
+    approval = signed.approval
+    try:
+        key = load_operator_hmac_key(
+            trust.config.hmac_key_path, forbidden_roots=trust.config.excluded_roots
+        )
+    except StateError as exc:
+        raise ValueError("bootstrap Controller key policy rejected the key reference") from exc
+    authenticated = hmac.digest(key, _canonical(approval), "sha256").hex()
+    now = datetime.now(UTC)
+    if (
+        not hmac.compare_digest(signed.hmac_sha256, authenticated)
+        or approval.commander_id != trust.config.expected_commander_id
+        or not approval.issued_at <= now < approval.expires_at
+    ):
+        raise ValueError("invalid, expired or mismatched Commander bootstrap authority")
+    return approval
+
+
+def require_bootstrap_identity(
+    *,
+    project_id: str | None,
+    approval_id: str | None = None,
+    approval_path: Path | str | None = None,
+    phase_id: str | None = None,
+    task_id: str | None = None,
+) -> BootstrapReviewAuthority:
+    approval = _authenticated_grant()
+    trust = _trust.get()
+    assert trust is not None
+    if (
+        project_id is not None
+        and project_id != approval.project_id
+        or approval_id is not None
+        and approval_id != approval.approval_id
+        or approval_path is not None
+        and Path(approval_path) != trust.config.grant_path
+        or phase_id is not None
+        and phase_id != approval.phase_id
+        or task_id is not None
+        and task_id != approval.task_id
+    ):
+        raise ValueError("bootstrap Commander authority identity mismatch")
+    return approval
+
+
+def require_bootstrap_authority(context: BootstrapReviewContext) -> BootstrapReviewAuthority:
+    approval = require_bootstrap_identity(
+        project_id=context.task.project_id,
+        phase_id=context.task.phase_id,
+        task_id=context.task.task_id,
+    )
+    trust = _trust.get()
+    assert trust is not None
+    candidate = Path(context.task.workspace).resolve()
+    evidence = Path(context.evidence_root).resolve()
+    if (
+        candidate not in {path.resolve() for path in trust.config.excluded_roots}
+        or evidence.is_relative_to(trust.root)
+        or trust.root.is_relative_to(evidence)
+        or candidate.is_relative_to(trust.root)
+        or trust.config.hmac_key_path.resolve().is_relative_to(evidence)
+    ):
+        raise ValueError("bootstrap trust must isolate the Candidate and reviewer evidence")
+    canonical_context = context.model_copy(
+        update={"state": context.state.model_copy(update={"last_review": None})}
+    )
+    if not hmac.compare_digest(
+        approval.context_sha256, hashlib.sha256(_canonical(canonical_context)).hexdigest()
+    ):
+        raise ValueError("Commander bootstrap authority does not match the exact review subject")
+    return approval
+
+
+_job_binding: ContextVar[str | None] = ContextVar("bootstrap_reviewer_job", default=None)
+
+
+def require_bootstrap_job(
+    context: BootstrapReviewContext, job_digest: str, gate_receipt: Path, cli_receipt: Path
+) -> None:
+    approval = require_bootstrap_authority(context)
+    trust = _trust.get()
+    assert trust is not None
+    if (
+        not hmac.compare_digest(approval.job_sha256, job_digest)
+        or gate_receipt != trust.config.gate_receipt_path
+        or cli_receipt != trust.config.cli_receipt_path
+    ):
+        raise ValueError("Commander bootstrap authority does not bind this reviewer job")
+    _check_private(cli_receipt, trust.root)
+
+
+@contextmanager
+def bound_bootstrap_job(job_digest: str) -> Iterator[None]:
+    handle = _job_binding.set(job_digest)
+    try:
+        yield
+    finally:
+        _job_binding.reset(handle)
+
+
+def claim_bootstrap_review(context: BootstrapReviewContext) -> None:
+    approval = require_bootstrap_authority(context)
+    if _job_binding.get() != approval.job_sha256:
+        raise ValueError("bootstrap invocation requires the admitted native reviewer job")
+    trust = _trust.get()
+    assert trust is not None
+    path = trust.config.invocation_claim_path
+    check_ancestors(path)
+    with path.open("xb") as stream:
+        stream.write(_canonical(approval))
+
+
+def retained_bootstrap_gate(context: BootstrapReviewContext) -> tuple[bytes, Path, bytes]:
+    approval = require_bootstrap_authority(context)
+    trust = _trust.get()
+    assert trust is not None
+    if _read(trust.config.invocation_claim_path, _MAX_METADATA_BYTES) != _canonical(approval):
+        raise ValueError("native bootstrap review invocation claim is missing or mismatched")
+    path = trust.config.gate_receipt_path
+    cli_raw = _read(trust.config.cli_receipt_path, context.max_artifact_bytes)
+    sidecar = _read(Path(f"{trust.config.cli_receipt_path}.sha256"), 4096).decode()
+    if sidecar.split()[0:1] != [hashlib.sha256(cli_raw).hexdigest()]:
+        raise ValueError("native bootstrap CLI receipt integrity failure")
+    return _read(path, context.max_artifact_bytes), path, cli_raw
+
+
+_live_submission: ContextVar[BoundReview | None] = ContextVar("bootstrap_live_review", default=None)
+
+
+@contextmanager
+def native_bootstrap_submission(submission: BoundReview) -> Iterator[None]:
+    """Scope a freshly verified Codex result to the native gate's PhaseGate evaluation."""
+    handle = _live_submission.set(submission)
+    try:
+        yield
+    finally:
+        _live_submission.reset(handle)
+
+
+def load_retained_bootstrap_decision(context: BootstrapReviewContext):
+    from aipc.review.subscription_reviewer_gate import (
+        C7ReviewerCliReceipt,
+        SubscriptionReviewerGateDecision,
+    )
+
+    raw, path, cli_raw = retained_bootstrap_gate(context)
+    cli = C7ReviewerCliReceipt.model_validate_json(cli_raw)
+    approval = require_bootstrap_authority(context)
+    decision = SubscriptionReviewerGateDecision.model_validate_json(raw)
+    if (
+        decision.gate_outcome != "PASS"
+        or cli.gate_outcome != "PASS"
+        or cli.exit_code != 0
+        or cli.job_digest != approval.job_sha256
+        or cli.session_isolation_audit != decision.session_audit
+        or cli.phase_gate_decision != decision.phase_gate_decision
+        or cli.canonical_review != decision.review_result
+        or Path(decision.receipt_path) != path
+    ):
+        raise ValueError("retained native bootstrap review is missing or inconsistent")
+    return decision
+
+
+def verify_bootstrap_review_submission(
+    context: BootstrapReviewContext, submission: BoundReview
+) -> None:
+    review = submission.review
+    reviewer_session = review.metadata.get("reviewer_session_id")
+    if (
+        review.review_id.startswith("reference-")
+        or review.metadata.get("reviewer_provider_family") != "openai_codex"
+        or review.metadata.get("live_review_status") != "VERIFIED"
+        or review.metadata.get("response_id") != reviewer_session
+        or not isinstance(reviewer_session, str)
+        or not reviewer_session
+        or reviewer_session.casefold() == context.bootstrap.author_session_id.casefold()
+    ):
+        raise ValueError("bootstrap review does not prove a separate native Codex session")
+    if submission == _live_submission.get():
+        return
+    decision = load_retained_bootstrap_decision(context)
+    if (
+        decision.bound_review != submission
+        or decision.session_audit.bootstrap_author_session_id != context.bootstrap.author_session_id
+        or decision.session_audit.reviewer_session_id != reviewer_session
+    ):
+        raise ValueError("retained native bootstrap review is missing or inconsistent")
+
+
+def check_bootstrap_observations(
+    context: BootstrapReviewContext, evidence: dict[str, bytes]
+) -> None:
+    from aipc.controller.self_dev_runner import CandidateVerificationReceipt
+
+    bootstrap = context.bootstrap
+    workspace = authorized_root(Path(context.task.workspace))
+    git = observe_git(workspace, bootstrap.baseline_sha, context.max_artifact_bytes)
+    receipt = CandidateVerificationReceipt.model_validate_json(evidence["verification_receipt"])
+    changed = {change.path for change in git.evidence.changes}
+    if (
+        context.task.task_type != BOOTSTRAP_TASK_TYPE
+        or context.task.allowed_tools
+        or len(changed) != len(bootstrap.allowed_paths)
+        or changed != set(bootstrap.allowed_paths)
+        or any(change.change_type == "renamed" for change in git.evidence.changes)
+        or git.evidence.status != "collected"
+        or git.evidence.head != bootstrap.candidate_sha
+        or git.evidence.baseline != bootstrap.baseline_sha
+        or context.checkpoint.git_commit != bootstrap.candidate_sha
+        or bootstrap.baseline_sha == bootstrap.candidate_sha
+        or git.evidence != context.evidence.git
+        or git.status != b""
+        or evidence.get("git_status") != git.status
+        or evidence.get("git_diff") != git.diff
+        or evidence.get("git_summary") != git.summary
+        or receipt.candidate_sha != bootstrap.candidate_sha
+        or not receipt.passed
+        or receipt.exit_code != 0
+        or not receipt.import_origin_verified
+        or not receipt.sanitized_env_verified
+        or receipt.isolation_mode == "blocked"
+        or context.evidence.tests.parsed != bootstrap.tests
+        or bootstrap.tests.passed == 0
+        or bootstrap.tests.failed != 0
+    ):
+        raise ValueError("bootstrap Git scope, verification receipt or retained evidence mismatch")
+
+
+def build_bootstrap_evidence(
+    *,
+    context: BootstrapReviewPreparation,
+    verification_receipt_path: Path,
+    test_log_path: Path,
+    criterion_receipts: tuple[CriterionExecutionReceipt, ...] = (),
+) -> BootstrapReviewContext:
+    """Prepare transferable evidence exclusively. Authority is established after packaging."""
+    target = authorized_root(Path(context.evidence_root), must_exist=False)
+    workspace = authorized_root(Path(context.task.workspace))
+    if target.is_relative_to(workspace) or workspace.is_relative_to(target):
+        raise ValueError("bootstrap evidence and Candidate roots must be disjoint")
+    limit = context.max_artifact_bytes
+    git = observe_git(workspace, context.bootstrap.baseline_sha, limit)
+    test_log = _read(test_log_path, limit)
+    test_summary = PytestResultParser().parse(test_log.decode("utf-8"))
+    items: list[EvidenceItem] = []
+    artifacts: list[ArtifactRecord] = []
+    files: dict[str, bytes] = {}
+
+    def record(kind: str, name: str, raw: bytes) -> None:
+        files[name] = raw
+        items.append(EvidenceItem(evidence_id=kind, kind=kind, status="collected", path=name))
+        artifacts.append(
+            ArtifactRecord(
+                artifact_id=kind,
+                path=name,
+                kind=kind,
+                size=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),
+                source="bootstrap",
+            )
+        )
+
+    record("task", "task.json", _canonical(context.task))
+    record("bootstrap_evidence", "bootstrap-author.json", _canonical(context.bootstrap))
+    record(
+        "verification_receipt",
+        "candidate-verification.json",
+        _read(verification_receipt_path, limit),
+    )
+    record("git_status", "git-status.txt", git.status)
+    record("git_diff", "git.diff", git.diff)
+    record("git_summary", "git-summary.txt", git.summary)
+    record("test_log", "test.log", test_log)
+    record("commands", "commands.json", b'{"commands":[],"source":"bootstrap_evidence"}')
+    grouped: dict[str, list[dict]] = {}
+    for receipt in criterion_receipts:
+        if (
+            receipt.candidate_sha != context.bootstrap.candidate_sha
+            or receipt.task_id != context.task.task_id
+            or receipt.phase_id != context.task.phase_id
+            or receipt.attempt != context.task.attempt
+            or not receipt.passed
+            or receipt.exit_code != 0
+            or receipt.source_tree_sha256 is None
+            or receipt.test_file_sha256 is None
+            or receipt.log_sha256 is None
+        ):
+            raise ValueError(
+                "bootstrap criterion receipt must be exact-source, successful and bound"
+            )
+        grouped.setdefault(receipt.criterion_id, []).append(
+            receipt.model_dump(mode="json") | {"status": "PASS"}
+        )
+    for index, (criterion, summaries) in enumerate(sorted(grouped.items()), 1):
+        record(
+            f"criterion-{criterion}", f"criterion-{index:03d}.json", json.dumps(summaries).encode()
+        )
+    record(
+        "artifact_index",
+        "artifacts.json",
+        json.dumps({"artifacts": [a.model_dump(mode="json") for a in artifacts]}).encode(),
+    )
+    for kind in ("raw_output", "terminal_log"):
+        items.append(
+            EvidenceItem(
+                evidence_id=kind, kind=kind, status="unavailable", reason="no Worker execution"
+            )
+        )
+    bundle = EvidenceBundle(
+        project_id=context.task.project_id,
+        run_id=context.state.run_id,
+        phase_id=context.task.phase_id,
+        attempt=context.task.attempt,
+        task_id=context.task.task_id,
+        status="PARTIAL",
+        git=git.evidence,
+        tests=TestEvidence(
+            structured=context.bootstrap.tests,
+            parsed=test_summary,
+            parse_status="collected",
+            log_ref="test.log",
+            agrees=context.bootstrap.tests == test_summary,
+        ),
+        commands=(),
+        items=tuple(items),
+        artifacts=tuple(artifacts),
+    )
+    prepared = BootstrapReviewContext(**context.model_dump(), evidence=bundle)
+    check_bootstrap_observations(prepared, {i.evidence_id: files[i.path] for i in items if i.path})
+    exclusive_directory(target)
+    files["manifest.json"] = _canonical(bundle)
+    for name, raw in files.items():
+        with (target / name).open("xb") as stream:
+            stream.write(raw)
+    return prepared

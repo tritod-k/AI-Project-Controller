@@ -9,10 +9,10 @@ from aipc.evidence.models import EvidenceBundle
 from aipc.evidence.paths import authorized_root, source_file
 from aipc.evidence.test_parser import PytestResultParser
 from aipc.review.errors import ReviewContextError
-from aipc.review.models import ReviewContext
+from aipc.review.models import BootstrapEvidence, BootstrapReviewContext, ReviewSubject
 
 
-def checked_evidence(context: ReviewContext) -> dict[str, bytes]:
+def checked_evidence(context: ReviewSubject) -> dict[str, bytes]:
     """Verify all indexed bytes; return availability-item bytes, never alter evidence."""
     try:
         root = authorized_root(Path(context.evidence_root))
@@ -46,10 +46,19 @@ def checked_evidence(context: ReviewContext) -> dict[str, bytes]:
         }
         if TaskRequest.model_validate_json(items["task"]) != context.task:
             raise ValueError("canonical task snapshot mismatch")
-        if AgentResult.model_validate_json(items["agent_result"]) != context.agent_result:
-            raise ValueError("canonical result snapshot mismatch")
+        if isinstance(context, BootstrapReviewContext):
+            if (
+                BootstrapEvidence.model_validate_json(items["bootstrap_evidence"])
+                != context.bootstrap
+            ):
+                raise ValueError("bootstrap author evidence snapshot mismatch")
+            command_source = "bootstrap_evidence"
+        else:
+            if AgentResult.model_validate_json(items["agent_result"]) != context.agent_result:
+                raise ValueError("canonical result snapshot mismatch")
+            command_source = "agent_result"
         expected_commands = dict(
-            source="agent_result", commands=[c.model_dump(mode="json") for c in manifest.commands]
+            source=command_source, commands=[c.model_dump(mode="json") for c in manifest.commands]
         )
         if json.loads(items["commands"]) != expected_commands:
             raise ValueError("command snapshot mismatch")

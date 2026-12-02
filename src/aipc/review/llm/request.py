@@ -3,6 +3,7 @@
 import hashlib
 import json
 
+from aipc.review.bootstrap import BOOTSTRAP_AUTHORSHIP
 from aipc.review.context import checked_context, context_fingerprint, digest
 from aipc.review.errors import ReviewContextError
 from aipc.review.evaluators import evaluate_criterion, test_outcome
@@ -14,6 +15,7 @@ from aipc.review.llm.models import (
     SelectedEvidence,
 )
 from aipc.review.llm.security import bounded, clean_json, redact
+from aipc.review.models import BootstrapReviewContext
 
 INSTRUCTIONS = """Independent review contract independent-review-v1.
 Review the current attempt against every supplied acceptance criterion. Return only
@@ -54,8 +56,12 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
     context, evidence = checked_context(context)
     if context.phase_stage != "AWAITING_REVIEW" or context.state.status != "RUNNING":
         raise ReviewContextError("independent review requires a running review-pending phase")
-    if config.reviewer_id == context.agent_result.agent_id:
-        raise LLMConfigurationError("reviewer identity must be independent of worker")
+    is_bootstrap = isinstance(context, BootstrapReviewContext)
+    author = context.bootstrap if is_bootstrap else None
+    result = None if is_bootstrap else context.agent_result
+    author_id = author.author_id if author is not None else result.agent_id
+    if config.reviewer_id == author_id:
+        raise LLMConfigurationError("reviewer identity must be independent of the author")
     phase = next(p for p in context.project.phases if p.id == context.task.phase_id)
     item_ids = {i.evidence_id for i in context.evidence.items}
     if config.evidence_ids is not None and (
@@ -70,7 +76,14 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
         for r in requirements
     ):
         raise LLMConfigurationError("unknown or duplicate semantic evidence requirement")
-    excluded = {"task", "agent_result", "commands", "artifact_index", "raw_output"}
+    excluded = {
+        "task",
+        "agent_result",
+        "bootstrap_evidence",
+        "commands",
+        "artifact_index",
+        "raw_output",
+    }
     budget = config.max_content_bytes
     selection, content = [], []
     artifacts = {a.path: a for a in context.evidence.artifacts}
@@ -113,7 +126,6 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
                 redacted=redacted,
             )
         )
-    result = context.agent_result
     body = dict(
         project_id=context.task.project_id,
         run_id=context.state.run_id,
@@ -123,7 +135,6 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
         attempt=context.task.attempt,
         git_commit=context.checkpoint.git_commit,
         task=dict(task_id=context.task.task_id, task_type=context.task.task_type),
-        worker=dict(agent_id=result.agent_id, provider=result.provider, model=config.worker_model),
         reviewer=dict(reviewer_id=config.reviewer_id, provider=config.provider, model=config.model),
         acceptance_criteria=[
             dict(
@@ -137,35 +148,51 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
             )
             for c in phase.acceptance_criteria
         ],
-        agent_result=dict(
-            status=result.status,
-            summary=bounded(redact(result.summary), 4096),
-            tests=result.tests.model_dump(mode="json") if result.tests else None,
-            errors=[bounded(redact(e), 1024) for e in result.errors[:32]],
-            worker_claimed_complete=result.worker_claimed_complete,
-        ),
         observations=dict(
             git=context.evidence.git.model_dump(mode="json"),
             tests=context.evidence.tests.model_dump(mode="json"),
-            command_exit_codes=[c.exit_code for c in result.commands],
+            command_exit_codes=[c.exit_code for c in result.commands] if result is not None else [],
             global_tests=test_outcome(context),
         ),
         evidence_selection=[i.model_dump(mode="json") for i in selection],
         bounded_evidence_content=content,
     )
+    instructions = INSTRUCTIONS
+    if author is None:
+        body["worker"] = dict(
+            agent_id=result.agent_id, provider=result.provider, model=config.worker_model
+        )
+        body["agent_result"] = dict(
+            status=result.status,
+            summary=bounded(redact(result.summary), 4096),
+            tests=result.tests.model_dump(mode="json") if result.tests else None,
+            errors=[bounded(redact(e), 1024) for e in result.errors[:32]],
+            worker_claimed_complete=result.worker_claimed_complete,
+        )
+    else:
+        body["authorship"] = {"category": BOOTSTRAP_AUTHORSHIP, **author.model_dump(mode="json")}
+        body["retained_evidence_directory"] = context.evidence_root
+        instructions = INSTRUCTIONS.replace(
+            "No tools,\nexecution, source writes, phase advancement or stable promotion "
+            "are authorized.",
+            "Read-only tools may inspect the complete retained git.diff, the matching checkout, "
+            "and the indexed verification evidence. Review every changed file. "
+            "Tests, source writes, phase advancement and stable promotion are forbidden. "
+            "Use only indexed criterion receipt citations to record behavioral checks.",
+        )
     # Redact all projected free text, including paths and observed Git metadata.
     body = clean_json(body)
     identity = sha(
-        (context_fingerprint(context) + digest(config) + INSTRUCTIONS + serialized(body)).encode()
+        (context_fingerprint(context) + digest(config) + instructions + serialized(body)).encode()
     )
     body["review_request_id"] = identity
     input_json = serialized(body)
-    if len(input_json.encode()) + len(INSTRUCTIONS.encode()) > config.max_request_bytes:
+    if len(input_json.encode()) + len(instructions.encode()) > config.max_request_bytes:
         raise LLMConfigurationError("bounded review request exceeds total byte budget")
     return LLMReviewRequest(
         request_id=identity,
         config=config,
-        instructions=INSTRUCTIONS,
+        instructions=instructions,
         input_json=input_json,
         manifest=ReviewRequestManifest(
             project_id=context.task.project_id,
@@ -173,15 +200,19 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
             phase_id=context.task.phase_id,
             attempt=context.task.attempt,
             task_id=context.task.task_id,
-            worker_agent_id=result.agent_id,
-            worker_provider=result.provider,
+            worker_agent_id=result.agent_id if result is not None else None,
+            worker_provider=result.provider if result is not None else None,
             worker_model=config.worker_model,
+            bootstrap_author_id=author.author_id if author else None,
+            bootstrap_author_provider=author.author_provider if author else None,
+            bootstrap_author_session_id=author.author_session_id if author else None,
             input_digest=sha(input_json.encode()),
-            instructions_digest=sha(INSTRUCTIONS.encode()),
+            instructions_digest=sha(instructions.encode()),
             config_digest=digest(config),
             context_digest=context_fingerprint(context),
             task_digest=digest(context.task),
-            agent_result_digest=digest(result),
+            agent_result_digest=digest(result) if result is not None else None,
+            bootstrap_evidence_digest=digest(author) if author else None,
             evidence_digest=digest(context.evidence),
             git_commit=context.checkpoint.git_commit,
             items=tuple(selection),

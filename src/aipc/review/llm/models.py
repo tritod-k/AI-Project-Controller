@@ -2,7 +2,14 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field, StrictBool, StrictInt, StringConstraints, field_validator
+from pydantic import (
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_serializer,
+)
 
 from aipc.domain.models import CanonicalRecord, NonBlank
 from aipc.review.models import Digest
@@ -54,18 +61,35 @@ class ReviewRequestManifest(CanonicalRecord):
     phase_id: NonBlank
     attempt: Annotated[StrictInt, Field(ge=1)]
     task_id: NonBlank
-    worker_agent_id: NonBlank
-    worker_provider: NonBlank
+    worker_agent_id: NonBlank | None
+    worker_provider: NonBlank | None
     worker_model: Identity | None
+    bootstrap_author_id: NonBlank | None = None
+    bootstrap_author_provider: NonBlank | None = None
+    bootstrap_author_session_id: NonBlank | None = None
     input_digest: Digest
     instructions_digest: Digest
     config_digest: Digest
     context_digest: Digest
     task_digest: Digest
-    agent_result_digest: Digest
+    agent_result_digest: Digest | None
+    bootstrap_evidence_digest: Digest | None = None
     evidence_digest: Digest
     git_commit: NonBlank
     items: tuple[SelectedEvidence, ...]
+
+    @model_serializer(mode="wrap")
+    def omit_unused_bootstrap_fields(self, handler):
+        data = handler(self)
+        if self.bootstrap_author_id is None:
+            for key in (
+                "bootstrap_author_id",
+                "bootstrap_author_provider",
+                "bootstrap_author_session_id",
+                "bootstrap_evidence_digest",
+            ):
+                data.pop(key, None)
+        return data
 
 
 class LLMReviewRequest(CanonicalRecord):

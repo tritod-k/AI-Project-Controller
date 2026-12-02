@@ -8,6 +8,7 @@ from aipc.review.evaluators import evaluate_criterion, test_outcome
 from aipc.review.llm.errors import LLMProposalError, LLMReviewError
 from aipc.review.llm.models import LLMReviewRawResult, ReviewProposal
 from aipc.review.llm.security import redact
+from aipc.review.models import ReviewContext
 from aipc.review.reviewer import blockers
 
 
@@ -26,13 +27,26 @@ def invalid_constant(_):
 
 def metadata(request, raw=None):
     body = json.loads(request.input_json)
+    worker = body.get("worker")
+    author_metadata = (
+        dict(
+            worker_agent_id=worker["agent_id"],
+            worker_provider=worker["provider"],
+            worker_model=request.config.worker_model,
+        )
+        if worker is not None
+        else dict(
+            authorship=body["authorship"]["category"],
+            author_id=request.manifest.bootstrap_author_id,
+            author_provider=request.manifest.bootstrap_author_provider,
+            author_session_id=request.manifest.bootstrap_author_session_id,
+        )
+    )
     return dict(
         reviewer_id=request.config.reviewer_id,
         review_provider=request.config.provider,
         review_model=request.config.model,
-        worker_agent_id=body["worker"]["agent_id"],
-        worker_provider=body["worker"]["provider"],
-        worker_model=request.config.worker_model,
+        **author_metadata,
         review_request_id=request.request_id,
         prompt_version=request.manifest.prompt_version,
         input_digest=request.manifest.input_digest,
@@ -177,11 +191,14 @@ def normalize(context, request, raw):
         raise LLMProposalError() from exc
     if test_outcome(context)[0] != "PASS":
         fixes.append("Required tests: " + test_outcome(context)[1])
-    if context.agent_result.status != "COMPLETED" or context.agent_result.errors:
-        fixes.append("Resolve worker completion/errors and recollect canonical evidence.")
+    if isinstance(context, ReviewContext):
+        if context.agent_result.status != "COMPLETED" or context.agent_result.errors:
+            fixes.append("Resolve worker completion/errors and recollect canonical evidence.")
     if context.evidence.errors:
         fixes.append("Resolve evidence collection errors and recollect evidence.")
-    if any(c.exit_code not in (0, None) for c in context.agent_result.commands):
+    if isinstance(context, ReviewContext) and any(
+        c.exit_code not in (0, None) for c in context.agent_result.commands
+    ):
         fixes.append("Resolve failed command observations and recollect evidence.")
     if context.evidence.git.status != "collected" or evidence.get("git_status") != b"":
         fixes.append("Collect clean Git evidence for the exact attempt commit.")
