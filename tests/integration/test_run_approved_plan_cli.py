@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from aipc.adapters.gemini.doctor import DEFAULT_CISL_VERIFIER_IMAGE, check_docker
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
     SandboxConstraintSummary,
@@ -369,20 +369,22 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     stale_review: bool,
 ) -> None:
     """Native approved-plan lifecycle with simulated provider transports."""
-    if real_docker and (
-        shutil.which("docker") is None
-        or subprocess.run(
-            ["docker", "image", "inspect", "aipc-cisl-verify:py313-v1"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        ).returncode
-        != 0
-    ):
-        pytest.skip("Qualified CISL test image is unavailable")
+    if real_docker:
+        docker = check_docker(image=DEFAULT_CISL_VERIFIER_IMAGE)
+        assert docker["qualified"], "The mandatory lifecycle case requires the CISL Docker image"
+        image_id = docker["image_id"]
+        assert isinstance(image_id, str) and image_id.startswith("sha256:")
+        assert image_id == os.environ.get("AIPC_TEST_CISL_IMAGE_ID", image_id)
     spec_path, repo, _ = _setup_fixture(
         tmp_path, external_identity=external_identity, monkeypatch=monkeypatch
     )
+    if real_docker:
+        spec = json.loads(spec_path.read_bytes())
+        spec["cisl_container_image"] = image_id
+        spec_bytes = _write_lf(spec_path, json.dumps(spec) + "\n")
+        monkeypatch.setenv(
+            "AIPC_APPROVED_PLAN_TRUST_SHA256", hashlib.sha256(spec_bytes).hexdigest()
+        )
 
     async def _fake_worker(task, config, env, resolved_model):
         _write_lf(

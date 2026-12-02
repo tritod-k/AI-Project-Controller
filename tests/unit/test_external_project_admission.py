@@ -41,10 +41,8 @@ def test_external_paths_reject_symlink_ancestors(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
     alias = tmp_path / "alias"
-    try:
-        alias.symlink_to(target, target_is_directory=True)
-    except OSError:
-        pytest.skip("Symlink creation is unavailable")
+    alias.symlink_to(target, target_is_directory=True)
+    assert alias.is_symlink() and alias.resolve(strict=True) == target.resolve(strict=True)
     with pytest.raises(MilestoneAuthorizationError):
         require_external_path(alias / "not-created.json", label="test")
 

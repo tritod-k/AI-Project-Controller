@@ -58,6 +58,15 @@ jobs:
           python -m pip install build
           python -m build --wheel
 
+      - name: Provision pinned CISL image for the mandatory Docker lifecycle test
+        run: |
+          iidfile="$RUNNER_TEMP/aipc-cisl-image-id"
+          docker build --iidfile "$iidfile" -t aipc-cisl-verify:py313-v1 -f docker/Dockerfile.verify docker
+          built_id="$(cat "$iidfile")"
+          actual_id="$(docker image inspect aipc-cisl-verify:py313-v1 --format '{{.Id}}')"
+          [[ "$actual_id" =~ ^sha256:[0-9a-f]{64}$ && "$actual_id" == "$built_id" ]]
+          printf 'AIPC_TEST_CISL_IMAGE_ID=%s\n' "$actual_id" | tee -a "$GITHUB_ENV"
+
       - name: Run Fast Unit, Contract, Gemini, CLI, Hardening, Plugin, Phase 24 & E2E Test Suites
         run: |
           git config --global user.name "AIPC CI"
