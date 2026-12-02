@@ -1828,7 +1828,11 @@ def _scan_candidate_runner_shadowing(ws: Path) -> None:
 
 
 _BOOTSTRAP_MAINTENANCE_HARNESS_FILES = frozenset(
-    {"src/aipc/review/gate.py", "src/aipc/review/trusted_acceptance_harness.py"}
+    {
+        "src/aipc/review/gate.py",
+        "src/aipc/review/trusted_acceptance_harness.py",
+        "src/aipc/controller/task_queue.py",
+    }
 )
 
 

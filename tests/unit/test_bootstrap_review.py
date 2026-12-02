@@ -23,7 +23,8 @@ from aipc.controller.self_dev_runner import (
     CandidateVerificationReceipt,
     StableCandidateConfig,
 )
-from aipc.domain.enums import ReviewVerdict
+from aipc.domain.enums import ChangeType, ReviewVerdict
+from aipc.domain.models import FileChange
 from aipc.review.bootstrap import (
     BOOTSTRAP_MILESTONE,
     BOOTSTRAP_TASK_TYPE,
@@ -49,11 +50,15 @@ from aipc.review.subscription_reviewer_gate import (
     run_subscription_reviewer_job,
 )
 from aipc.review.trusted_acceptance_harness import (
+    _DEFAULT_PROTECTED_HARNESS_GLOBS,
     CriterionExecutionReceipt,
     SelfDevelopmentDogfoodingCoordinator,
     TrustedAcceptanceHarnessValidator,
     build_trusted_harness_manifest,
 )
+
+_TASK_QUEUE = "src/aipc/controller/task_queue.py"
+_OTHER_PROTECTED_FILE = "src/aipc/approvals/control.py"
 
 
 def test_bootstrap_authority_requires_a_bounded_window():
@@ -94,8 +99,19 @@ def bootstrap_case(tmp_path, review_case, request):
         "from aipc import release_marker\n\ndef test_scope():\n    assert release_marker() == 42\n",
         encoding="utf-8",
     )
+    mode = getattr(request, "param", False)
+    protected_path = _OTHER_PROTECTED_FILE if mode == "other" else _TASK_QUEUE
+    protected_file = workspace / protected_path
+    if isinstance(mode, str):
+        protected_file.parent.mkdir(parents=True, exist_ok=True)
+        protected_file.write_bytes(b"baseline = True\n")
     baseline = _init_git_worktree(workspace)
+    if isinstance(mode, str):
+        protected_file.write_bytes(b"baseline = False\n")
     candidate = _init_git_worktree(workspace, "x = 2\n")
+    approved_paths = (
+        ("candidate.py", protected_path) if isinstance(mode, str) else ("candidate.py",)
+    )
     subprocess.run(
         ["git", "clone", "--quiet", "--no-local", str(workspace), str(stable)],
         check=True,
@@ -171,18 +187,29 @@ def bootstrap_case(tmp_path, review_case, request):
             author_session_id=author_session,
             baseline_sha=baseline,
             candidate_sha=candidate,
-            allowed_paths=("candidate.py",),
+            allowed_paths=approved_paths,
             tests=worker.agent_result.tests,
         ),
     )
     grant = private / "commander-review.json"
     policy = private / "external-policy.yaml"
     policy.write_bytes(worker_job.trust_context.policy_path.read_bytes())
+    pin_queue = mode in ("pinned", "wrong-pin")
+    pinned_paths = ("tests/trusted/test_scope.py",)
+    if pin_queue:
+        pinned_paths += (_TASK_QUEUE,)
+    if mode == "wrong-pin":
+        protected_file.write_bytes(b"baseline = True\n")
     manifest = build_trusted_harness_manifest(
         project_id=task.project_id,
         milestone_id=BOOTSTRAP_MILESTONE,
         workspace=workspace,
-        protected_rel_paths=("tests/trusted/test_scope.py",),
+        protected_rel_paths=pinned_paths,
+        protected_harness_globs=tuple(
+            path
+            for path in _DEFAULT_PROTECTED_HARNESS_GLOBS
+            if path != _TASK_QUEUE or mode not in ("pinned", "missing-pin", "wrong-pin")
+        ),
         manifest_id="bootstrap-synthetic",
         approval_id="bootstrap-approval",
         approval_evidence_path=grant,
@@ -193,7 +220,9 @@ def bootstrap_case(tmp_path, review_case, request):
             "AC-design": ("tests/trusted/test_scope.py::test_scope",),
         },
     )
-    if getattr(request, "param", False):
+    if mode == "wrong-pin":
+        protected_file.write_bytes(b"baseline = False\n")
+    if mode is True or mode == "pinned":
         criterion_receipts = TrustedAcceptanceHarnessValidator().execute_and_record_criteria(
             manifest=manifest,
             workspace=workspace,
@@ -258,7 +287,7 @@ def bootstrap_case(tmp_path, review_case, request):
                 "milestone_id": BOOTSTRAP_MILESTONE,
                 "title": "Review authenticated bootstrap",
                 "objective": "Review this exact bootstrap",
-                "in_scope": ["candidate.py"],
+                "in_scope": approved_paths,
                 "approval_id": "bootstrap-approval",
                 "approval_evidence_path": str(grant),
                 "max_attempts": 1,
@@ -380,6 +409,7 @@ def test_valid_bootstrap_review_uses_native_gate_and_consumes_one_claim(bootstra
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("bootstrap_case", [False, "missing-pin"], indirect=True)
 @pytest.mark.parametrize("which", ["missing", "invalid", "expired", "commander", "job"])
 def test_invalid_bootstrap_authority_is_rejected_before_dispatch(bootstrap_case, which):
     case = bootstrap_case
@@ -408,6 +438,7 @@ def test_invalid_bootstrap_authority_is_rejected_before_dispatch(bootstrap_case,
     assert not case.claim.exists()
 
 
+@pytest.mark.parametrize("bootstrap_case", [False, "missing-pin"], indirect=True)
 @pytest.mark.parametrize(
     "field", ["author_session_id", "candidate_sha", "baseline_sha", "allowed_paths"]
 )
@@ -459,6 +490,7 @@ def _acceptance(case, context, receipt=None):
     )
 
 
+@pytest.mark.parametrize("bootstrap_case", [False, "pinned"], indirect=True)
 def test_bootstrap_release_requires_native_independent_review_and_consistent_evidence(
     bootstrap_case,
 ):
@@ -511,7 +543,7 @@ def test_codex_bootstrap_uses_actual_jsonl_thread_id():
         _codex_bootstrap_output("\n".join(map(json.dumps, events[1:])))
 
 
-@pytest.mark.parametrize("bootstrap_case", [True], indirect=True)
+@pytest.mark.parametrize("bootstrap_case", [True, "pinned"], indirect=True)
 def test_bootstrap_trusted_acceptance_reaches_only_human_merge_review(bootstrap_case):
     case = bootstrap_case
     trust = case.establish()
@@ -548,3 +580,55 @@ def test_bootstrap_trusted_acceptance_reaches_only_human_merge_review(bootstrap_
         )
         assert bundle.trusted_acceptance.passed
         assert not bundle.auto_promote_stable_performed
+
+
+@pytest.mark.parametrize(
+    ("bootstrap_case", "expected"),
+    [
+        ("missing-pin", None),
+        ("wrong-pin", "PINNED_DIGEST_MISMATCH"),
+        ("other", "PROTECTED_HARNESS_MODIFIED"),
+    ],
+    indirect=["bootstrap_case"],
+)
+def test_bootstrap_protection_requires_exact_pins(bootstrap_case, expected):
+    case = bootstrap_case
+    trust = case.establish()
+    code, result = _run(case, trust)
+    assert code == EXIT_PASS, None if result is None else result.reasons
+    with bootstrap_review_trust(*trust):
+        if expected is None:
+            with pytest.raises(ReviewContextError, match="differ from approved bootstrap evidence"):
+                _acceptance(case, case.context)
+        else:
+            evaluation = _acceptance(case, case.context)
+            assert not evaluation.passed
+            path = (
+                _OTHER_PROTECTED_FILE if expected == "PROTECTED_HARNESS_MODIFIED" else _TASK_QUEUE
+            )
+            assert any(f.rule_id == expected and f.file_path == path for f in evaluation.findings)
+
+
+@pytest.mark.parametrize("bootstrap_case", ["worker"], indirect=True)
+def test_ordinary_worker_cannot_modify_protected_queue(bootstrap_case):
+    case = bootstrap_case
+    manifest = build_trusted_harness_manifest(
+        project_id=case.context.task.project_id,
+        milestone_id="milestone-c",
+        workspace=case.workspace,
+        protected_rel_paths=(_TASK_QUEUE,),
+        trusted_manifest_dir=case.job_path.parent,
+    )
+    evaluation = TrustedAcceptanceHarnessValidator().evaluate_candidate(
+        manifest=manifest,
+        workspace=case.workspace,
+        task_id="task-c03-queue-change",
+        candidate_sha=case.context.bootstrap.candidate_sha,
+        changed_files=(FileChange(path=_TASK_QUEUE, change_type=ChangeType.MODIFIED),),
+        tests_summary=case.context.bootstrap.tests,
+    )
+    assert not evaluation.passed
+    assert any(
+        finding.rule_id == "PROTECTED_HARNESS_MODIFIED" and finding.file_path == _TASK_QUEUE
+        for finding in evaluation.findings
+    )
