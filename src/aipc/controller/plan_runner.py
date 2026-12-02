@@ -42,14 +42,21 @@ from aipc.agents.role_registry import (
 )
 from aipc.controller.errors import ControllerError
 from aipc.controller.milestone_authorization import (
+    ExternalProjectPlan,
     MilestoneAuthorizationTrustContext,
     load_and_verify_milestone_authorization,
+    load_external_project_definition,
+    require_external_path,
 )
 from aipc.controller.repair_budget import (
     DurableRepairBudgetLedger,
     load_policy_trust_context,
 )
-from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
+from aipc.controller.task_queue import (
+    PersistentTaskQueue,
+    QueuedTaskStatus,
+    is_external_project_milestone,
+)
 from aipc.domain.models import CommandResult, TaskRequest, TestSummary
 from aipc.evidence.collector import EvidenceCollector
 from aipc.evidence.models import EvidenceContext
@@ -60,6 +67,7 @@ from aipc.project.scaffolding import (
 )
 from aipc.project.state_manager import StateManager
 from aipc.project.state_models import ProjectStatus, RetryKind
+from aipc.project.workspace_git_checkpoint import acquire_controller_lock
 from aipc.review.governance_policy import PolicyTrustContext
 from aipc.review.models import CriterionRule, PhaseReviewStage, ReviewContext
 from aipc.review.subscription_reviewer_gate import (
@@ -81,6 +89,18 @@ def _git_clean_run(repo: Path, *args: str) -> str:
         text=True,
         env=env,
     ).strip()
+
+
+def verify_external_checkout(plan: ExternalProjectPlan, expected_sha: str) -> None:
+    binding = plan.external_project
+    checkout = binding.candidate_root
+    if (
+        Path(_git_clean_run(checkout, "rev-parse", "--show-toplevel")) != checkout
+        or _git_clean_run(checkout, "symbolic-ref", "--short", "HEAD") != binding.source_branch
+        or _git_clean_run(checkout, "rev-parse", "HEAD") != expected_sha
+        or _git_clean_run(checkout, "status", "--porcelain")
+    ):
+        raise ControllerError("External checkout differs from the clean authorized Candidate")
 
 
 def _parse_pytest_summary(log_text: str) -> TestSummary | None:
@@ -202,9 +222,47 @@ def run_approved_plan_lifecycle(
     reviewer_transport_factory: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one approved project plan through the complete native AIPC lifecycle."""
-    spec_file = Path(spec_path).resolve()
-    spec = json.loads(spec_file.read_bytes())
+    spec_path = Path(spec_path)
+    spec_bytes = spec_path.read_bytes()
+    spec = json.loads(spec_bytes)
+    auth = MilestoneAuthorizationTrustContext.model_validate(spec["milestone_trust_context"])
+    callbacks = {
+        "qualification_report": qualification_report,
+        "worker_invoker": worker_invoker,
+        "cisl_verifier": cisl_verifier,
+        "reviewer_transport_factory": reviewer_transport_factory,
+    }
+    if is_external_project_milestone(auth.expected_milestone_id):
+        expected_digest = os.environ.get("AIPC_APPROVED_PLAN_TRUST_SHA256")
+        if expected_digest != hashlib.sha256(spec_bytes).hexdigest():
+            raise ControllerError(
+                "External execution specification lacks independent Controller pin"
+            )
+        require_external_path(spec_path.absolute(), label="execution spec")
+        projects_root = Path(spec["projects_root"])
+        require_external_path(projects_root, label="Projects Root")
+        grant = load_and_verify_milestone_authorization(auth)
+        if (
+            grant.external_plan is None
+            or projects_root != grant.external_plan.external_project.projects_root
+        ):
+            raise ControllerError("External execution Projects Root differs from signed plan")
+        lock_path = projects_root.parent / "controller.lock"
+        require_external_path(lock_path, label="lock")
+        with acquire_controller_lock(lock_path):
+            return _run_approved_plan(spec, auth, **callbacks)
+    return _run_approved_plan(spec, auth, **callbacks)
 
+
+def _run_approved_plan(
+    spec: dict[str, Any],
+    auth_ctx: MilestoneAuthorizationTrustContext,
+    *,
+    qualification_report: ProviderRuntimeQualificationReport | None,
+    worker_invoker: Callable[..., Any] | None,
+    cisl_verifier: Callable[..., Any] | None,
+    reviewer_transport_factory: Callable[..., Any] | None,
+) -> dict[str, Any]:
     projects_root = Path(spec["projects_root"]).resolve()
     project_id = str(spec["project_id"])
     repo_path = Path(spec["candidate_repo"]).resolve()
@@ -218,9 +276,7 @@ def run_approved_plan_lifecycle(
         stable_root=stable_root,
     )
     proj_dir = layout.project_root
-    project_def = load_project(proj_dir / "PROJECT.yaml")
 
-    auth_ctx = MilestoneAuthorizationTrustContext.model_validate(spec["milestone_trust_context"])
     policy_ctx = PolicyTrustContext.model_validate(spec["policy_trust_context"])
     if auth_ctx.approved_plan_path is None:
         raise ControllerError("approved_plan_path is required in milestone_trust_context")
@@ -243,8 +299,29 @@ def run_approved_plan_lifecycle(
     if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
         raise ControllerError("Approved plan digest mismatch during native plan execution")
 
-    aligned_phase = project_def.phases[0].model_copy(update={"id": phase_id})
-    project_def = project_def.model_copy(update={"phases": (aligned_phase,)})
+    external_plan, external_limits = grant.external_plan, grant.external_limits
+    if external_plan is None:
+        project_def = load_project(proj_dir / "PROJECT.yaml")
+        aligned_phase = project_def.phases[0].model_copy(update={"id": phase_id})
+        project_def = project_def.model_copy(update={"phases": (aligned_phase,)})
+    else:
+        binding = external_plan.external_project
+        for name in ("projects_root", "candidate_repo", "stable_root"):
+            require_external_path(Path(spec[name]), label=name)
+        project_def = load_external_project_definition(external_plan)
+        if (
+            external_limits is None
+            or (project_id, phase_id, task_id)
+            != (external_plan.project_id, external_plan.phase_id, external_plan.task_id)
+            or (projects_root, repo_path, stable_root)
+            != (binding.projects_root, binding.candidate_root, binding.stable_root)
+            or project_def.project.id != project_id
+            or policy_ctx.milestone_trust_context != auth_ctx
+            or spec.get("source_branch", binding.source_branch) != binding.source_branch
+        ):
+            raise ControllerError("External execution differs from signed registration or scope")
+        verify_external_checkout(external_plan, external_plan.base_commit_sha)
+        require_external_path(layout.project_state_path, label="ProjectState")
 
     loaded_policy = load_policy_trust_context(policy_ctx)
     ledger = DurableRepairBudgetLedger(layout.budget_ledger_path)
@@ -263,6 +340,16 @@ def run_approved_plan_lifecycle(
         raise ControllerError(f"Task '{task_id}' not found in canonical queue")
     policy_outer_limit = loaded_policy.policy.repair_budget.default_auto_code_repairs_per_task
     max_outer_attempts = min(queued_task.contract.max_attempts, 1 + policy_outer_limit)
+    if external_plan is not None:
+        budget = ledger.load(loaded_policy=loaded_policy, trust_context=policy_ctx)
+        if (
+            queued_task.status != QueuedTaskStatus.ELIGIBLE
+            or queued_task.attempts
+            or budget.reservations
+            or budget.milestone_worker_invocations_consumed
+            or layout.project_state_path.exists()
+        ):
+            raise ControllerError("External execution replay or unresolved recovery rejected")
 
     worker_provider = str(spec.get("worker_provider", "gemini-antigravity"))
     worker_model = str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
@@ -272,7 +359,17 @@ def run_approved_plan_lifecycle(
     independence_policy = str(spec.get("reviewer_independence_policy", "prefer_cross_provider"))
     timeout_seconds = int(spec.get("timeout_seconds", 180))
     enable_cisl = bool(spec.get("enable_cisl", True))
-    max_inner_passes = int(spec.get("max_inner_correction_passes", 1))
+    inner_default = external_limits.cisl_corrections if external_limits is not None else 1
+    inner_limit = spec.get("max_inner_correction_passes", inner_default)
+    if external_limits is not None and (
+        spec.get("enable_cisl", True) is not True
+        or type(inner_limit) is not int
+        or not 0 <= inner_limit <= external_limits.cisl_corrections
+        or max_outer_attempts > 1 + external_limits.automatic_outer_repairs
+        or max_outer_attempts > external_limits.independent_task_reviews
+    ):
+        raise ControllerError("External execution specification conflicts with signed limits")
+    max_inner_passes = int(inner_limit)
     cisl_image = str(spec.get("cisl_container_image", "aipc-cisl-verify:py313-v1"))
     milestone_id = str(plan_obj.get("milestone_id", grant.milestone_id))
 
@@ -288,6 +385,20 @@ def run_approved_plan_lifecycle(
     worker_family = str(spec.get("worker_provider_family") or qual_report.provider_family)
 
     rev_report = suite_providers.get(reviewer_provider)
+    if external_plan is not None and (
+        auth_mode != qual_report.auth_mode
+        or worker_family != qual_report.provider_family
+        or (suite_providers and rev_report is None)
+        or (
+            rev_report is not None
+            and (
+                spec.get("reviewer_provider_family", rev_report.provider_family)
+                != rev_report.provider_family
+                or spec.get("reviewer_auth_mode", rev_report.auth_mode) != rev_report.auth_mode
+            )
+        )
+    ):
+        raise ControllerError("External provider identity differs from runtime qualification")
     reviewer_family = str(
         spec.get("reviewer_provider_family")
         or (rev_report.provider_family if rev_report is not None else worker_family)
@@ -429,8 +540,19 @@ def run_approved_plan_lifecycle(
 
         # 5. Extract REAL verification log (NEVER synthesize pytest stdout or durations!)
         real_log_text, real_tests = _extract_real_verification_log(receipt)
-        if not real_log_text.strip():
-            blocker = "MISSING_VERIFICATION_LOG"
+        if not real_log_text.strip() or (
+            external_plan is not None
+            and (
+                receipt.inner_halt_reason != "INNER_VERIFICATION_PASSED"
+                or receipt.base_commit_sha != attempt_base_sha
+                or not candidate_sha
+                or _git_clean_run(repo_path, "rev-parse", "HEAD") != candidate_sha
+                or _git_clean_run(repo_path, "status", "--porcelain")
+            )
+        ):
+            blocker = (
+                "MISSING_VERIFICATION_LOG" if not real_log_text.strip() else "INVALID_CISL_EVIDENCE"
+            )
             queue.record_attempt_outcome(
                 task_id,
                 candidate_sha=candidate_sha,
@@ -485,6 +607,8 @@ def run_approved_plan_lifecycle(
 
         reviewer_evidence_dir = layout.receipt_dir / f"{task_id}-review-att-{attempt_num:02d}"
         if reviewer_evidence_dir.exists():
+            if external_plan is not None:
+                raise ControllerError("Prior external Reviewer evidence cannot be replaced")
             shutil.rmtree(reviewer_evidence_dir)
         reviewer_evidence_dir.mkdir(parents=True, exist_ok=True)
 
@@ -520,7 +644,11 @@ def run_approved_plan_lifecycle(
             attempt=attempt_num,
             git_ref=att_ref,
             git_commit=candidate_sha,
-            source_branch=str(spec.get("source_branch", "main")),
+            source_branch=(
+                external_plan.external_project.source_branch
+                if external_plan is not None
+                else str(spec.get("source_branch", "main"))
+            ),
             parent_checkpoint=pre_id,
             created_at=datetime.now(UTC),
         )
@@ -535,7 +663,9 @@ def run_approved_plan_lifecycle(
             phase_stage=PhaseReviewStage.AWAITING_REVIEW,
             rules=(
                 CriterionRule(
-                    criterion_id=project_def.phases[0].acceptance_criteria[0].id,
+                    criterion_id=next(phase for phase in project_def.phases if phase.id == phase_id)
+                    .acceptance_criteria[0]
+                    .id,
                     kind="tests",
                     minimum_passed=1,
                 ),
@@ -568,7 +698,13 @@ def run_approved_plan_lifecycle(
                 binding_id=reviewer_binding_id,
             ),
             transport_factory=reviewer_transport_factory,
+            exclusive_receipt_creation=external_plan is not None,
         )
+        if external_plan is not None:
+            # Recheck current grant and registration before spending a review slot.
+            queue.load()
+            if _git_clean_run(repo_path, "rev-parse", "HEAD") != candidate_sha:
+                raise ControllerError("External review Candidate no longer matches verified work")
         gate_decision = reviewer_gate.evaluate(
             review_ctx,
             expected_candidate_sha=candidate_sha,
@@ -580,6 +716,8 @@ def run_approved_plan_lifecycle(
             explicit_binding_id=reviewer_binding_id,
         )
         total_reviewer_invocations += 1
+        if external_plan is not None:
+            verify_external_checkout(external_plan, candidate_sha)
 
         # 7. Record Queue outcome and handle PASS / bounded REVISE / terminal blocker
         review_verdict = (
@@ -599,6 +737,14 @@ def run_approved_plan_lifecycle(
             else f"rev-{task_id}-att-{attempt_num:02d}"
         )
         is_budget_exhausted = raw_gate == "REVISE" and attempt_num >= max_outer_attempts
+        if external_limits is not None and raw_gate == "REVISE":
+            counters = ledger.load(loaded_policy=loaded_policy, trust_context=policy_ctx)
+            is_budget_exhausted = is_budget_exhausted or (
+                counters.milestone_worker_invocations_consumed
+                >= external_limits.aggregate_worker_invocations
+            )
+            if is_budget_exhausted:
+                queue_gate_verdict = "BLOCKED"
         failure_reason = (
             None
             if raw_gate == "PASS"
@@ -618,6 +764,7 @@ def run_approved_plan_lifecycle(
         # If actionable REVIEW REVISE and outer correction budget remains, loop cleanly
         if (
             raw_gate == "REVISE"
+            and not is_budget_exhausted
             and attempt_num < max_outer_attempts
             and updated_task.status == QueuedTaskStatus.REPAIR_REQUIRED
         ):

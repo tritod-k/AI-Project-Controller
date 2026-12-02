@@ -21,14 +21,19 @@ import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 from uuid import uuid4
 
+import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aipc.controller.errors import ControllerError
 from aipc.domain.models import CanonicalRecord, NonBlank, PositiveInt
 from aipc.hardening.secrets import assert_no_secrets
+from aipc.version.models import Identifier
+
+if TYPE_CHECKING:
+    from aipc.project.models import ProjectDefinition
 
 Sha256Hex = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
 _HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -491,6 +496,47 @@ class MilestoneAuthorizationTrustContext(CanonicalRecord):
         return self
 
 
+class ExternalInvocationLimits(CanonicalRecord):
+    initial_worker_invocations: Literal[1]
+    aggregate_worker_invocations: Annotated[int, Field(strict=True, ge=1, le=30)]
+    automatic_outer_repairs: Annotated[int, Field(strict=True, ge=0, le=9)]
+    cisl_corrections: Annotated[int, Field(strict=True, ge=0, le=2)]
+    independent_task_reviews: Annotated[int, Field(strict=True, ge=1, le=10)]
+    outer_recovery_worker_invocations: Literal[0]
+
+
+class ExternalProjectBinding(CanonicalRecord):
+    projects_root: Path
+    candidate_root: Path
+    stable_root: Path
+    project_sha256: Sha256Hex
+    policy_sha256: Sha256Hex
+    source_branch: NonBlank
+
+
+class ExternalProjectPlan(CanonicalRecord):
+    project_id: Identifier
+    milestone_id: Identifier
+    phase_id: Identifier
+    task_id: Identifier
+    title: NonBlank
+    objective: NonBlank
+    base_commit_sha: Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{40}$")]
+    in_scope: tuple[NonBlank, ...] = Field(min_length=1)
+    out_of_scope: tuple[NonBlank, ...] = ()
+    validation_commands: tuple[NonBlank, ...] = Field(min_length=1)
+    external_project: ExternalProjectBinding
+    governance_version: NonBlank | None = None
+
+    @property
+    def project_root(self) -> Path:
+        return self.external_project.projects_root / self.project_id
+
+    @property
+    def state_dir(self) -> Path:
+        return self.project_root / "runtime" / "state"
+
+
 class VerifiedMilestoneGrant(CanonicalRecord):
     """Verified external milestone grant together with audited path and SHA-256."""
 
@@ -504,6 +550,8 @@ class VerifiedMilestoneGrant(CanonicalRecord):
     approval_id: NonBlank
     approval_digest: Sha256Hex
     aggregate_worker_invocations: PositiveInt | None = None
+    external_plan: ExternalProjectPlan | None = None
+    external_limits: ExternalInvocationLimits | None = None
 
 
 def get_milestone_authorization_record_json_schema() -> dict[str, Any]:
@@ -1029,6 +1077,21 @@ def load_and_verify_milestone_authorization(
     aggregate = limits.get("aggregate_worker_invocations")
     if "aggregate_worker_invocations" in limits and (type(aggregate) is not int or aggregate < 1):
         raise MilestoneAuthorizationError("Invalid signed aggregate Worker limit")
+    from aipc.controller.task_queue import is_external_project_milestone
+
+    external_plan = None
+    external_limits = None
+    if is_external_project_milestone(record.milestone_id):
+        external_plan, external_limits = _verify_external_project_plan(
+            ctx, record, limits, current_time
+        )
+        if (effective_phase is not None and effective_phase != external_plan.phase_id) or (
+            effective_paths and set(effective_paths) != set(external_plan.in_scope)
+        ):
+            raise MilestoneAuthorizationError(
+                "External project execution differs from signed scope"
+            )
+
     return VerifiedMilestoneGrant(
         record=record,
         record_path=resolved_path,
@@ -1040,7 +1103,149 @@ def load_and_verify_milestone_authorization(
         approval_id=record.approval_id,
         approval_digest=record.approval_digest,
         aggregate_worker_invocations=aggregate,
+        external_plan=external_plan,
+        external_limits=external_limits,
     )
+
+
+def require_external_path(path: Path, *, label: str) -> None:
+    """Reject lexical aliases and reparse points, including paths to future output files."""
+    if not path.is_absolute() or ".." in path.parts or path.resolve() != path:
+        raise MilestoneAuthorizationError(f"Noncanonical external project {label} path")
+    for component in (path, *path.parents):
+        try:
+            entry = component.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(entry.st_mode) or (
+            getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise MilestoneAuthorizationError(f"Linked external project {label} path")
+
+
+def load_external_project_definition(plan: ExternalProjectPlan) -> ProjectDefinition:
+    from aipc.project.models import ProjectDefinition
+    from aipc.project.project_loader import _UniqueKeyLoader
+
+    path = plan.project_root / "PROJECT.yaml"
+    require_external_path(path, label="registration")
+    try:
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != plan.external_project.project_sha256:
+            raise MilestoneAuthorizationError(
+                "External project configuration differs from approval"
+            )
+        data = yaml.load(raw.decode("utf-8"), Loader=_UniqueKeyLoader)
+        return ProjectDefinition.model_validate(data)
+    except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        raise MilestoneAuthorizationError("Invalid external project registration") from exc
+
+
+def _verify_external_project_plan(
+    ctx: MilestoneAuthorizationTrustContext,
+    record: ControllerMilestoneAuthorizationRecord,
+    limits: Mapping[str, Any],
+    now: datetime,
+) -> tuple[ExternalProjectPlan, ExternalInvocationLimits]:
+
+    from aipc.project.scaffolding import build_project_runtime_layout
+
+    scope = record.approved_scope
+    issued = record.issued_at
+    if issued.tzinfo is None:
+        issued = issued.replace(tzinfo=UTC)
+    if (
+        ctx.hmac_key_path is None
+        or ctx.expected_revision is None
+        or not ctx.expected_approval_id
+        or record.expires_at is None
+        or issued > now
+        or ctx.approved_plan_path is None
+        or scope.plan_sha256 is None
+    ):
+        raise MilestoneAuthorizationError("External project requires an exact expiring HMAC grant")
+    require_external_path(ctx.approved_plan_path, label="approved plan")
+    require_external_path(ctx.record_path, label="approval")
+    try:
+        resolved_plan = _resolve_trusted_record_path(
+            ctx.approved_plan_path,
+            trusted_external_root=ctx.trusted_external_root,
+            excluded_roots=ctx.excluded_roots,
+        )
+        plan_bytes = resolved_plan.read_bytes()
+        if not hmac.compare_digest(hashlib.sha256(plan_bytes).hexdigest(), scope.plan_sha256):
+            raise MilestoneAuthorizationError("External approved plan digest mismatch")
+        plan = ExternalProjectPlan.model_validate_json(plan_bytes)
+        if any(type(value) is not int for value in limits.values()):
+            raise MilestoneAuthorizationError("External invocation limits must be integers")
+        budget = ExternalInvocationLimits.model_validate(limits)
+        binding = plan.external_project
+        if (plan.project_id, plan.milestone_id) != (record.project_id, record.milestone_id) or (
+            scope.workstreams != (plan.phase_id,)
+            or scope.task_ids != (plan.task_id,)
+            or plan.base_commit_sha != scope.baseline_commit_sha
+            or plan.in_scope != scope.allowed_path_prefixes
+            or plan.out_of_scope != scope.out_of_scope_paths
+            or ctx.required_phase_id != plan.phase_id
+            or ctx.required_in_scope_paths != plan.in_scope
+        ):
+            raise MilestoneAuthorizationError(
+                "External approved plan identity or exact scope mismatch"
+            )
+        layout = build_project_runtime_layout(
+            projects_root=binding.projects_root,
+            project_id=plan.project_id,
+            candidate_root=binding.candidate_root,
+            stable_root=binding.stable_root,
+        )
+
+        require_external_path(layout.scaffold_manifest_path, label="scaffold")
+        require_external_path(binding.candidate_root, label="Candidate")
+        require_external_path(binding.stable_root, label="Stable")
+        declared = {
+            "project_id": plan.project_id,
+            "runtime_root": str(layout.runtime_root),
+            "state_dir": str(layout.state_dir),
+            "audit_dir": str(layout.audit_dir),
+            "worktrees_dir": str(layout.worktrees_dir),
+        }
+        scaffold = json.loads(layout.scaffold_manifest_path.read_bytes())
+        if (
+            ctx.trusted_external_root != layout.project_root
+            or ctx.hmac_key_path.is_relative_to(binding.projects_root.parent)
+            or ctx.hmac_key_path.is_relative_to(binding.stable_root)
+            or ctx.hmac_key_path.is_relative_to(binding.candidate_root)
+            or not resolved_plan.is_relative_to(layout.runtime_root / "plans" / "approved")
+            or not ctx.record_path.is_relative_to(layout.audit_dir / "approvals")
+            or any(scaffold.get(key) != value for key, value in declared.items())
+        ):
+            raise MilestoneAuthorizationError(
+                "External registered project or runtime root mismatch"
+            )
+        definition = load_external_project_definition(plan)
+        if (
+            definition.project.id != plan.project_id
+            or Path(definition.project.workspace) != binding.candidate_root
+            or plan.phase_id not in {phase.id for phase in definition.phases}
+        ):
+            raise MilestoneAuthorizationError(
+                "External project configuration differs from approval"
+            )
+        for relative in (*plan.in_scope, *plan.out_of_scope):
+            if (
+                _normalize_rel_path(relative, label="signed scope") != relative
+                or any(
+                    part in {"", "."} or part.endswith((".", " ")) for part in relative.split("/")
+                )
+                or ":" in relative
+            ):
+                raise MilestoneAuthorizationError("Noncanonical path in external write scope")
+            require_external_path(binding.candidate_root / relative, label="write scope")
+    except MilestoneAuthorizationError:
+        raise
+    except (AttributeError, OSError, TypeError, ValueError, ControllerError) as exc:
+        raise MilestoneAuthorizationError("Invalid external project plan or registration") from exc
+    return plan, budget
 
 
 def verify_milestone_authorization_record(

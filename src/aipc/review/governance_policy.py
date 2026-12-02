@@ -388,6 +388,18 @@ def load_review_governance_policy(
             if trust.hmac_key_path is None or trust.expected_revision is None:
                 raise ReviewGovernancePolicyError("Budget policy requires signed runtime authority")
             grant = load_and_verify_milestone_authorization(trust)
+            if grant.external_plan is not None:
+                from aipc.controller.milestone_authorization import require_external_path
+
+                plan = grant.external_plan
+                require_external_path(ctx.policy_path, label="policy")
+                if (
+                    ctx.trusted_external_root != plan.project_root
+                    or ctx.policy_path != plan.project_root / "review_governance.yaml"
+                    or actual_sha256 != plan.external_project.policy_sha256
+                    or ctx.expected_approval_id != grant.approval_id
+                ):
+                    raise ReviewGovernancePolicyError("External policy differs from signed plan")
             if grant.record_path != resolved_approval or not set(ctx.excluded_roots).issubset(
                 trust.excluded_roots
             ):

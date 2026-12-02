@@ -149,6 +149,8 @@ Have the supervisor inspect the target repository and propose a small, testable 
 
 After human approval, prepare the immutable plan snapshot, HMAC-authenticated authorization, policy trust context, admitted Queue contract, Ledger and execution_spec.json using the existing native APIs. Keep the operator signing key outside both source and runtime repositories.
 
+External projects bind their registered runtime, configuration and exact Candidate source to the native signed plan. The Controller pins the execution specification independently and checks the Worker, CISL and Reviewer budgets before execution. See [external project admission](docs/USER_GUIDE_AIPC_2_0.md#external-project-admission) for the inputs and interruption behavior.
+
 This preparation is required: project registration alone does not create a runnable approved plan. The execution command consumes an already prepared specification; it does not generate or sign one.
 
 See [plan preparation in the user guide](docs/USER_GUIDE_AIPC_2_0.md#4-plan-preparation--hmac-authenticated-approval), the [native runner](src/aipc/controller/plan_runner.py) and the [deterministic integration fixture](tests/integration/test_run_approved_plan_cli.py) for the actual input structure. The fixture uses fake providers for testing; it is not a production signing or dispatch script.

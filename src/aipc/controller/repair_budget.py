@@ -30,6 +30,7 @@ from aipc.storage.json_store import load_json, write_json_atomic
 from aipc.version.models import Commit, Identifier
 
 if TYPE_CHECKING:
+    from aipc.controller.milestone_authorization import VerifiedMilestoneGrant
     from aipc.controller.task_queue import ApprovedTaskContract
     from aipc.review.governance_policy import LoadedReviewGovernancePolicy, PolicyTrustContext
 
@@ -841,6 +842,35 @@ class DurableRepairBudgetLedger:
     def path(self) -> Path:
         return self._path
 
+    def _external_grant(
+        self,
+        milestone_id: str,
+        trust_context: PolicyTrustContext | None,
+    ) -> VerifiedMilestoneGrant | None:
+        from aipc.controller.milestone_authorization import (
+            load_and_verify_milestone_authorization,
+            require_external_path,
+        )
+        from aipc.controller.task_queue import is_external_project_milestone
+
+        if not is_external_project_milestone(milestone_id):
+            return None
+        if trust_context is None or trust_context.milestone_trust_context is None:
+            raise RepairBudgetError("External Ledger requires signed policy and plan authority")
+        grant = load_and_verify_milestone_authorization(
+            trust_context.milestone_trust_context, now=self._clock()
+        )
+        plan = grant.external_plan
+        if (
+            plan is None
+            or grant.external_limits is None
+            or grant.milestone_id != milestone_id
+            or self.path != plan.state_dir / "repair_budget_ledger.json"
+        ):
+            raise RepairBudgetError("External Ledger differs from the signed runtime")
+        require_external_path(self.path, label="Ledger")
+        return grant
+
     def initialize(
         self,
         *,
@@ -856,6 +886,21 @@ class DurableRepairBudgetLedger:
         imported_scope_paths: Sequence[str] | None = None,
     ) -> RepairBudgetLedgerState:
         """Explicitly initialize a new durable repair budget ledger without resetting history."""
+        external_grant = self._external_grant(loaded_policy.milestone_id, trust_context)
+        if external_grant is not None:
+            from aipc.controller.plan_runner import verify_external_checkout
+
+            assert trust_context is not None and external_grant.external_plan is not None
+            plan = external_grant.external_plan
+            verify_external_checkout(plan, plan.base_commit_sha)
+            if (
+                loaded_policy != load_policy_trust_context(trust_context)
+                or tuple(registered_roots) != (external_grant.external_plan.task_id,)
+                or child_to_root
+                or external_usage_path is not None
+                or external_extension_paths
+            ):
+                raise RepairBudgetError("External Ledger intake differs from signed scope")
         if not registered_roots:
             raise RepairBudgetError("Budget initialization requires at least one registered root")
 
@@ -882,6 +927,8 @@ class DurableRepairBudgetLedger:
                     "reinitialization is forbidden"
                 )
 
+            external_limits = external_grant.external_limits if external_grant is not None else None
+            max_cisl_corrections = external_limits.cisl_corrections if external_limits else 2
             base_root = loaded_policy.policy.repair_budget.default_auto_code_repairs_per_task
             base_milestone = (
                 loaded_policy.policy.repair_budget.total_auto_code_repairs_per_milestone
@@ -909,7 +956,8 @@ class DurableRepairBudgetLedger:
                     extension_allowance=0,
                     effective_limit=base_root,
                     imported_consumed=used,
-                    worker_invocations_limit=(base_root + 1) * 3,
+                    worker_invocations_limit=(base_root + 1) * (max_cisl_corrections + 1),
+                    max_inner_corrections_per_outer_attempt=max_cisl_corrections,
                 )
 
             state = RepairBudgetLedgerState(
@@ -1023,6 +1071,13 @@ class DurableRepairBudgetLedger:
         except Exception as exc:
             raise RepairBudgetError(f"Malformed or tampered repair budget ledger: {exc}") from exc
 
+        if trust_context is not None:
+            grant = self._external_grant(state.milestone_id, trust_context)
+            if grant is not None:
+                effective_policy = load_policy_trust_context(trust_context)
+                if loaded_policy is not None and loaded_policy != effective_policy:
+                    raise RepairBudgetError("External Ledger policy trust mismatch")
+                loaded_policy = effective_policy
         if loaded_policy is not None:
             self._verify_policy_binding(state, loaded_policy)
         return state
@@ -1330,6 +1385,8 @@ class DurableRepairBudgetLedger:
         grant_approval_id: str | None = None,
     ) -> BudgetReservationDecision:
         """Atomically check and reserve one code-repair slot, idempotent on exact replay."""
+        from aipc.controller.task_queue import is_external_project_milestone
+
         _require_non_blank_str(event_id, "event_id")
         _require_non_blank_str(task_id, "task_id")
         _require_int_min(attempt, "attempt", 1)
@@ -1348,6 +1405,8 @@ class DurableRepairBudgetLedger:
         norm_paths = _normalize_target_paths(target_paths)
         with _acquire_ledger_lock(self._path):
             state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            if is_external_project_milestone(state.milestone_id):
+                raise RepairBudgetError("External repairs require a signed Queue dispatch")
             root_task = self.resolve_root_task(
                 state,
                 task_id=task_id,
@@ -1809,6 +1868,36 @@ class DurableRepairBudgetLedger:
                 task_id=task_id,
                 explicit_root_task=explicit_root_task,
             )
+            grant = self._external_grant(state.milestone_id, trust_context)
+            if grant is not None:
+                from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
+
+                plan, limits = grant.external_plan, grant.external_limits
+                assert plan is not None and limits is not None and trust_context is not None
+                queue = PersistentTaskQueue(
+                    plan.state_dir / "canonical_queue.json",
+                    repair_budget_path=self.path,
+                    policy_trust_context=trust_context,
+                    milestone_trust_context=trust_context.milestone_trust_context,
+                ).load()
+                task = queue.tasks[0]
+                if (
+                    task.status != QueuedTaskStatus.RUNNING
+                    or task.current_attempt != outer_attempt
+                    or task_id != plan.task_id
+                    or norm_paths != plan.in_scope
+                    or inner_pass_index > limits.cisl_corrections
+                    or event_id
+                    != f"cisl-inv-{task_id}-att-{outer_attempt:02d}-pass-{inner_pass_index:02d}"
+                ):
+                    raise RepairBudgetError(
+                        "External Worker invocation lacks matching Queue authority"
+                    )
+                dispatch = state.reservations.get(task.attempts[-1].reservation_id or "")
+                if dispatch is None or dispatch.status != "RESERVED":
+                    raise RepairBudgetError(
+                        "External Worker invocation lacks its reserved dispatch"
+                    )
             counter = state.registered_roots[root_task]
 
             existing_res_id = state.event_to_reservation.get(event_id)
@@ -2220,9 +2309,46 @@ class DurableRepairBudgetLedger:
             )
 
             auth = trust_context.milestone_trust_context if trust_context is not None else None
+            grant = self._external_grant(state.milestone_id, trust_context)
+            if grant is not None:
+                from aipc.controller.plan_runner import verify_external_checkout
+                from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
+
+                plan, limits = grant.external_plan, grant.external_limits
+                assert plan is not None and limits is not None and trust_context is not None
+                queue = PersistentTaskQueue(
+                    plan.state_dir / "canonical_queue.json",
+                    repair_budget_path=self.path,
+                    policy_trust_context=trust_context,
+                    milestone_trust_context=auth,
+                ).load()
+                task = queue.tasks[0]
+                verify_external_checkout(plan, task.last_candidate_sha or plan.base_commit_sha)
+                if (
+                    task.status not in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED)
+                    or task.current_attempt + 1 != attempt
+                    or state.milestone_worker_invocations_consumed
+                    >= limits.aggregate_worker_invocations
+                    or (task.attempts and task.attempts[-1].review_verdict != "REVISE")
+                    or task_id != plan.task_id
+                    or candidate_sha != plan.base_commit_sha
+                    or norm_paths != plan.in_scope
+                    or attempt
+                    > min(1 + limits.automatic_outer_repairs, limits.independent_task_reviews)
+                    or clean_route
+                    != ("INITIAL_WORKER_DISPATCH" if attempt == 1 else "REVIEW_COORDINATOR")
+                    or clean_grant_id is not None
+                    or any(
+                        r.attempt == attempt and r.operation_id is not None
+                        for r in state.reservations.values()
+                    )
+                ):
+                    raise RepairBudgetError(
+                        "External operation exceeds the signed dispatch authority"
+                    )
             initial_dispatch = (
                 clean_route == "INITIAL_WORKER_DISPATCH"
-                and state.milestone_id == "milestone-d"
+                and (state.milestone_id == "milestone-d" or grant is not None)
                 and auth is not None
                 and auth.expected_revision is not None
             )

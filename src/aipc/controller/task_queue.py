@@ -31,7 +31,10 @@ from aipc.storage.json_store import load_json, write_json_atomic
 from aipc.version.models import Commit, Identifier
 
 if TYPE_CHECKING:
-    from aipc.controller.milestone_authorization import MilestoneAuthorizationTrustContext
+    from aipc.controller.milestone_authorization import (
+        ExternalProjectPlan,
+        MilestoneAuthorizationTrustContext,
+    )
     from aipc.review.governance_policy import PolicyTrustContext
 
 NonEmptyStr = NonBlank
@@ -227,6 +230,22 @@ def _is_authorized_milestone_identifier(milestone_id: str) -> bool:
         or low in _AUTHORIZED_MILESTONE_C6_IDS
         or low in _AUTHORIZED_MILESTONE_C7_IDS
         or low in _AUTHORIZED_MILESTONE_D_IDS
+    )
+
+
+def is_external_project_milestone(milestone_id: str) -> bool:
+    """Identify candidate external namespaces without conveying execution authority."""
+    return (
+        re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", milestone_id) is not None
+        and not milestone_id.startswith(("milestone-", "workstream-", "phase-"))
+        and not _is_authorized_milestone_identifier(milestone_id)
+        and not _is_strictly_blocked_future_scope(milestone_id)
+        and not _is_milestone_d_scope(milestone_id)
+        and not _is_milestone_c_scope(milestone_id)
+        and not _is_milestone_c5_scope(milestone_id)
+        and not _is_milestone_c6_scope(milestone_id)
+        and not _is_milestone_c7_scope(milestone_id)
+        and not _FORBIDDEN_WORKSTREAM_RE.search(milestone_id)
     )
 
 
@@ -580,7 +599,13 @@ class ApprovedTaskContract(CanonicalRecord):
                 raise ValueError(
                     f"{field_name} references unapproved future roadmap scope: '{val}'"
                 )
-        if not _is_authorized_milestone_identifier(self.milestone_id):
+        if not _is_authorized_milestone_identifier(self.milestone_id) and not (
+            is_external_project_milestone(self.milestone_id)
+            and self.approval_id
+            and self.approval_evidence_path
+            and Path(self.approval_evidence_path).is_absolute()
+            and self.require_independent_review
+        ):
             raise ValueError(
                 f"milestone_id {self.milestone_id!r} references unapproved milestone scope"
             )
@@ -902,12 +927,21 @@ class TaskQueueSnapshot(CanonicalRecord):
 
     @model_validator(mode="after")
     def validate_queue_graph(self) -> Self:
-        if _is_strictly_blocked_future_scope(
-            self.milestone_id
-        ) or not _is_authorized_milestone_identifier(self.milestone_id):
+        external = is_external_project_milestone(self.milestone_id)
+        if _is_strictly_blocked_future_scope(self.milestone_id) or not (
+            _is_authorized_milestone_identifier(self.milestone_id) or external
+        ):
             raise ValueError(
                 f"milestone_id '{self.milestone_id}' is outside authorized Phase 24 scope"
             )
+        if external and (
+            len(self.tasks) != 1
+            or not self.approval_id
+            or not self.approval_evidence_path
+            or self.tasks[0].contract.approval_id != self.approval_id
+            or self.tasks[0].contract.approval_evidence_path != self.approval_evidence_path
+        ):
+            raise ValueError("External Queue must bind one signed task contract")
         task_map: dict[str, ApprovedTaskContract] = {}
         seen_attempt_ids: set[str] = set()
         running_count = 0
@@ -1240,7 +1274,8 @@ class PersistentTaskQueue:
             raise ControllerError(
                 f"unapproved milestone '{milestone_id}': Phase 25 / AIPC 2.0 is forbidden"
             )
-        if not _is_authorized_milestone_identifier(milestone_id):
+        external = is_external_project_milestone(milestone_id)
+        if not (_is_authorized_milestone_identifier(milestone_id) or external):
             raise ControllerError(
                 f"unapproved milestone '{milestone_id}': outside authorized milestone scope"
             )
@@ -1281,8 +1316,68 @@ class PersistentTaskQueue:
             raise ControllerError(f"invalid task queue contract graph: {exc}") from exc
 
         snapshot = self._refresh_eligibility(snapshot)
-        self._save(snapshot)
+        if external:
+            from aipc.controller.plan_runner import verify_external_checkout
+
+            plan = self._verify_external_snapshot(snapshot, milestone_trust_context)
+            verify_external_checkout(plan, plan.base_commit_sha)
+            with _acquire_queue_ledger_lock(self, self._repair_budget_path):
+                if self._path.exists():
+                    raise ControllerError("External Queue already exists; replay or reset rejected")
+                self._save(snapshot)
+        else:
+            self._save(snapshot)
         return snapshot
+
+    def _verify_external_snapshot(
+        self,
+        snapshot: TaskQueueSnapshot,
+        trust_context: MilestoneAuthorizationTrustContext | None = None,
+    ) -> ExternalProjectPlan:
+        from aipc.controller.milestone_authorization import (
+            load_and_verify_milestone_authorization,
+            require_external_path,
+        )
+        from aipc.controller.repair_budget import load_policy_trust_context
+
+        auth = trust_context or self._milestone_trust_context
+        policy = self._policy_trust_context
+        if auth is None or policy is None or policy.milestone_trust_context != auth:
+            raise ControllerError("External Queue requires matching authenticated policy and grant")
+        contract = snapshot.tasks[0].contract
+        grant = load_and_verify_milestone_authorization(
+            auth,
+            phase_id=contract.phase_id,
+            in_scope_paths=contract.in_scope,
+            planned_task_id=contract.task_id,
+            now=self._clock(),
+        )
+        plan, limits = grant.external_plan, grant.external_limits
+        if plan is None or limits is None:
+            raise ControllerError("External Queue requires a verified external project plan")
+        queue_path = plan.state_dir / "canonical_queue.json"
+        ledger_path = plan.state_dir / "repair_budget_ledger.json"
+        require_external_path(queue_path, label="Queue")
+        require_external_path(ledger_path, label="Ledger")
+        if (
+            self.path != queue_path
+            or self.repair_budget_path != ledger_path
+            or snapshot.project_id != plan.project_id
+            or snapshot.milestone_id != plan.milestone_id
+            or snapshot.approval_id != grant.approval_id
+            or Path(snapshot.approval_evidence_path or "") != grant.record_path
+            or contract.title != plan.title
+            or contract.objective != plan.objective
+            or contract.in_scope != plan.in_scope
+            or contract.out_of_scope != plan.out_of_scope
+            or contract.validation_commands != plan.validation_commands
+            or contract.depends_on
+            or contract.max_attempts > 1 + limits.automatic_outer_repairs
+            or contract.max_attempts > limits.independent_task_reviews
+        ):
+            raise ControllerError("External Queue differs from signed plan, scope or runtime")
+        load_policy_trust_context(policy)
+        return plan
 
     def load(self) -> TaskQueueSnapshot:
         """Load and validate the persisted task queue snapshot."""
@@ -1291,7 +1386,10 @@ class PersistentTaskQueue:
         try:
             raw = load_json(self._path)
             assert_no_secrets(raw)
-            return TaskQueueSnapshot.model_validate(raw)
+            snapshot = TaskQueueSnapshot.model_validate(raw)
+            if is_external_project_milestone(snapshot.milestone_id):
+                self._verify_external_snapshot(snapshot)
+            return snapshot
         except Exception as exc:
             raise ControllerError(f"corrupted or invalid task queue state: {exc}") from exc
 
@@ -1412,6 +1510,26 @@ class PersistentTaskQueue:
                     )
 
             target = by_id[task_id]
+            external = is_external_project_milestone(snap.milestone_id)
+            if external:
+                from aipc.controller.plan_runner import verify_external_checkout
+                from aipc.controller.repair_budget import DurableRepairBudgetLedger
+
+                plan = self._verify_external_snapshot(snap)
+                verify_external_checkout(plan, target.last_candidate_sha or plan.base_commit_sha)
+                if (
+                    type(ledger) is not DurableRepairBudgetLedger
+                    or ledger.path != self._repair_budget_path
+                    or candidate_sha != plan.base_commit_sha
+                    or target.current_attempt >= target.contract.max_attempts
+                    or route
+                    != ("REVIEW_COORDINATOR" if target.attempts else "INITIAL_WORKER_DISPATCH")
+                    or (target.attempts and target.attempts[-1].review_verdict != "REVISE")
+                    or tuple(target_paths or ()) != plan.in_scope
+                ):
+                    raise ControllerError(
+                        "External dispatch differs from signed plan or prior work"
+                    )
             if target.status not in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED):
                 raise ControllerError(
                     f"task '{task_id}' is not eligible for dispatch (status={target.status})"
@@ -1489,6 +1607,13 @@ class PersistentTaskQueue:
                 already_reserved = any(
                     r.operation_id == clean_op for r in existing_state.reservations.values()
                 )
+                if external and (
+                    already_reserved
+                    or any(r.status == "RESERVED" for r in existing_state.reservations.values())
+                ):
+                    raise ControllerError(
+                        "External dispatch requires reconciliation of prior reservations"
+                    )
 
             ledger_path_raw = getattr(ledger, "_path", None)
             budget_ledger_path = (
@@ -1590,6 +1715,11 @@ class PersistentTaskQueue:
 
             target = by_id[task_id]
             runtime_ctx = milestone_trust_context or self._milestone_trust_context
+            if is_external_project_milestone(snap.milestone_id):
+                from aipc.controller.plan_runner import verify_external_checkout
+
+                plan = self._verify_external_snapshot(snap, runtime_ctx)
+                verify_external_checkout(plan, target.last_candidate_sha or plan.base_commit_sha)
             strict_runtime = runtime_ctx is not None and runtime_ctx.expected_revision is not None
             if strict_runtime and runtime_source_sha is None:
                 raise ControllerError("Runtime dispatch requires an observed source SHA")
@@ -1759,7 +1889,8 @@ class PersistentTaskQueue:
                 and (target.current_attempt > 0 or bool(target.attempts))
             )
             requires_op_reservation = (
-                is_d_milestone
+                is_external_project_milestone(snap.milestone_id)
+                or is_d_milestone
                 or operation_id is not None
                 or expected_attempt_id is not None
                 or uses_d01_op_tracking
@@ -2844,6 +2975,63 @@ class PersistentTaskQueue:
             self._replace_task(snap, updated_target)
             return updated_target
 
+    def _verify_external_review_outcome(
+        self,
+        snapshot: TaskQueueSnapshot,
+        task: QueuedTaskRecord,
+        *,
+        candidate_sha: str,
+        review_id: str,
+        gate_verdict: str,
+    ) -> None:
+        from aipc.adapters.subscription_worker import WorkerAutomationReceipt
+        from aipc.controller.milestone_authorization import require_external_path
+        from aipc.controller.plan_runner import verify_external_checkout
+        from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateDecision
+
+        plan = self._verify_external_snapshot(snapshot)
+        verify_external_checkout(plan, candidate_sha)
+        attempt = task.current_attempt
+        root = plan.project_root / "runtime" / "audit" / "receipts"
+        worker_path = (
+            root / f"{plan.task_id}-worker-att-{attempt:02d}" / plan.task_id / "worker_receipt.json"
+        )
+        gate_path = (
+            root
+            / f"{plan.task_id}-review-att-{attempt:02d}"
+            / f"b02_reviewer_gate_{plan.task_id}_att_{attempt:02d}.json"
+        )
+        require_external_path(worker_path, label="Worker receipt")
+        require_external_path(gate_path, label="Reviewer receipt")
+        try:
+            worker = WorkerAutomationReceipt.model_validate_json(worker_path.read_bytes())
+            decision = SubscriptionReviewerGateDecision.model_validate_json(gate_path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ControllerError(
+                "External review requires native Worker and Reviewer receipts"
+            ) from exc
+        audit = decision.session_audit
+        if (
+            worker.task_id != plan.task_id
+            or worker.candidate_commit_sha != candidate_sha
+            or worker.inner_halt_reason != "INNER_VERIFICATION_PASSED"
+            or worker.forbidden_paths_violated
+            or Path(worker.candidate_worktree) != plan.external_project.candidate_root
+            or decision.task_id != plan.task_id
+            or decision.candidate_commit_sha != candidate_sha
+            or decision.gate_outcome != gate_verdict
+            or decision.review_result.review_id != review_id
+            or Path(decision.receipt_path) != gate_path
+            or audit.worker_session_id != worker.session_id
+            or audit.candidate_commit_sha != candidate_sha
+            or audit.reviewer_session_id == worker.session_id
+            or not audit.fresh_isolated_session
+            or audit.inherited_chat_history
+            or not audit.read_only_sandbox_enforced
+            or audit.workspace_mutated
+        ):
+            raise ControllerError("External review receipts are stale or differ from this dispatch")
+
     def record_attempt_outcome(
         self,
         task_id: str,
@@ -2863,6 +3051,18 @@ class PersistentTaskQueue:
             if target.status != QueuedTaskStatus.RUNNING or not target.attempts:
                 raise ControllerError(f"task '{task_id}' is not RUNNING")
 
+            if is_external_project_milestone(snap.milestone_id) and gate_verdict in (
+                "PASS",
+                "REVISE",
+                "REVISE_REQUIRED",
+            ):
+                self._verify_external_review_outcome(
+                    snap,
+                    target,
+                    candidate_sha=candidate_sha,
+                    review_id=review_id,
+                    gate_verdict=gate_verdict,
+                )
             last_att = target.attempts[-1]
             updated_att = last_att.model_copy(
                 update={

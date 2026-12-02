@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +33,7 @@ from aipc.controller.milestone_authorization import (
     sign_approval_record_hmac,
 )
 from aipc.controller.plan_runner import run_approved_plan_lifecycle
-from aipc.controller.repair_budget import DurableRepairBudgetLedger
+from aipc.controller.repair_budget import DurableRepairBudgetLedger, RepairBudgetError
 from aipc.controller.task_queue import ApprovedTaskContract, PersistentTaskQueue
 from aipc.domain.models import TestSummary as DomainTestSummary
 from aipc.project.scaffolding import initialize_project_runtime, snapshot_approved_plan
@@ -113,7 +114,13 @@ def _make_fake_qual_report() -> ProviderRuntimeQualificationReport:
     )
 
 
-def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path, Path]:
+def _setup_fixture(
+    tmp_path: Path,
+    *,
+    max_attempts: int = 1,
+    external_identity: tuple[str, str, str, str] | None = None,
+    monkeypatch: pytest.MonkeyPatch | None = None,
+) -> tuple[Path, Path, Path]:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -136,8 +143,12 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
     hmac_key_path.parent.mkdir(parents=True)
     hmac_key_path.write_bytes(secrets.token_bytes(32))
 
-    project_id = "demo-native"
-    task_id = "task-native-01"
+    project_id, milestone_id, phase_id, task_id = external_identity or (
+        "demo-native",
+        "milestone-d",
+        "d03",
+        "task-native-01",
+    )
     approval_id = "grant-native-01"
     in_scope = ("src/app.py", "tests/test_app.py")
 
@@ -155,7 +166,7 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         "agents": {"planner": "p", "worker": "aipc-implementation-worker", "reviewer": "r"},
         "phases": [
             {
-                "id": "phase-01",
+                "id": phase_id if external_identity else "phase-01",
                 "name": "Add multiply",
                 "objective": "Add multiply(a, b) to src/app.py and test it.",
                 "depends_on": [],
@@ -174,8 +185,8 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
     plan_payload = {
         "governance_version": "1.4",
         "project_id": project_id,
-        "milestone_id": "milestone-d",
-        "phase_id": "d03",
+        "milestone_id": milestone_id,
+        "phase_id": phase_id,
         "task_id": task_id,
         "title": "Add multiply helper",
         "objective": "Add multiply(a, b) to src/app.py and test it.",
@@ -183,6 +194,15 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         "in_scope": list(in_scope),
         "validation_commands": ["python3 -m pytest -q"],
     }
+    if external_identity:
+        plan_payload["external_project"] = {
+            "projects_root": str(projects_root.resolve()),
+            "candidate_root": str(repo.resolve()),
+            "stable_root": str(stable_root.resolve()),
+            "project_sha256": hashlib.sha256((proj_dir / "PROJECT.yaml").read_bytes()).hexdigest(),
+            "policy_sha256": gov_sha,
+            "source_branch": "main",
+        }
     proposal = layout.runtime_root / "plans" / "proposals" / "plan.json"
     _write_lf(proposal, json.dumps(plan_payload, indent=2) + "\n")
     snap = snapshot_approved_plan(
@@ -191,7 +211,7 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         source_plan_path=proposal,
         approved_by="K.TRITOD",
         project_id=project_id,
-        milestone_id="milestone-d",
+        milestone_id=milestone_id,
     )
     approved_plan = Path(snap.master_plan_path)
     plan_sha = hashlib.sha256(approved_plan.read_bytes()).hexdigest()
@@ -204,11 +224,11 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         record_id="auth-native-01",
         approval_id=approval_id,
         project_id=project_id,
-        milestone_id="milestone-d",
+        milestone_id=milestone_id,
         commander_id="K.TRITOD",
         decision="APPROVED",
         approved_scope=ApprovedMilestoneScope(
-            workstreams=("d01", "d02", "d03"),
+            workstreams=(phase_id,) if external_identity else ("d01", "d02", "d03"),
             allowed_path_prefixes=in_scope,
             baseline_commit_sha=base_sha,
             task_ids=(task_id,),
@@ -226,6 +246,13 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         "automatic_outer_repairs": 1,
         "aggregate_worker_invocations": 2,
     }
+    if external_identity:
+        raw_rec["budget_limits"].update(
+            outer_recovery_worker_invocations=0,
+            independent_task_reviews=max_attempts,
+            automatic_outer_repairs=max_attempts - 1,
+            aggregate_worker_invocations=max_attempts * 2,
+        )
     signed = sign_approval_record_hmac(
         raw_rec, hmac_key_path, forbidden_roots=(repo.resolve(), stable_root.resolve())
     )
@@ -238,7 +265,7 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         expected_record_sha256=rec_sha,
         expected_approval_digest=plan_sha,
         expected_project_id=project_id,
-        expected_milestone_id="milestone-d",
+        expected_milestone_id=milestone_id,
         expected_commander_id="K.TRITOD",
         expected_approval_id=approval_id,
         expected_revision=1,
@@ -246,7 +273,7 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         excluded_roots=(repo.resolve(), stable_root.resolve()),
         hmac_key_path=hmac_key_path.resolve(),
         approved_plan_path=approved_plan.resolve(),
-        required_phase_id="d03",
+        required_phase_id=phase_id,
         required_in_scope_paths=in_scope,
     )
     policy_ctx = PolicyTrustContext(
@@ -258,7 +285,7 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         expected_approval_id=approval_id,
         expected_owner="K.TRITOD",
         expected_project_id=project_id,
-        expected_milestone_id="milestone-d",
+        expected_milestone_id=milestone_id,
         milestone_trust_context=auth_ctx,
     )
     loaded_policy = load_review_governance_policy(policy_ctx)
@@ -266,6 +293,7 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
     ledger.initialize(
         loaded_policy=loaded_policy,
         registered_roots=[task_id],
+        trust_context=policy_ctx if external_identity else None,
         trusted_external_root=proj_dir.resolve(),
         excluded_roots=(repo.resolve(), stable_root.resolve()),
     )
@@ -277,12 +305,12 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
     )
     queue.initialize(
         project_id=project_id,
-        milestone_id="milestone-d",
+        milestone_id=milestone_id,
         contracts=(
             ApprovedTaskContract(
                 task_id=task_id,
-                phase_id="d03",
-                milestone_id="milestone-d",
+                phase_id=phase_id,
+                milestone_id=milestone_id,
                 title="Add multiply helper",
                 objective="Add multiply(a, b) to src/app.py and test it.",
                 in_scope=in_scope,
@@ -307,14 +335,49 @@ def _setup_fixture(tmp_path: Path, *, max_attempts: int = 1) -> tuple[Path, Path
         "policy_trust_context": policy_ctx.model_dump(mode="json"),
     }
     _write_lf(spec_path, json.dumps(spec_payload, indent=2) + "\n")
+    if external_identity and monkeypatch is not None:
+        monkeypatch.setenv(
+            "AIPC_APPROVED_PLAN_TRUST_SHA256", hashlib.sha256(spec_path.read_bytes()).hexdigest()
+        )
     return spec_path, repo, approved_plan
 
 
+_EXTERNAL_IDENTITIES = (
+    ("gas-okx", "storage-recovery-s0", "phase-s0", "gas-aipc-001"),
+    ("sample-catalog", "catalog-validation", "phase-sample", "catalog-aipc-001"),
+)
+
+
+@pytest.mark.parametrize(
+    ("external_identity", "real_docker"),
+    [
+        (None, False),
+        *((identity, False) for identity in _EXTERNAL_IDENTITIES),
+        (_EXTERNAL_IDENTITIES[0], True),
+    ],
+)
 def test_run_approved_plan_end_to_end_and_replay_rejection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    external_identity: tuple[str, str, str, str] | None,
+    real_docker: bool,
 ) -> None:
-    """Native `aipc --run-approved-plan` runs full lifecycle and rejects replay."""
-    spec_path, repo, _ = _setup_fixture(tmp_path)
+    """Native approved-plan lifecycle with simulated provider transports."""
+    if real_docker and (
+        shutil.which("docker") is None
+        or subprocess.run(
+            ["docker", "image", "inspect", "aipc-cisl-verify:py313-v1"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        != 0
+    ):
+        pytest.skip("Qualified CISL test image is unavailable")
+    spec_path, repo, _ = _setup_fixture(
+        tmp_path, external_identity=external_identity, monkeypatch=monkeypatch
+    )
 
     async def _fake_worker(task, config, env, resolved_model):
         _write_lf(
@@ -390,7 +453,7 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
             path,
             qualification_report=_make_fake_qual_report(),
             worker_invoker=_fake_worker,
-            cisl_verifier=_fake_cisl,
+            cisl_verifier=None if real_docker else _fake_cisl,
             reviewer_transport_factory=_fake_transport_factory,
         )
 
@@ -403,11 +466,169 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     assert report["queue_status"] == "COMPLETED"
     assert report["project_status"] == "COMPLETED"
     assert report["candidate_sha"] != report["base_sha"]
+    assert report["candidate_sha"] == _git(repo, "rev-parse", "HEAD")
+    assert report["worker_invocations"] == report["reviewer_invocations"] == 1
     assert Path(report["status_md_path"]).is_file()
 
     # Re-running the same completed plan must fail closed (no duplicate dispatch)
     rc_replay = cli_main(["--run-approved-plan", str(spec_path)])
     assert rc_replay == 1
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing_controller_pin",
+        "unregistered",
+        "project_drift",
+        "policy_drift",
+        "missing_hmac",
+        "invalid_hmac",
+        "expired_hmac",
+        "approval_id",
+        "project_id",
+        "milestone_id",
+        "phase_id",
+        "task_id",
+        "baseline",
+        "plan_drift",
+        "scope_drift",
+        "budget",
+        "runtime_root",
+        "ledger_reuse",
+        "queue_reuse",
+        "inner_override",
+        "cisl_override",
+        "interruption",
+    ],
+)
+def test_external_admission_rejects_without_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    spec_path, repo, approved_plan = _setup_fixture(
+        tmp_path, external_identity=_EXTERNAL_IDENTITIES[0], monkeypatch=monkeypatch
+    )
+    spec = json.loads(spec_path.read_bytes())
+    auth = spec["milestone_trust_context"]
+    root = Path(auth["trusted_external_root"])
+    project = root / "PROJECT.yaml"
+    queue_path = root / "runtime/state/canonical_queue.json"
+    ledger_path = root / "runtime/state/repair_budget_ledger.json"
+    state_path = root / "runtime/state/project_state.json"
+    if mutation == "missing_controller_pin":
+        monkeypatch.delenv("AIPC_APPROVED_PLAN_TRUST_SHA256")
+    elif mutation == "unregistered":
+        (root / "runtime/audit/scaffold_manifest.json").unlink()
+    elif mutation == "project_drift":
+        project.write_bytes(project.read_bytes() + b"# changed\n")
+    elif mutation == "policy_drift":
+        policy_path = root / "review_governance.yaml"
+        policy_path.write_bytes(policy_path.read_bytes() + b"# changed\n")
+        spec["policy_trust_context"]["expected_sha256"] = hashlib.sha256(
+            policy_path.read_bytes()
+        ).hexdigest()
+    elif mutation in ("missing_hmac", "invalid_hmac", "expired_hmac", "budget"):
+        record_path = Path(auth["record_path"])
+        record = json.loads(record_path.read_bytes())
+        if mutation == "missing_hmac":
+            del record["hmac_sha256"]
+        elif mutation == "invalid_hmac":
+            record["hmac_sha256"] = "a" * 64
+        else:
+            if mutation == "expired_hmac":
+                record["expires_at"] = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+            else:
+                record["budget_limits"]["aggregate_worker_invocations"] = 0
+            record = sign_approval_record_hmac(record, Path(auth["hmac_key_path"]))
+        raw = _write_lf(record_path, json.dumps(record) + "\n")
+        auth["expected_record_sha256"] = hashlib.sha256(raw).hexdigest()
+    elif mutation == "approval_id":
+        auth["expected_approval_id"] = "wrong-approval"
+    elif mutation == "project_id":
+        auth["expected_project_id"] = "wrong-project"
+    elif mutation == "milestone_id":
+        auth["expected_milestone_id"] = "wrong-milestone"
+    elif mutation == "phase_id":
+        auth["required_phase_id"] = "phase-wrong"
+    elif mutation == "task_id":
+        spec["task_id"] = "wrong-task"
+    elif mutation == "baseline":
+        _git(repo, "commit", "--allow-empty", "-m", "Unauthorized descendant")
+    elif mutation == "plan_drift":
+        approved_plan.write_bytes(approved_plan.read_bytes() + b"\n")
+    elif mutation in ("scope_drift", "queue_reuse"):
+        queue = json.loads(queue_path.read_bytes())
+        if mutation == "scope_drift":
+            queue["tasks"][0]["contract"]["in_scope"] = ["README.md"]
+        else:
+            queue["project_id"] = "wrong-project"
+        _write_lf(queue_path, json.dumps(queue) + "\n")
+    elif mutation == "runtime_root":
+        spec["projects_root"] = str(tmp_path / "alternate" / "projects")
+    elif mutation == "ledger_reuse":
+        peer_root = tmp_path / "peer"
+        peer_root.mkdir()
+        peer_spec, _, _ = _setup_fixture(
+            peer_root, external_identity=_EXTERNAL_IDENTITIES[1], monkeypatch=monkeypatch
+        )
+        peer_config = json.loads(peer_spec.read_bytes())["milestone_trust_context"]
+        other_ledger = (
+            Path(peer_config["trusted_external_root"]) / "runtime/state/repair_budget_ledger.json"
+        )
+        ledger_path.write_bytes(other_ledger.read_bytes())
+    elif mutation == "inner_override":
+        spec["max_inner_correction_passes"] = 2
+    elif mutation == "cisl_override":
+        spec["enable_cisl"] = False
+    elif mutation == "interruption":
+        ctx = MilestoneAuthorizationTrustContext.model_validate(auth)
+        policy = PolicyTrustContext.model_validate(spec["policy_trust_context"])
+        queue_store = PersistentTaskQueue(
+            queue_path,
+            repair_budget_path=ledger_path,
+            milestone_trust_context=ctx,
+            policy_trust_context=policy,
+        )
+        contract = queue_store.load().tasks[0].contract
+        queue_store.reserve_and_begin_dispatch(
+            contract.task_id,
+            ledger=DurableRepairBudgetLedger(ledger_path),
+            worker_id="aipc-implementation-worker",
+            provider="gemini-antigravity",
+            operation_id="synthetic-interrupted",
+            candidate_sha=_git(repo, "rev-parse", "HEAD"),
+            route="INITIAL_WORKER_DISPATCH",
+            target_paths=contract.in_scope,
+        )
+        before = queue_path.read_bytes()
+        with pytest.raises(ControllerError, match="requires native Worker and Reviewer receipts"):
+            queue_store.record_attempt_outcome(
+                contract.task_id,
+                candidate_sha=_git(repo, "rev-parse", "HEAD"),
+                checkpoint_id="synthetic",
+                evidence_root=str(root),
+                review_id="missing-review",
+                review_verdict="PASS",
+                gate_verdict="PASS",
+            )
+        assert queue_path.read_bytes() == before
+    spec["policy_trust_context"]["milestone_trust_context"] = auth
+    raw_spec = _write_lf(spec_path, json.dumps(spec) + "\n")
+    if mutation != "missing_controller_pin":
+        monkeypatch.setenv("AIPC_APPROVED_PLAN_TRUST_SHA256", hashlib.sha256(raw_spec).hexdigest())
+    before = (queue_path.read_bytes(), ledger_path.read_bytes())
+
+    async def no_invocation(*_args, **_kwargs):
+        pytest.fail("A rejected external plan reached transport")
+
+    with pytest.raises((ControllerError, RepairBudgetError)):
+        run_approved_plan_lifecycle(
+            spec_path,
+            qualification_report=_make_fake_qual_report(),
+            worker_invoker=no_invocation,
+        )
+    assert (queue_path.read_bytes(), ledger_path.read_bytes()) == before
+    assert not state_path.exists()
 
 
 def test_run_approved_plan_rejects_tampered_plan_bytes(tmp_path: Path) -> None:
@@ -424,11 +645,16 @@ def test_run_approved_plan_rejects_tampered_plan_bytes(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("external_identity", (None, _EXTERNAL_IDENTITIES[0]))
 def test_run_approved_plan_handles_revise_with_bounded_correction_then_pass(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    external_identity: tuple[str, str, str, str] | None,
 ) -> None:
     """Actionable REVIEW REVISE triggers bounded attempt 2 correction and reaches PASS."""
-    spec_path, repo, _ = _setup_fixture(tmp_path, max_attempts=2)
+    spec_path, repo, _ = _setup_fixture(
+        tmp_path, max_attempts=2, external_identity=external_identity, monkeypatch=monkeypatch
+    )
     prompts_seen: list[str] = []
 
     async def _worker(task, config, env, resolved_model):

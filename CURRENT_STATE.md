@@ -1,14 +1,15 @@
 # AIPC v1.4.1 — External Project Admission Compatibility
 
 Status: DEVELOPMENT / NOT QUALIFIED / NOT ACCEPTED
-Phase Gate: BLOCKED_BOOTSTRAP_AUTHORITY
+Phase Gate: PENDING_QUALIFICATION
 Branch: codex/aipc-v1.4.1-external-admission
 Stable baseline: 22b827cf18290266a1615fd6e7cbc4467ec68e60
+Bootstrap predecessor: ea0e3ad1a424cbcf9b7a0784886a381ae79f9d7d
 Date: 2026-12-02 (Bangkok)
 
-The active Operational Workspace passed native FINAL-04. This source commit updates operational paths, policy discovery, documentation and the CLI help example. Stable and external Candidates remain pinned. Native admission implementation and its tests, review and release gates are pending.
+The Commander granted a one-time direct-authoring exception for this maintenance implementation and its tests. Native admission now verifies an external project's registered runtime, HMAC grant, signed plan, source SHA, exact scope, and signed limits through the existing Controller path. The runner requires an independent execution-spec pin. Initial execution rejects replay and unresolved reservations while preserving the native accounting records.
 
-Stable's historical validation rejects external milestone identities before approved-plan dispatch. The repository's Outer Supervisor policy places a strict direct-authoring ceiling on a maintenance bootstrap. The correction spans native registration and signed scope, Queue, Ledger, Worker and approved-plan validation. The isolated bootstrap needs an explicit scope-specific exception to the direct-authoring ceiling before the full repair and required tests.
+Genuine subscription-provider qualification requires a separate authenticated and budgeted dispatch. Fresh independent review, exact-source CI, release acceptance, and Stable promotion remain separate gates. The previous accepted Stable is the rollback point.
 
 ---
 

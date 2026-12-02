@@ -1730,6 +1730,16 @@ class AntigravitySubscriptionWorkerAutomation:
             task_milestone_id is not None
             and _normalize_milestone_id(task_milestone_id) == "milestone-d"
         )
+        from aipc.controller.task_queue import is_external_project_milestone
+
+        trust_context = self._config.milestone_trust_context
+        external = bool(
+            (task_milestone_id and is_external_project_milestone(task_milestone_id))
+            or (
+                trust_context and is_external_project_milestone(trust_context.expected_milestone_id)
+            )
+        )
+        runtime_signed = runtime_d or external
         for val in (task_milestone_id, task.phase_id, task.task_id):
             if val is not None and (
                 _contains_forbidden_future_e_plus(val)
@@ -1744,6 +1754,8 @@ class AntigravitySubscriptionWorkerAutomation:
             task_id=task.task_id,
         )
         terminal = self._replay_cisl_terminal(task, worktree, sanitized_env)
+        if external and terminal is not None:
+            raise MilestoneAuthorizationError("External Worker terminal replay is forbidden")
         admitted_sha = None
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
@@ -1752,7 +1764,7 @@ class AntigravitySubscriptionWorkerAutomation:
                 )
         else:
             head_sha = self._read_head_sha(worktree, sanitized_env)
-            if runtime_d:
+            if runtime_signed:
                 admitted_sha = (
                     terminal.receipt.base_commit_sha if terminal is not None else head_sha
                 )
@@ -1785,7 +1797,7 @@ class AntigravitySubscriptionWorkerAutomation:
                 self._config.milestone_trust_context,
                 phase_id=task.phase_id,
                 in_scope_paths=self._config.in_scope_paths,
-                runtime_task_id=task.task_id if runtime_d else None,
+                runtime_task_id=task.task_id if runtime_signed else None,
                 runtime_source_sha=admitted_sha,
             )
             if verified_auth.project_id != task.project_id:
@@ -1800,7 +1812,7 @@ class AntigravitySubscriptionWorkerAutomation:
                     f"External milestone grant milestone_id {verified_auth.milestone_id!r} "
                     f"does not match TaskRequest milestone_id {task_milestone_id!r}"
                 )
-            if runtime_d:
+            if runtime_signed:
                 if not self._config.budget_ledger_path or self._config.policy_trust_context is None:
                     raise MilestoneAuthorizationError("Authenticated runtime ledger is required")
                 ledger, policy, trust = self._load_cisl_ledger_and_policy()
@@ -1831,7 +1843,12 @@ class AntigravitySubscriptionWorkerAutomation:
                     trusted_external_root=trust.trusted_external_root,
                     excluded_roots=trust.excluded_roots,
                 )
-                snapshot = PersistentTaskQueue(queue_path).load()
+                snapshot = PersistentTaskQueue(
+                    queue_path,
+                    repair_budget_path=ledger.path,
+                    milestone_trust_context=self._config.milestone_trust_context,
+                    policy_trust_context=trust,
+                ).load()
                 queued = next(
                     (item for item in snapshot.tasks if item.contract.task_id == task.task_id), None
                 )
@@ -1847,6 +1864,32 @@ class AntigravitySubscriptionWorkerAutomation:
                     or queued.reconciliation_required
                 ):
                     raise MilestoneAuthorizationError("Runtime Queue dispatch identity mismatch")
+                if external:
+                    plan, limits = verified_auth.external_plan, verified_auth.external_limits
+                    if plan is None or limits is None:
+                        raise MilestoneAuthorizationError(
+                            "External Worker requires signed plan limits"
+                        )
+                    expected_sha = (
+                        plan.base_commit_sha
+                        if task.attempt == 1
+                        else queued.attempts[-2].candidate_sha
+                    )
+                    if (
+                        head_sha != expected_sha
+                        or task_milestone_id != plan.milestone_id
+                        or worktree != plan.external_project.candidate_root
+                        or Path(self._config.stable_runner_root)
+                        != plan.external_project.stable_root
+                        or self._config.cisl_verifier_commands != plan.validation_commands
+                        or not self._config.enable_cisl_inner_loop
+                        or self._config.max_inner_correction_passes > limits.cisl_corrections
+                        or task.attempt > 1 + limits.automatic_outer_repairs
+                        or task.attempt > limits.independent_task_reviews
+                    ):
+                        raise MilestoneAuthorizationError(
+                            "External Worker differs from signed scope or prior Candidate"
+                        )
                 attempt = queued.attempts[-1]
                 reservation = state.reservations.get(attempt.reservation_id or "")
                 if (
@@ -1867,7 +1910,7 @@ class AntigravitySubscriptionWorkerAutomation:
         pre_changes, _ = self._collect_git_changes_and_diff(worktree, sanitized_env)
         worktree_is_clean = not bool(pre_changes)
         base_sha = self._read_head_sha(worktree, sanitized_env)
-        if runtime_d and (
+        if runtime_signed and (
             (task.attempt == 1 and base_sha != admitted_sha) or not worktree_is_clean
         ):
             raise MilestoneAuthorizationError("Runtime checkout drifted from the approved baseline")

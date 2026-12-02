@@ -80,6 +80,20 @@ Validate `PROJECT.yaml` and `review_governance.yaml` before execution:
 
 ---
 
+### External project admission
+
+An external project uses its own project, milestone, phase and task IDs. Historical milestone namespaces and denial rules continue to apply. Register the project with native scaffolding under the active Projects Root.
+
+The immutable approved plan binds the exact IDs, baseline commit, title, objective, write paths, exclusions and verification commands. Its external_project mapping binds projects_root, candidate_root, stable_root, the SHA-256 of PROJECT.yaml and review_governance.yaml, and source_branch. The runtime scaffold and registered phase must agree. Use absolute canonical paths, and place the plan and signed grant in the registered runtime's approved plans and audit approvals directories.
+
+The native Commander grant authenticates the approved plan digest, exact scope and an expiring approval revision. Set the signed budget_limits for initial_worker_invocations, aggregate_worker_invocations, automatic_outer_repairs, cisl_corrections, independent_task_reviews and outer_recovery_worker_invocations. For this initial execution contract, set initial dispatch to one and recovery dispatch to zero. The Queue and Ledger must be initialized with matching native trust contexts for the same registered task.
+
+The Controller must set AIPC_APPROVED_PLAN_TRUST_SHA256 from the operator-approved execution specification before invoking the native runner. Obtain this pin from a trusted operator channel. The runner compares it with the exact specification bytes it uses. Review qualification, subscription identity and network-disabled CISL still apply.
+
+A repeat or an unresolved interruption is rejected at the native entrypoint while the Queue, Ledger and ProjectState preserve prior accounting. A fresh reviewer result must bind to the exact verified Candidate and its retained Worker receipt. The initial execution grant contains no recovery dispatch allowance.
+
+---
+
 ## 5. Native Execution
 
 ### Complete Approved-Plan Native Lifecycle (Recommended — Single Blocking Command)
