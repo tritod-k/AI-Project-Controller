@@ -118,6 +118,7 @@ def _setup_fixture(
     tmp_path: Path,
     *,
     max_attempts: int = 1,
+    external_aggregate_limit: int | None = None,
     external_identity: tuple[str, str, str, str] | None = None,
     monkeypatch: pytest.MonkeyPatch | None = None,
 ) -> tuple[Path, Path, Path]:
@@ -251,7 +252,9 @@ def _setup_fixture(
             outer_recovery_worker_invocations=0,
             independent_task_reviews=max_attempts,
             automatic_outer_repairs=max_attempts - 1,
-            aggregate_worker_invocations=max_attempts * 2,
+            aggregate_worker_invocations=(
+                max_attempts * 2 if external_aggregate_limit is None else external_aggregate_limit
+            ),
         )
     signed = sign_approval_record_hmac(
         raw_rec, hmac_key_path, forbidden_roots=(repo.resolve(), stable_root.resolve())
@@ -349,11 +352,12 @@ _EXTERNAL_IDENTITIES = (
 
 
 @pytest.mark.parametrize(
-    ("external_identity", "real_docker"),
+    ("external_identity", "real_docker", "stale_review"),
     [
-        (None, False),
-        *((identity, False) for identity in _EXTERNAL_IDENTITIES),
-        (_EXTERNAL_IDENTITIES[0], True),
+        (None, False, False),
+        *((identity, False, False) for identity in _EXTERNAL_IDENTITIES),
+        (_EXTERNAL_IDENTITIES[0], True, False),
+        (_EXTERNAL_IDENTITIES[0], False, True),
     ],
 )
 def test_run_approved_plan_end_to_end_and_replay_rejection(
@@ -362,6 +366,7 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     capsys: pytest.CaptureFixture[str],
     external_identity: tuple[str, str, str, str] | None,
     real_docker: bool,
+    stale_review: bool,
 ) -> None:
     """Native approved-plan lifecycle with simulated provider transports."""
     if real_docker and (
@@ -415,6 +420,8 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
 
     class _FakeReviewerTransport:
         async def review(self, request):
+            if stale_review:
+                _git(repo, "commit", "--allow-empty", "-m", "Synthetic stale review")
             payload = {
                 "request_id": request.request_id,
                 "verdict": "PASS",
@@ -460,6 +467,16 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     monkeypatch.setattr(pr_mod, "run_approved_plan_lifecycle", _bound_run)
 
     rc = cli_main(["--run-approved-plan", str(spec_path)])
+    if stale_review:
+        assert rc == 1
+        assert "clean authorized Candidate" in capsys.readouterr().err
+        assert _git(repo, "log", "-1", "--format=%s") == "Synthetic stale review"
+        root = Path(json.loads(spec_path.read_bytes())["projects_root"]) / "gas-okx"
+        queue_state = json.loads((root / "runtime/state/canonical_queue.json").read_bytes())
+        assert queue_state["tasks"][0]["status"] == "RUNNING"
+        ledger = DurableRepairBudgetLedger(root / "runtime/state/repair_budget_ledger.json")
+        assert ledger.load().milestone_worker_invocations_consumed == 1
+        return
     assert rc == 0
     report = json.loads(capsys.readouterr().out)
     assert report["gate_outcome"] == "PASS"
@@ -765,11 +782,20 @@ def test_run_approved_plan_handles_revise_with_bounded_correction_then_pass(
     assert "Add test_multiply in tests/test_app.py." in prompts_seen[1]
 
 
+@pytest.mark.parametrize("external_identity", (None, _EXTERNAL_IDENTITIES[0]))
 def test_run_approved_plan_revise_budget_exhausted_keeps_queue_and_state_consistent(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    external_identity: tuple[str, str, str, str] | None,
 ) -> None:
-    """When REVISE exhausts outer budget, Queue is BLOCKED and ProjectState is FAILED."""
-    spec_path, repo, _ = _setup_fixture(tmp_path, max_attempts=1)
+    """Exhaustion of the outer or signed aggregate budget prevents a second attempt."""
+    spec_path, repo, _ = _setup_fixture(
+        tmp_path,
+        max_attempts=2 if external_identity else 1,
+        external_aggregate_limit=1 if external_identity else None,
+        external_identity=external_identity,
+        monkeypatch=monkeypatch,
+    )
 
     async def _worker(task, config, env, resolved_model):
         _write_lf(
@@ -837,6 +863,7 @@ def test_run_approved_plan_revise_budget_exhausted_keeps_queue_and_state_consist
     assert report["terminal_blocker"] == "REVIEW_REVISE_BUDGET_EXHAUSTED"
     assert report["queue_status"] == "BLOCKED"
     assert report["project_status"] == "FAILED"
+    assert report["worker_invocations"] == report["reviewer_invocations"] == 1
 
 
 def test_run_approved_plan_fails_closed_when_real_verification_log_missing(
