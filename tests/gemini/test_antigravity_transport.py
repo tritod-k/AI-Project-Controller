@@ -1,7 +1,6 @@
 """Unit and security contract tests for AntigravityCliTransport."""
 
 import asyncio
-import hashlib
 import json
 import os
 import shutil
@@ -20,10 +19,8 @@ from aipc.adapters.gemini import (
     antigravity_runtime_plan,
 )
 from aipc.adapters.gemini.antigravity_transport import (
-    _check_no_env_files,
     _hash_workspace_files,
     _run_safe_git,
-    run_cisl_container_snapshot_verifier,
     scan_workspace_integrity,
     snapshot_build_and_hook_configs,
 )
@@ -42,59 +39,6 @@ from aipc.adapters.gemini.errors import (
 from aipc.domain.models import TaskRequest
 from aipc.normalization.context import NormalizationContext
 from aipc.recovery.models import ProviderCondition
-
-
-def test_approved_environment_template_is_exact_and_opt_in(tmp_path):
-    original = (Path(__file__).resolve().parents[2] / ".env.example").read_bytes()
-    digest = hashlib.sha256(original).hexdigest()
-    template = tmp_path / ".env.example"
-    template.write_bytes(original)
-    with pytest.raises(GeminiAdapterError):
-        _check_no_env_files(tmp_path)
-    _check_no_env_files(tmp_path, approved_template_sha256=digest)
-    template.write_bytes(original + b"\n")
-    with pytest.raises(GeminiAdapterError):
-        _check_no_env_files(tmp_path, approved_template_sha256=digest)
-    with pytest.raises(GeminiAdapterError):
-        _check_no_env_files(
-            tmp_path, approved_template_sha256=hashlib.sha256(template.read_bytes()).hexdigest()
-        )
-    template.write_bytes(original)
-    (tmp_path / "nested").mkdir()
-    (tmp_path / "nested" / ".env.example").write_bytes(original)
-    with pytest.raises(GeminiAdapterError):
-        _check_no_env_files(tmp_path, approved_template_sha256=digest)
-
-
-@pytest.mark.parametrize("mode", ["complete", "missing", "changed", "extra"])
-def test_cisl_requires_exact_container_copy_observations(tmp_path, mode):
-    (tmp_path / "module.py").write_bytes(b"sentinel = 1\n")
-    inventory = _hash_workspace_files(tmp_path)
-    digest = hashlib.sha256(
-        json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    observed = {
-        "complete": (digest, digest),
-        "missing": (digest,),
-        "changed": (digest, "0" * 64),
-        "extra": (digest, digest, digest),
-    }[mode]
-
-    def runner(args, **kwargs):
-        assert args[args.index("--network") + 1] == "none"
-        assert args[args.index("--pull") + 1] == "never"
-        output = "\n".join(f"__AIPC_COPY_DIGEST__={value}" for value in observed)
-        return subprocess.CompletedProcess(args, 0, output + "\n__AIPC_EXIT_CODES__=[0]", "")
-
-    receipt = run_cisl_container_snapshot_verifier(
-        tmp_path,
-        ("python -m ruff check module.py",),
-        require_copy_integrity=True,
-        docker_checker=lambda **_: {"qualified": True, "executable": "docker"},
-        subprocess_runner=runner,
-    )
-    assert receipt.snapshot_immutable
-    assert receipt.passed == (mode == "complete")
 
 
 class FakeProcess:

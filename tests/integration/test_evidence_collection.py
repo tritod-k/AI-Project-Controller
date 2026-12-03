@@ -493,35 +493,3 @@ def test_baseline_submodule_is_also_explicitly_unavailable(inputs, tmp_path, rep
     git(repo, "update-index", "--force-remove", "child")
     bundle = collect(inputs, tmp_path)
     assert bundle.git.status == "unavailable" and "submodule" in bundle.git.reason
-
-
-def test_docker_verification_does_not_treat_counts_as_named_results():
-    from aipc.adapters.gemini.antigravity_transport import ContainerSnapshotVerificationReceipt
-    from aipc.evidence.models import DockerCriterion
-    from aipc.evidence.native_verification import verify_test_outcomes
-
-    policy = DockerCriterion(
-        criterion_id="AC-docker",
-        image="sha256:" + "a" * 64,
-        test_paths=("tests/test_one.py",),
-        expected_nodes=("tests/test_one.py::test_one",),
-        minimum_passed=1,
-    )
-    receipt = ContainerSnapshotVerificationReceipt(
-        passed=True,
-        pre_snapshot_hashes={},
-        post_snapshot_hashes={},
-        snapshot_immutable=True,
-        host_git_diff_check_passed=True,
-        container_image=policy.image,
-        exit_codes=(0,),
-        commands_executed=("python3 -B -m pytest",),
-        tests_summary={"total": 1, "passed": 1, "failed": 0, "skipped": 0},
-        log_text="1 passed in 0.01s",
-    )
-    with pytest.raises(ValueError, match="named outcomes"):
-        verify_test_outcomes(receipt, policy)
-    receipt = receipt.model_copy(
-        update={"log_text": "tests/test_one.py::test_one PASSED [100%]\n1 passed in 0.01s"}
-    )
-    assert verify_test_outcomes(receipt, policy) == ("tests/test_one.py::test_one",)

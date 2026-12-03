@@ -670,3 +670,61 @@ def test_release_contributions_require_contiguous_attributed_ranges(bootstrap_ca
     with pytest.raises(ValueError, match="current authorship"):
         forged = second.model_copy(update={"author_session_id": "unattributed"})
         type(author).model_validate({**versioned, "contributions": (first, forged)})
+
+
+def test_release_provenance_verifies_git_ranges_for_two_author_sessions(bootstrap_case):
+    from aipc.review.bootstrap import verify_release_contributions
+    from aipc.review.models import ReleaseContribution
+
+    case = bootstrap_case
+    historical = case.context.bootstrap
+    next_sha = _init_git_worktree(case.workspace, "x = 3\n")
+    previous = historical.model_dump_json().encode()
+    attestation = dict(
+        parent_sha=historical.candidate_sha,
+        tip_sha=next_sha,
+        kind="supervisor_maintenance",
+        author_id="next-supervisor",
+        author_provider="openai",
+        author_session_id=str(uuid4()),
+        changed_paths=["candidate.py"],
+    )
+    current = json.dumps(attestation).encode()
+    first = ReleaseContribution(
+        parent_sha=historical.baseline_sha,
+        tip_sha=historical.candidate_sha,
+        kind="historical_aggregate",
+        author_id=historical.author_id,
+        author_provider=historical.author_provider,
+        author_session_id=historical.author_session_id,
+        changed_paths=historical.allowed_paths,
+        attribution_sha256=hashlib.sha256(previous).hexdigest(),
+    )
+    second = ReleaseContribution(
+        **attestation, attribution_sha256=hashlib.sha256(current).hexdigest()
+    )
+    subject = BootstrapEvidence.model_validate(
+        historical.model_dump(mode="json")
+        | {
+            "author_id": second.author_id,
+            "author_session_id": second.author_session_id,
+            "candidate_sha": next_sha,
+            "contribution_manifest_version": "1.0",
+            "contributions": (first, second),
+        }
+    )
+    evidence = {"release-contribution-001": previous, "release-contribution-002": current}
+    assert len(subject.contributing_sessions) == 2
+    verify_release_contributions(case.workspace, subject, evidence)
+    forged = json.dumps(attestation | {"author_session_id": str(uuid4())}).encode()
+    with pytest.raises(ValueError, match="signed digest"):
+        verify_release_contributions(
+            case.workspace, subject, evidence | {"release-contribution-002": forged}
+        )
+    with pytest.raises(ValueError, match="uncorroborated"):
+        bad = second.model_copy(update={"attribution_sha256": hashlib.sha256(forged).hexdigest()})
+        verify_release_contributions(
+            case.workspace,
+            subject.model_copy(update={"contributions": (first, bad)}),
+            evidence | {"release-contribution-002": forged},
+        )
