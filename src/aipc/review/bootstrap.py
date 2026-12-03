@@ -29,7 +29,10 @@ from aipc.review.models import (
 )
 
 if TYPE_CHECKING:
-    from aipc.review.trusted_acceptance_harness import CriterionExecutionReceipt
+    from aipc.review.trusted_acceptance_harness import (
+        CriterionExecutionReceipt,
+        TrustedHarnessManifest,
+    )
 
 BOOTSTRAP_MILESTONE = "v141-bootstrap-review"
 BOOTSTRAP_TASK_TYPE = "supervisor_bootstrap_review"
@@ -252,6 +255,17 @@ def require_bootstrap_job(
     ):
         raise ValueError("Commander bootstrap authority does not bind this reviewer job")
     _check_private(cli_receipt, trust.root)
+    from aipc.review.evidence import checked_evidence
+
+    evidence = checked_evidence(context)
+    manifest_bytes = evidence.get("criterion-manifest")
+    if manifest_bytes is None or not hmac.compare_digest(
+        hashlib.sha256(manifest_bytes).hexdigest(), approval.harness_sha256
+    ):
+        raise ValueError(
+            "Commander bootstrap authority does not bind the indexed criterion manifest"
+        )
+    _verify_criterion_evidence(context, evidence)
 
 
 @contextmanager
@@ -399,6 +413,52 @@ def verify_release_contributions(
             raise ValueError("release contribution differs from its exact Git range")
 
 
+def _verify_criterion_evidence(context: BootstrapReviewContext, evidence: dict[str, bytes]) -> None:
+    from aipc.review.trusted_acceptance_harness import (
+        CriterionExecutionReceipt,
+        TrustedHarnessManifest,
+    )
+
+    try:
+        manifest = TrustedHarnessManifest.model_validate_json(evidence["criterion-manifest"])
+        if manifest.project_id != context.task.project_id or not manifest.required_criterion_ids:
+            raise ValueError("missing criterion authority")
+        seen = set()
+        for criterion in manifest.required_criterion_ids:
+            receipts = json.loads(evidence[f"criterion-{criterion}"])
+            expected = set(manifest.criterion_test_nodes[criterion])
+            observed = set()
+            for raw in receipts:
+                if raw.pop("status") != "PASS":
+                    raise ValueError("criterion status differs")
+                receipt = CriterionExecutionReceipt.model_validate(raw)
+                log_id = f"criterion-execution-{receipt.log_sha256}"
+                log = evidence[log_id]
+                if (
+                    receipt.criterion_id != criterion
+                    or receipt.manifest_digest != manifest.manifest_digest
+                    or receipt.candidate_sha != context.bootstrap.candidate_sha
+                    or (receipt.task_id, receipt.phase_id, receipt.attempt)
+                    != (context.task.task_id, context.task.phase_id, context.task.attempt)
+                    or not receipt.source_tree_sha256
+                    or not receipt.test_file_sha256
+                    or not receipt.passed
+                    or receipt.exit_code != 0
+                    or not log
+                    or hashlib.sha256(log).hexdigest() != receipt.log_sha256
+                    or receipt.test_node_id in observed
+                ):
+                    raise ValueError("criterion identity, log or source binding differs")
+                observed.add(receipt.test_node_id)
+                seen.add(log_id)
+            if observed != expected:
+                raise ValueError("criterion node scope differs")
+        if seen != {key for key in evidence if key.startswith("criterion-execution-")}:
+            raise ValueError("unbound criterion execution log")
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError("missing or mismatched bootstrap criterion execution evidence") from error
+
+
 def check_bootstrap_observations(
     context: BootstrapReviewContext, evidence: dict[str, bytes]
 ) -> None:
@@ -437,6 +497,8 @@ def check_bootstrap_observations(
         or bootstrap.tests.failed != 0
     ):
         raise ValueError("bootstrap Git scope, verification receipt or retained evidence mismatch")
+    if "criterion-manifest" in evidence:
+        _verify_criterion_evidence(context, evidence)
 
 
 def build_bootstrap_evidence(
@@ -445,6 +507,8 @@ def build_bootstrap_evidence(
     verification_receipt_path: Path,
     test_log_path: Path,
     criterion_receipts: tuple[CriterionExecutionReceipt, ...] = (),
+    criterion_manifest: TrustedHarnessManifest | None = None,
+    criterion_execution_logs: Mapping[str, bytes] | None = None,
     contribution_evidence: tuple[Path, ...] = (),
 ) -> BootstrapReviewContext:
     """Prepare transferable evidence exclusively. Authority is established after packaging."""
@@ -517,6 +581,16 @@ def build_bootstrap_evidence(
         record(
             f"criterion-{criterion}", f"criterion-{index:03d}.json", json.dumps(summaries).encode()
         )
+    if grouped:
+        if criterion_manifest is None or criterion_execution_logs is None:
+            raise ValueError("bootstrap criterion execution evidence requires manifest and logs")
+        record("criterion-manifest", "criterion-manifest.json", _canonical(criterion_manifest))
+        for index, (log_digest, raw_log) in enumerate(sorted(criterion_execution_logs.items()), 1):
+            if len(raw_log) > limit or hashlib.sha256(raw_log).hexdigest() != log_digest:
+                raise ValueError("bootstrap criterion execution evidence exceeds bound or differs")
+            record(
+                f"criterion-execution-{log_digest}", f"criterion-execution-{index:03d}.log", raw_log
+            )
     record(
         "artifact_index",
         "artifacts.json",

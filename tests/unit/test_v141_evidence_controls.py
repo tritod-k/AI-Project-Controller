@@ -130,3 +130,38 @@ def test_signed_review_call_limit_rejects_wrong_binding_without_retry(b02_ctx, t
     decision = gate.evaluate(b02_ctx, expected_candidate_sha=b02_ctx.checkpoint.git_commit)
     assert decision.gate_outcome != "PASS"
     assert len(calls) == 1
+    assert gate.invocation_counts == {
+        "gate_evaluations": 1,
+        "durable_call_intents": 1,
+        "transport_invocations": 1,
+        "received_provider_responses": 1,
+        "completed_provider_responses": 1,
+        "unresolved_transport_invocations": 0,
+    }
+
+
+def test_rejected_reviewer_gate_records_no_transport_call(b02_ctx, tmp_path):
+    def prohibited(*_args):
+        pytest.fail("a rejected review must not create a transport")
+
+    gate = IndependentSubscriptionReviewerGate(
+        config=SubscriptionReviewerGateConfig(
+            candidate_worktree=b02_ctx.task.workspace,
+            evidence_output_dir=str(tmp_path / "rejected"),
+            max_provider_invocations=1,
+        ),
+        role_registry=_registry(),
+        transport_factory=prohibited,
+    )
+    decision = gate.evaluate(
+        b02_ctx, expected_candidate_sha=b02_ctx.checkpoint.git_commit, read_only_sandbox=False
+    )
+    assert decision.gate_outcome != "PASS"
+    assert gate.invocation_counts == {
+        "gate_evaluations": 1,
+        "durable_call_intents": 0,
+        "transport_invocations": 0,
+        "received_provider_responses": 0,
+        "completed_provider_responses": 0,
+        "unresolved_transport_invocations": 0,
+    }

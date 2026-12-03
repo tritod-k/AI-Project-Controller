@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,11 @@ from typing import Literal
 from pydantic import Field
 
 from aipc.controller.errors import ControllerError
-from aipc.controller.milestone_authorization import load_operator_hmac_key, require_external_path
+from aipc.controller.milestone_authorization import (
+    external_phase_state_dir,
+    load_operator_hmac_key,
+    require_external_path,
+)
 from aipc.domain.models import (
     AgentResult,
     CanonicalRecord,
@@ -136,7 +141,7 @@ def read_recovery_approval(trust: ReviewRecoveryTrust, engine_root: Path) -> Rev
     return approval
 
 
-_active: ContextVar[tuple[ReviewRecoveryApproval, Path] | None] = ContextVar(
+_active: ContextVar[tuple[ReviewRecoveryApproval, Path, Path] | None] = ContextVar(
     "authenticated_review_recovery", default=None
 )
 
@@ -149,7 +154,7 @@ def require_recovery_context(context: ReviewContext) -> ReviewRecoveryApproval:
         raise ControllerError(
             "terminal review recovery has no independently authenticated Controller authority"
         )
-    approval, _ = active
+    approval, _, _ = active
     if (
         context.recovery_approval_id != approval.approval_id
         or context.state.status != "FAILED"
@@ -176,7 +181,9 @@ def claim_authenticated_review(context: ReviewContext, request_id: str) -> None:
     approval = require_recovery_context(context)
     active = _active.get()
     assert active is not None
-    claim_reviewer_call(active[1], approval_id=approval.approval_id, request_id=request_id)
+    _, workspace_claim, controller_claim = active
+    claim_reviewer_call(controller_claim, approval_id=approval.approval_id, request_id=request_id)
+    claim_reviewer_call(workspace_claim, approval_id=approval.approval_id, request_id=request_id)
 
 
 def _proof(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApproval, original):
@@ -224,13 +231,14 @@ def _terminal_inputs(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApprova
     receipts = runtime / "audit" / "receipts"
     _read(project_root / "PROJECT.yaml", approval.project_sha256)
     project = load_project(project_root / "PROJECT.yaml")
+    phase_state = external_phase_state_dir(project_root, project, approval.phase_id)
     queue = TaskQueueSnapshot.model_validate_json(
-        _read(state_dir / "canonical_queue.json", approval.queue_sha256)
+        _read(phase_state / "canonical_queue.json", approval.queue_sha256)
     )
     state = ProjectState.model_validate_json(
         _read(state_dir / "project_state.json", approval.project_state_sha256)
     )
-    ledger_path = state_dir / "repair_budget_ledger.json"
+    ledger_path = phase_state / "repair_budget_ledger.json"
     _read(ledger_path, approval.ledger_sha256)
     ledger = DurableRepairBudgetLedger(ledger_path).load()
     (task,) = queue.tasks
@@ -391,8 +399,86 @@ def _recorded_task_digest(review_dir: Path) -> str:
     return json.loads(_read(records[0]))["manifest"]["task_digest"]
 
 
+def _settlement_bytes(key: bytes, evidence: dict) -> bytes:
+    payload = json.dumps(
+        evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode()
+    mac = hmac.digest(key, b"AIPC_EXTERNAL_REVIEW_SETTLEMENT_V1\0" + payload, "sha256")
+    return mac.hex().encode() + b"\n" + payload
+
+
+def _write_settlement(path: Path, key: bytes, evidence: dict) -> None:
+    require_external_path(path, label="Controller settlement")
+    try:
+        with path.open("xb") as stream:
+            stream.write(_settlement_bytes(key, evidence))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError as error:
+        raise ControllerError("Controller settlement already exists") from error
+
+
+def _verify_settlement(path: Path, key: bytes, evidence: dict) -> None:
+    if not path.is_file():
+        raise ControllerError("Controller-authenticated settlement unavailable; replay denied")
+    raw = _read(path)
+    if not hmac.compare_digest(raw, _settlement_bytes(key, evidence)):
+        raise ControllerError("Controller settlement authentication failed; replay denied")
+
+
+def _observed_recovery_response(output, decision, claim, excluded_sessions):
+    from aipc.review.llm.models import LLMReviewRawResult
+
+    meta = decision.review_result.metadata
+    response_id = meta.get("response_id")
+    if response_id is None and decision.gate_outcome != "PASS":
+        return {}
+    request_id = claim.get("request_id") if isinstance(claim, dict) else None
+    if (
+        not isinstance(request_id, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", request_id)
+        or request_id != meta.get("review_request_id")
+        or not isinstance(response_id, str)
+        or response_id in excluded_sessions
+        or response_id != decision.session_audit.reviewer_session_id
+    ):
+        raise ControllerError("Recovery response identity is missing, mismatched or excluded")
+    records = tuple((output / "llm_reviews").glob(f"*/{request_id}/record.json"))
+    if len(records) != 1:
+        raise ControllerError("Recovery response has no unique native audit record")
+    record_path = records[0]
+    audit_raw = _read(record_path)
+    audit = json.loads(audit_raw)
+    if (
+        audit.get("stage") != "COMPLETED"
+        or audit.get("calls") != 1
+        or audit.get("raw_ref") != "raw-01.json"
+    ):
+        raise ControllerError("Recovery response audit is incomplete")
+    response_raw = _read(record_path.with_name("raw-01.json"))
+    response = LLMReviewRawResult.model_validate_json(response_raw)
+    if (
+        response.request_id != request_id
+        or response.response_id != response_id
+        or response.status != "completed"
+        or response.provider != meta.get("review_provider")
+        or response.model != meta.get("actual_model")
+    ):
+        raise ControllerError("Recovery response differs from its native provenance")
+    return {"native_audit_sha256": sha256(audit_raw), "response_sha256": sha256(response_raw)}
+
+
 def _recovery_result(
-    output: Path, approval: ReviewRecoveryApproval, prior, context: ReviewContext
+    output: Path,
+    approval: ReviewRecoveryApproval,
+    prior,
+    context: ReviewContext,
+    settlement_path: Path,
+    settlement_key: bytes,
+    authority_sha256: str,
+    controller_claim: Path,
+    *,
+    live_decision=None,
 ) -> dict:
     from aipc.review.context import context_fingerprint, digest
     from aipc.review.models import ReviewVerdict
@@ -408,7 +494,19 @@ def _recovery_result(
         raise ControllerError("an incomplete review recovery output exists; replay denied")
     raw = _read(path)
     decision = SubscriptionReviewerGateDecision.model_validate_json(raw)
-    claim = json.loads(_read(claim_path)) if claim_path.exists() else None
+    claim_raw = _read(claim_path) if claim_path.exists() else None
+    private_claim = _read(controller_claim) if controller_claim.is_file() else None
+    if claim_raw != private_claim:
+        raise ControllerError(
+            "Controller invocation claim differs from recovery record; replay denied"
+        )
+    claim = json.loads(claim_raw) if claim_raw is not None else None
+    excluded_sessions = (
+        prior.session_audit.reviewer_session_id,
+        prior.session_audit.worker_session_id,
+        prior.session_audit.planner_session_id,
+        context.agent_result.metadata.get("session_id"),
+    )
     if (
         decision.task_id != approval.task_id
         or decision.candidate_commit_sha != approval.candidate_sha
@@ -437,6 +535,11 @@ def _recovery_result(
                 or decision.review_result.metadata.get("review_request_id") != claim["request_id"]
                 or decision.session_audit.reviewer_session_id
                 != decision.review_result.metadata.get("response_id")
+                or decision.session_audit.reviewer_session_id in excluded_sessions
+                or not decision.session_audit.fresh_isolated_session
+                or not decision.session_audit.read_only_sandbox_enforced
+                or decision.session_audit.inherited_chat_history
+                or decision.session_audit.workspace_mutated
                 or decision.phase_gate_decision is None
                 or decision.phase_gate_decision.verdict != ReviewVerdict.PASS
                 or not decision.phase_gate_decision.next_phase_allowed
@@ -452,6 +555,21 @@ def _recovery_result(
         )
     ):
         raise ControllerError("settled native review receipt disagrees with authenticated recovery")
+    settlement = {
+        "authority_sha256": authority_sha256,
+        "approval_id": approval.approval_id,
+        "candidate_sha": approval.candidate_sha,
+        "context_sha256": digest(context),
+        "gate_sha256": sha256(raw),
+        "claim_sha256": sha256(claim_raw) if claim_raw is not None else None,
+        **_observed_recovery_response(output, decision, claim, excluded_sessions),
+    }
+    if live_decision is None:
+        _verify_settlement(settlement_path, settlement_key, settlement)
+    elif live_decision == decision:
+        _write_settlement(settlement_path, settlement_key, settlement)
+    else:
+        raise ControllerError("persisted settlement differs from current native decision")
     result = dict(
         approval_id=approval.approval_id,
         gate_outcome=decision.gate_outcome,
@@ -513,6 +631,13 @@ def run_review_recovery(
     require_external_path(lock, label="review recovery lock")
     with acquire_controller_lock(lock):
         approval = read_recovery_approval(trust, engine_root)
+        private_root = authorized_root(trust.private_signer_file.parent)
+        settlement_path = private_root / f"settled-review-{trust.authority_sha256}.json"
+        controller_claim = private_root / f"review-claim-{trust.authority_sha256}.json"
+        signer = load_operator_hmac_key(trust.private_signer_file, forbidden_roots=roots)
+        settlement_key = hmac.digest(
+            signer, b"AIPC_RECOVERY_CONTROLLER_SETTLEMENT_KEY_V1", "sha256"
+        )
         project, state, worker, prior, original_dir = _terminal_inputs(trust, approval)
         output = (
             original_dir.parent / f"{approval.task_id}-recovered-review-att-{approval.attempt:02d}"
@@ -545,7 +670,18 @@ def run_review_recovery(
                 "review context or Docker artifact differs from authenticated evidence"
             )
         if output.exists() and any(output.iterdir()):
-            return _recovery_result(output, approval, prior, context)
+            return _recovery_result(
+                output,
+                approval,
+                prior,
+                context,
+                settlement_path,
+                settlement_key,
+                trust.authority_sha256,
+                controller_claim,
+            )
+        if os.path.lexists(settlement_path) or os.path.lexists(controller_claim):
+            raise ControllerError("claimed recovery has missing runtime evidence; replay denied")
         report = qualify_codex_subscription_runtime()
         if not report.available or report.role_eligibility["reviewer"] != "QUALIFIED":
             raise ControllerError("qualified subscription Codex Reviewer required")
@@ -555,6 +691,7 @@ def run_review_recovery(
             reviewer_auth_mode=report.auth_mode,
             reviewer_model=approval.reviewer_model,
             binding_id=approval.reviewer_binding_id,
+            qualification=report,
         )
         gate = IndependentSubscriptionReviewerGate(
             config=SubscriptionReviewerGateConfig(
@@ -571,9 +708,9 @@ def run_review_recovery(
             exclusive_receipt_creation=True,
         )
         output.mkdir(exist_ok=True)
-        context_handle = _active.set((approval, claim))
+        context_handle = _active.set((approval, claim, controller_claim))
         try:
-            gate.evaluate(
+            decision = gate.evaluate(
                 context,
                 expected_candidate_sha=approval.candidate_sha,
                 worker_agent_id=prior.session_audit.worker_agent_id,
@@ -586,4 +723,14 @@ def run_review_recovery(
             )
         finally:
             _active.reset(context_handle)
-        return _recovery_result(output, approval, prior, context)
+        return _recovery_result(
+            output,
+            approval,
+            prior,
+            context,
+            settlement_path,
+            settlement_key,
+            trust.authority_sha256,
+            controller_claim,
+            live_decision=decision,
+        )

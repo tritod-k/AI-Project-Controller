@@ -160,17 +160,25 @@ class StateManager:
             raise StateError("completed or blocked phase cannot begin")
         return self._update(project, state, current_phase=phase_id, current_attempt=1, retries={})
 
-    def complete_phase(self, project: ProjectDefinition) -> ProjectState:
+    def complete_phase(
+        self, project: ProjectDefinition, *, complete_project_when_final: bool = False
+    ) -> ProjectState:
         """Record explicit caller-authorized completion; do not review or auto-advance."""
         state = self.load(project)
         if state.status != ProjectStatus.RUNNING or state.current_phase is None:
             raise StateError("complete_phase requires an active running phase")
         if state.current_phase in state.blocked_phases:
             raise StateError("blocked phase cannot complete")
+        completed = (*state.completed_phases, state.current_phase)
+        status = state.status
+        if complete_project_when_final and set(completed) == {phase.id for phase in project.phases}:
+            validate_transition(status, ProjectStatus.COMPLETED)
+            status = ProjectStatus.COMPLETED
         return self._update(
             project,
             state,
-            completed_phases=(*state.completed_phases, state.current_phase),
+            status=status,
+            completed_phases=completed,
             current_phase=None,
             current_attempt=1,
             retries={},

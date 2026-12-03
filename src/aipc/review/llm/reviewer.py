@@ -44,7 +44,7 @@ _CODES = {
 
 
 class IndependentLLMReviewer:
-    def __init__(self, config, transport, *, audit_root):
+    def __init__(self, config, transport, *, audit_root, invocation_counts=None):
         self.config = LLMReviewerConfig.model_validate(config)
         if not isinstance(transport, LLMReviewerTransport) or not inspect.iscoroutinefunction(
             transport.review
@@ -52,6 +52,11 @@ class IndependentLLMReviewer:
             raise LLMConfigurationError("a dedicated async reviewer transport is required")
         self.transport = transport
         self.store = ReviewStore(audit_root)
+        self.invocation_counts = invocation_counts
+
+    def _count(self, event: str) -> None:
+        if self.invocation_counts is not None:
+            self.invocation_counts[event] += 1
 
     def review(self, context) -> ReviewResult:
         # A dedicated loop/thread also works inside the existing async Controller.
@@ -95,11 +100,13 @@ class IndependentLLMReviewer:
                             raise LLMProposalError()
                         calls = record.calls + 1
                         self.store.intent(request, calls)
+                        self._count("durable_call_intents")
                         if getattr(context, "recovery_approval_id", None) is not None:
                             from aipc.controller.review_recovery import claim_authenticated_review
 
                             claim_authenticated_review(context, request.request_id)
                         try:
+                            self._count("transport_invocations")
                             raw = await asyncio.wait_for(
                                 self.transport.review(request), timeout=self.config.timeout_seconds
                             )
@@ -114,7 +121,10 @@ class IndependentLLMReviewer:
                             result = infrastructure_result(context, request, code)
                             self.store.complete(request, result)
                             return result
+                        self._count("received_provider_responses")
                         raw = LLMReviewRawResult.model_validate(raw)
+                        if raw.status == "completed":
+                            self._count("completed_provider_responses")
                         raw = self.store.received(request, raw, calls)
                     else:
                         raw = self.store.raw(request, record)

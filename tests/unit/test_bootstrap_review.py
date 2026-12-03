@@ -231,7 +231,14 @@ def bootstrap_case(tmp_path, review_case, request):
             task_id=task.task_id,
             attempt=task.attempt,
         )
+        execution_logs = {}
+        for path in private.glob("exec_*.json"):
+            record = json.loads(path.read_bytes())
+            execution_logs[record["receipt"]["log_sha256"]] = record["execution_log"].encode()
     else:
+        dummy_log = b"synthetic isolated criterion transcript"
+        log_sha = hashlib.sha256(dummy_log).hexdigest()
+        execution_logs = {log_sha: dummy_log}
         criterion_receipts = tuple(
             CriterionExecutionReceipt(
                 criterion_id=criterion,
@@ -240,7 +247,7 @@ def bootstrap_case(tmp_path, review_case, request):
                 test_node_id=nodes[0],
                 exit_code=0,
                 passed=True,
-                log_sha256="a" * 64,
+                log_sha256=log_sha,
                 phase_id=task.phase_id,
                 task_id=task.task_id,
                 attempt=task.attempt,
@@ -254,6 +261,8 @@ def bootstrap_case(tmp_path, review_case, request):
         verification_receipt_path=receipt_path,
         test_log_path=test_log,
         criterion_receipts=criterion_receipts,
+        criterion_manifest=manifest,
+        criterion_execution_logs=execution_logs,
     )
     job = C7ReviewJob.model_validate(
         worker_job.model_dump(mode="json")
@@ -363,6 +372,18 @@ def _run(case, trust, *, returned_session=None, calls=None):
         assert "agent_result" not in body and "worker" not in body
         assert body["authorship"]["category"] == "SUPERVISOR_AUTHORED_BOOTSTRAP"
         assert request.config.schema_retries == 0
+        evidence_root = Path(body["retained_evidence_directory"])
+        expected = {
+            item.evidence_id
+            for item in case.context.evidence.items
+            if item.evidence_id.startswith("criterion-")
+        }
+        assert {item["evidence_id"] for item in body["required_criterion_artifacts"]} == expected
+        for item in body["required_criterion_artifacts"]:
+            assert (
+                hashlib.sha256((evidence_root / item["path"]).read_bytes()).hexdigest()
+                == item["sha256"]
+            )
         response = proposal(request)
         for criterion in response["criteria"]:
             if criterion["status"] == "PASS":
@@ -382,6 +403,20 @@ def _run(case, trust, *, returned_session=None, calls=None):
         runtime_probe=lambda: _probe(codex_ok=True, agy_ok=True),
         transport_factory=_truthful_transport_factory(runner),
     )
+
+
+@pytest.mark.parametrize("bootstrap_case", [True], indirect=True)
+def test_bootstrap_indexes_exact_criterion_logs(bootstrap_case):
+    from aipc.review.bootstrap import check_bootstrap_observations
+    from aipc.review.evidence import checked_evidence
+
+    context = bootstrap_case.job.review_context
+    evidence = checked_evidence(context)
+    for receipt in json.loads(evidence["criterion-AC-tests"]):
+        artifact_id = "criterion-execution-" + receipt["log_sha256"]
+        assert hashlib.sha256(evidence[artifact_id]).hexdigest() == receipt["log_sha256"]
+        with pytest.raises(ValueError, match="criterion execution evidence"):
+            check_bootstrap_observations(context, {**evidence, artifact_id: b"truncated"})
 
 
 def test_valid_bootstrap_review_uses_native_gate_and_consumes_one_claim(bootstrap_case):

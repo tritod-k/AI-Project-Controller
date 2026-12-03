@@ -58,6 +58,21 @@ def setup(tmp_path):
     return project, manager
 
 
+def test_plan_runner_closes_project_only_after_every_phase_passes(tmp_path):
+    from aipc.controller.plan_runner import _transition_project_terminal
+
+    project, manager = setup(tmp_path)
+    first, final = project.phases
+    manager.begin_phase(project, first.id)
+    assert _transition_project_terminal(manager, project, outcome="PASS") == "RUNNING"
+    partial = manager.load(project)
+    assert partial.completed_phases == (first.id,)
+    assert partial.current_phase is None
+    manager.begin_phase(project, final.id)
+    assert _transition_project_terminal(manager, project, outcome="PASS") == "COMPLETED"
+    assert manager.load(project).completed_phases == (first.id, final.id)
+
+
 @pytest.mark.parametrize("old", STATUSES)
 @pytest.mark.parametrize("new", STATUSES)
 def test_transition_matrix(old, new):

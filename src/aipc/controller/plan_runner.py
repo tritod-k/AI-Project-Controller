@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -34,7 +35,9 @@ from aipc.adapters.gemini.antigravity_transport import (
 )
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
+    evaluate_runtime_eligibility,
     qualify_all_subscription_runtimes,
+    to_runtime_observation,
 )
 from aipc.adapters.subscription_worker import (
     AntigravitySubscriptionWorkerAutomation,
@@ -43,7 +46,6 @@ from aipc.adapters.subscription_worker import (
     invoke_antigravity_cli_worker,
 )
 from aipc.agents.role_registry import (
-    ProviderRuntimeObservation,
     RoleBasedModelRegistry,
     RoleModelBinding,
     build_default_subscription_role_registry,
@@ -54,6 +56,7 @@ from aipc.controller.milestone_authorization import (
     MilestoneAuthorizationTrustContext,
     load_and_verify_milestone_authorization,
     load_external_project_definition,
+    load_operator_hmac_key,
     require_external_path,
 )
 from aipc.controller.repair_budget import (
@@ -169,18 +172,22 @@ def _build_role_registry(
     reviewer_auth_mode: str,
     reviewer_model: str,
     binding_id: str,
+    qualification: ProviderRuntimeQualificationReport,
 ) -> RoleBasedModelRegistry:
-    obs = ProviderRuntimeObservation(
-        provider_id=reviewer_provider,
-        provider_family=reviewer_family,
-        auth_mode=reviewer_auth_mode,
-        operating_profile="subscription_only",
-        runtime_state="QUALIFIED",
-        supported_models=(reviewer_model,),
-        model_states={reviewer_model: "QUALIFIED"},
-        supported_modes=("worker", "plan", "reviewer"),
-        capabilities={"filesystem": "AVAILABLE", "read_only_review": "AVAILABLE"},
-    )
+    obs = to_runtime_observation(qualification)
+    if (
+        (obs.provider_id, obs.provider_family, obs.auth_mode)
+        != (reviewer_provider, reviewer_family, reviewer_auth_mode)
+        or obs.operating_profile != "subscription_only"
+        or not qualification.subscription_auth_present
+        or "reviewer" not in obs.supported_modes
+        or obs.capabilities.get("read_only_review") != "AVAILABLE"
+        or obs.model_states.get(reviewer_model) != "QUALIFIED"
+        or not evaluate_runtime_eligibility(
+            qualification, role="reviewer", requested_model=reviewer_model
+        ).eligible
+    ):
+        raise ControllerError("Runtime observation does not authorize a qualified Reviewer binding")
     reg = build_default_subscription_role_registry((obs,))
     reg.register(
         RoleModelBinding(
@@ -206,13 +213,17 @@ def _transition_project_terminal(
     *,
     outcome: str,
 ) -> str:
-    """Keep ProjectState strictly consistent with terminal Queue status."""
+    """Apply the approved phase result and close the project after its final phase."""
     current = state_mgr.load(project_def)
     if outcome == "PASS":
         if current.current_phase is not None:
-            state_mgr.complete_phase(project_def)
-        if state_mgr.load(project_def).status != ProjectStatus.COMPLETED:
-            state_mgr.transition(project_def, ProjectStatus.COMPLETED)
+            return state_mgr.complete_phase(
+                project_def, complete_project_when_final=True
+            ).status.value
+        if current.status == ProjectStatus.RUNNING and set(current.completed_phases) == {
+            phase.id for phase in project_def.phases
+        }:
+            return state_mgr.transition(project_def, ProjectStatus.COMPLETED).status.value
     elif outcome == "WAITING_PROVIDER":
         if current.status != ProjectStatus.WAITING_PROVIDER:
             state_mgr.transition(project_def, ProjectStatus.WAITING_PROVIDER)
@@ -220,6 +231,31 @@ def _transition_project_terminal(
         if current.status != ProjectStatus.FAILED:
             state_mgr.transition(project_def, ProjectStatus.FAILED)
     return state_mgr.load(project_def).status.value
+
+
+def _external_completion_authority(
+    auth, grant, phase_id, task_id, attempt, candidate_sha, review_id
+):
+    if auth.hmac_key_path is None:
+        raise ControllerError(
+            "External phase completion requires the authenticated Controller authority"
+        )
+    key = hmac.digest(
+        load_operator_hmac_key(auth.hmac_key_path, forbidden_roots=auth.excluded_roots),
+        b"AIPC_EXTERNAL_PHASE_COMPLETION_V1",
+        "sha256",
+    )
+    path = auth.trusted_external_root / f"phase-completion-{grant.record_sha256}.json"
+    evidence = {
+        "approval_sha256": grant.record_sha256,
+        "phase_id": phase_id,
+        "task_id": task_id,
+        "attempt_id": attempt,
+        "candidate_sha": candidate_sha,
+        "review_id": review_id,
+        "result": "PASS",
+    }
+    return path, key, evidence
 
 
 def run_approved_plan_lifecycle(
@@ -303,7 +339,11 @@ def _run_approved_plan(
         phase_id=phase_id,
         in_scope_paths=in_scope,
         runtime_task_id=task_id,
-        runtime_source_sha=initial_base_sha,
+        runtime_source_sha=(
+            str(plan_obj.get("base_commit_sha", initial_base_sha))
+            if is_external_project_milestone(auth_ctx.expected_milestone_id)
+            else initial_base_sha
+        ),
     )
     if hashlib.sha256(plan_bytes).hexdigest() != grant.record.approved_scope.plan_sha256:
         raise ControllerError("Approved plan digest mismatch during native plan execution")
@@ -329,8 +369,15 @@ def _run_approved_plan(
             or spec.get("source_branch", binding.source_branch) != binding.source_branch
         ):
             raise ControllerError("External execution differs from signed registration or scope")
-        verify_external_checkout(external_plan, external_plan.base_commit_sha)
         require_external_path(layout.project_state_path, label="ProjectState")
+        phase_state = external_plan.state_dir
+        require_external_path(phase_state, label="external phase accounting")
+        layout = layout.model_copy(
+            update={
+                "queue_path": phase_state / "canonical_queue.json",
+                "budget_ledger_path": phase_state / "repair_budget_ledger.json",
+            }
+        )
 
     loaded_policy = load_policy_trust_context(policy_ctx)
     ledger = DurableRepairBudgetLedger(layout.budget_ledger_path)
@@ -351,14 +398,74 @@ def _run_approved_plan(
     max_outer_attempts = min(queued_task.contract.max_attempts, 1 + policy_outer_limit)
     if external_plan is not None:
         budget = ledger.load(loaded_policy=loaded_policy, trust_context=policy_ctx)
+        if queued_task.status == QueuedTaskStatus.COMPLETED and layout.project_state_path.is_file():
+            from aipc.controller.review_recovery import _verify_settlement
+
+            manager = StateManager(layout.project_state_path)
+            state = manager.load(project_def)
+            attempt = queued_task.attempts[-1]
+            if (
+                state.status == ProjectStatus.RUNNING
+                and state.current_phase == phase_id
+                and attempt.gate_verdict == attempt.review_verdict == "PASS"
+                and attempt.candidate_sha == initial_base_sha
+                and attempt.review_id
+                and any(
+                    row.attempt_id == attempt.attempt_id and row.status == "CONSUMED"
+                    for row in budget.reservations.values()
+                )
+            ):
+                verify_external_checkout(external_plan, initial_base_sha)
+                _verify_settlement(
+                    *_external_completion_authority(
+                        auth_ctx,
+                        grant,
+                        phase_id,
+                        task_id,
+                        attempt.attempt_id,
+                        initial_base_sha,
+                        attempt.review_id,
+                    )
+                )
+                project_status = _transition_project_terminal(manager, project_def, outcome="PASS")
+                return {
+                    "project_id": project_id,
+                    "task_id": task_id,
+                    "candidate_sha": initial_base_sha,
+                    "queue_status": "COMPLETED",
+                    "project_status": project_status,
+                    "gate_outcome": "PASS",
+                    "reconciled_completion": True,
+                    "worker_invocations": 0,
+                    "reviewer_invocations": 0,
+                }
         if (
             queued_task.status != QueuedTaskStatus.ELIGIBLE
             or queued_task.attempts
             or budget.reservations
             or budget.milestone_worker_invocations_consumed
-            or layout.project_state_path.exists()
         ):
             raise ControllerError("External execution replay or unresolved recovery rejected")
+        verify_external_checkout(external_plan, external_plan.base_commit_sha)
+        if layout.project_state_path.is_file():
+            state = StateManager(layout.project_state_path).load(project_def)
+            phase = next(phase for phase in project_def.phases if phase.id == phase_id)
+            if (
+                len(project_def.phases) == 1
+                or external_plan.prior_project_state_sha256
+                != sha256(layout.project_state_path.read_bytes())
+                or state.status != ProjectStatus.RUNNING
+                or state.current_phase is not None
+                or phase_id in (*state.completed_phases, *state.blocked_phases)
+                or not set(phase.depends_on) <= set(state.completed_phases)
+            ):
+                raise ControllerError(
+                    "External phase lacks signed and eligible ProjectState continuation"
+                )
+        elif external_plan.prior_project_state_sha256 is not None or next(
+            phase.depends_on for phase in project_def.phases if phase.id == phase_id
+        ):
+            raise ControllerError("External phase requires previously completed dependencies")
 
     worker_provider = str(spec.get("worker_provider", "gemini-antigravity"))
     worker_model = str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
@@ -405,7 +512,17 @@ def _run_approved_plan(
     auth_mode = str(spec.get("worker_auth_mode") or qual_report.auth_mode)
     worker_family = str(spec.get("worker_provider_family") or qual_report.provider_family)
 
-    rev_report = suite_providers.get(reviewer_provider)
+    rev_report = (
+        qual_report
+        if qual_report.provider_id == reviewer_provider
+        else suite_providers.get(reviewer_provider)
+    )
+    if rev_report is None and not suite_providers:
+        rev_report = qualify_all_subscription_runtimes(
+            operating_profile="subscription_only"
+        ).providers.get(reviewer_provider)
+    if rev_report is None:
+        raise ControllerError("No observed qualification for the requested Reviewer provider")
     if external_plan is not None and (
         auth_mode != qual_report.auth_mode
         or worker_family != qual_report.provider_family
@@ -427,6 +544,15 @@ def _run_approved_plan(
     reviewer_auth_mode = str(
         spec.get("reviewer_auth_mode")
         or (rev_report.auth_mode if rev_report is not None else auth_mode)
+    )
+    reviewer_binding_id = str(spec.get("reviewer_binding_id", "reviewer-native-strict"))
+    reviewer_registry = _build_role_registry(
+        reviewer_provider=reviewer_provider,
+        reviewer_family=reviewer_family,
+        reviewer_auth_mode=reviewer_auth_mode,
+        reviewer_model=reviewer_model,
+        binding_id=reviewer_binding_id,
+        qualification=rev_report,
     )
 
     state_mgr = StateManager(layout.project_state_path)
@@ -453,7 +579,14 @@ def _run_approved_plan(
         )
 
     total_worker_invocations = 0
-    total_reviewer_invocations = 0
+    reviewer_accounting = {
+        "gate_evaluations": 0,
+        "durable_call_intents": 0,
+        "transport_invocations": 0,
+        "received_provider_responses": 0,
+        "completed_provider_responses": 0,
+        "unresolved_transport_invocations": 0,
+    }
     required_fixes: list[str] = []
     last_review_id: str | None = None
     last_report: dict[str, Any] = {}
@@ -628,7 +761,8 @@ def _run_approved_plan(
                 "worker_provider": receipt.provider_id,
                 "worker_model": receipt.model_used,
                 "worker_invocations": total_worker_invocations,
-                "reviewer_invocations": total_reviewer_invocations,
+                "reviewer_invocations": reviewer_accounting["transport_invocations"],
+                "reviewer_accounting": reviewer_accounting,
                 "cisl_passes": receipt.inner_passes_attempted,
                 "cisl_halt_reason": receipt.inner_halt_reason,
                 "review_verdict": "BLOCKED",
@@ -728,7 +862,6 @@ def _run_approved_plan(
         )
 
         # 6. Fresh, isolated, read-only Reviewer Gate
-        reviewer_binding_id = str(spec.get("reviewer_binding_id", "reviewer-native-strict"))
         gate_cfg = SubscriptionReviewerGateConfig(
             operating_profile="subscription_only",
             candidate_worktree=str(repo_path),
@@ -748,13 +881,7 @@ def _run_approved_plan(
         )
         reviewer_gate = IndependentSubscriptionReviewerGate(
             config=gate_cfg,
-            role_registry=_build_role_registry(
-                reviewer_provider=reviewer_provider,
-                reviewer_family=reviewer_family,
-                reviewer_auth_mode=reviewer_auth_mode,
-                reviewer_model=reviewer_model,
-                binding_id=reviewer_binding_id,
-            ),
+            role_registry=reviewer_registry,
             transport_factory=reviewer_transport_factory,
             exclusive_receipt_creation=external_plan is not None,
         )
@@ -773,7 +900,8 @@ def _run_approved_plan(
             read_only_sandbox=True,
             explicit_binding_id=reviewer_binding_id,
         )
-        total_reviewer_invocations += 1
+        for event, count in reviewer_gate.invocation_counts.items():
+            reviewer_accounting[event] += count
         if external_plan is not None:
             verify_external_checkout(external_plan, candidate_sha)
 
@@ -808,6 +936,20 @@ def _run_approved_plan(
             if raw_gate == "PASS"
             else ("REVIEW_REVISE_BUDGET_EXHAUSTED" if is_budget_exhausted else raw_gate)
         )
+        if external_plan is not None and raw_gate == "PASS":
+            from aipc.controller.review_recovery import _write_settlement
+
+            _write_settlement(
+                *_external_completion_authority(
+                    auth_ctx,
+                    grant,
+                    phase_id,
+                    task_id,
+                    dispatch_entry.active_attempt_id,
+                    candidate_sha,
+                    last_review_id,
+                )
+            )
         updated_task = queue.record_attempt_outcome(
             task_id,
             candidate_sha=candidate_sha,
@@ -852,7 +994,8 @@ def _run_approved_plan(
             "worker_provider": receipt.provider_id,
             "worker_model": receipt.model_used,
             "worker_invocations": total_worker_invocations,
-            "reviewer_invocations": total_reviewer_invocations,
+            "reviewer_invocations": reviewer_accounting["transport_invocations"],
+            "reviewer_accounting": reviewer_accounting,
             "cisl_passes": receipt.inner_passes_attempted,
             "cisl_halt_reason": receipt.inner_halt_reason,
             "reviewer_provider": gate_decision.session_audit.reviewer_provider_id,

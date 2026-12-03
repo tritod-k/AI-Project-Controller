@@ -590,6 +590,7 @@ class SubscriptionIndependentReviewer:
         transport: LLMReviewerTransport,
         *,
         audit_root: Path,
+        invocation_counts: dict[str, int] | None = None,
     ) -> None:
         self.subscription_config = SubscriptionReviewerConfig.model_validate(subscription_config)
         self.transport = transport
@@ -597,6 +598,7 @@ class SubscriptionIndependentReviewer:
             self.subscription_config.llm_config,
             transport,
             audit_root=audit_root,
+            invocation_counts=invocation_counts,
         )
 
     def review(self, context: Any) -> ReviewResult:

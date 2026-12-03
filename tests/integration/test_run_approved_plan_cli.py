@@ -37,7 +37,11 @@ from aipc.controller.plan_runner import run_approved_plan_lifecycle
 from aipc.controller.repair_budget import DurableRepairBudgetLedger, RepairBudgetError
 from aipc.controller.task_queue import ApprovedTaskContract, PersistentTaskQueue
 from aipc.domain.models import TestSummary as DomainTestSummary
-from aipc.project.scaffolding import initialize_project_runtime, snapshot_approved_plan
+from aipc.project.scaffolding import (
+    build_project_runtime_layout,
+    initialize_project_runtime,
+    snapshot_approved_plan,
+)
 from aipc.review.governance_policy import (
     PolicyTrustContext,
     default_review_governance_policy,
@@ -115,6 +119,22 @@ def _make_fake_qual_report() -> ProviderRuntimeQualificationReport:
     )
 
 
+def test_external_reviewer_registry_rejects_unobserved_model():
+    from aipc.controller.errors import ControllerError
+    from aipc.controller.plan_runner import _build_role_registry
+
+    report = _make_fake_qual_report()
+    with pytest.raises(ControllerError, match="qualified Reviewer"):
+        _build_role_registry(
+            reviewer_provider=report.provider_id,
+            reviewer_family=report.provider_family,
+            reviewer_auth_mode=report.auth_mode,
+            reviewer_model="unobserved-model",
+            binding_id="reviewer-native-strict",
+            qualification=report,
+        )
+
+
 def _setup_fixture(
     tmp_path: Path,
     *,
@@ -123,32 +143,36 @@ def _setup_fixture(
     external_identity: tuple[str, str, str, str] | None = None,
     monkeypatch: pytest.MonkeyPatch | None = None,
     strict_docker_image: str | None = None,
+    multi_phase: bool = False,
+    continuation: bool = False,
 ) -> tuple[Path, Path, Path]:
     repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "user.email", "test@local")
-    _write_lf(repo / "src" / "app.py", "def add(a: int, b: int) -> int:\n    return a + b\n")
-    _write_lf(
-        repo / "tests" / "test_app.py",
-        "from src.app import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
-    )
-    if strict_docker_image:
-        (repo / ".env.example").write_bytes(
-            (Path(__file__).resolve().parents[2] / ".env.example").read_bytes()
+    if not continuation:
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.name", "Test")
+        _git(repo, "config", "user.email", "test@local")
+        _write_lf(repo / "src" / "app.py", "def add(a: int, b: int) -> int:\n    return a + b\n")
+        _write_lf(
+            repo / "tests" / "test_app.py",
+            "from src.app import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
         )
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "initial")
+        if strict_docker_image:
+            (repo / ".env.example").write_bytes(
+                (Path(__file__).resolve().parents[2] / ".env.example").read_bytes()
+            )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "initial")
     base_sha = _git(repo, "rev-parse", "HEAD")
 
     stable_root = tmp_path / "stable_engine"
-    stable_root.mkdir()
+    stable_root.mkdir(exist_ok=continuation)
     projects_root = tmp_path / "workspace" / "projects"
-    projects_root.mkdir(parents=True)
+    projects_root.mkdir(parents=True, exist_ok=continuation)
     hmac_key_path = tmp_path / "operator" / "hmac.key"
-    hmac_key_path.parent.mkdir(parents=True)
-    hmac_key_path.write_bytes(secrets.token_bytes(32))
+    if not continuation:
+        hmac_key_path.parent.mkdir(parents=True)
+        hmac_key_path.write_bytes(secrets.token_bytes(32))
 
     project_id, milestone_id, phase_id, task_id = external_identity or (
         "demo-native",
@@ -156,10 +180,11 @@ def _setup_fixture(
         "d03",
         "task-native-01",
     )
-    approval_id = "grant-native-01"
+    approval_id = "grant-native-02" if continuation else "grant-native-01"
     in_scope = ("src/app.py", "tests/test_app.py")
 
-    layout = initialize_project_runtime(
+    layout_factory = build_project_runtime_layout if continuation else initialize_project_runtime
+    layout = layout_factory(
         projects_root=projects_root,
         project_id=project_id,
         candidate_root=repo,
@@ -183,10 +208,24 @@ def _setup_fixture(
             }
         ],
     }
-    _write_lf(proj_dir / "PROJECT.yaml", yaml.safe_dump(proj_yaml, sort_keys=False))
+    if multi_phase and not continuation:
+        proj_yaml["phases"].append(
+            {
+                **proj_yaml["phases"][0],
+                "id": "phase-next",
+                "depends_on": [phase_id],
+            }
+        )
+    if not continuation:
+        _write_lf(proj_dir / "PROJECT.yaml", yaml.safe_dump(proj_yaml, sort_keys=False))
 
     gov = default_review_governance_policy(owner="K.TRITOD").model_dump(mode="json")
-    gov_bytes = _write_lf(proj_dir / "review_governance.yaml", yaml.safe_dump(gov, sort_keys=False))
+    policy_path = proj_dir / "review_governance.yaml"
+    gov_bytes = (
+        policy_path.read_bytes()
+        if continuation
+        else _write_lf(policy_path, yaml.safe_dump(gov, sort_keys=False))
+    )
     gov_sha = hashlib.sha256(gov_bytes).hexdigest()
 
     validation_commands = (
@@ -228,11 +267,20 @@ def _setup_fixture(
                     }
                 ],
             )
-    proposal = layout.runtime_root / "plans" / "proposals" / "plan.json"
+    if continuation:
+        plan_payload["prior_project_state_sha256"] = hashlib.sha256(
+            layout.project_state_path.read_bytes()
+        ).hexdigest()
+    proposal = (
+        layout.runtime_root
+        / "plans"
+        / "proposals"
+        / ("plan-next.json" if continuation else "plan.json")
+    )
     _write_lf(proposal, json.dumps(plan_payload, indent=2) + "\n")
     snap = snapshot_approved_plan(
         layout.runtime_root,
-        plan_version="plan-v0001",
+        plan_version="plan-v0002" if continuation else "plan-v0001",
         source_plan_path=proposal,
         approved_by="K.TRITOD",
         project_id=project_id,
@@ -316,7 +364,8 @@ def _setup_fixture(
         milestone_trust_context=auth_ctx,
     )
     loaded_policy = load_review_governance_policy(policy_ctx)
-    ledger = DurableRepairBudgetLedger(layout.budget_ledger_path)
+    slot = layout.state_dir / "phases" / phase_id if multi_phase else layout.state_dir
+    ledger = DurableRepairBudgetLedger(slot / "repair_budget_ledger.json")
     ledger.initialize(
         loaded_policy=loaded_policy,
         registered_roots=[task_id],
@@ -325,8 +374,8 @@ def _setup_fixture(
         excluded_roots=(repo.resolve(), stable_root.resolve()),
     )
     queue = PersistentTaskQueue(
-        layout.queue_path,
-        repair_budget_path=layout.budget_ledger_path,
+        slot / "canonical_queue.json",
+        repair_budget_path=ledger.path,
         policy_trust_context=policy_ctx,
         milestone_trust_context=auth_ctx,
     )
@@ -351,7 +400,7 @@ def _setup_fixture(
         approval_evidence_path=str(record_path.resolve()),
     )
 
-    spec_path = tmp_path / "execution_spec.json"
+    spec_path = tmp_path / ("phase_next_spec.json" if continuation else "execution_spec.json")
     spec_payload = {
         "projects_root": str(projects_root),
         "project_id": project_id,
@@ -376,13 +425,22 @@ _EXTERNAL_IDENTITIES = (
 
 
 @pytest.mark.parametrize(
-    ("external_identity", "real_docker", "stale_review", "strict_docker"),
+    (
+        "external_identity",
+        "real_docker",
+        "stale_review",
+        "strict_docker",
+        "interrupt_completion",
+        "multi_phase",
+    ),
     [
-        (None, False, False, False),
-        *((identity, False, False, False) for identity in _EXTERNAL_IDENTITIES),
-        (_EXTERNAL_IDENTITIES[0], True, False, False),
-        (_EXTERNAL_IDENTITIES[0], False, True, False),
-        (_EXTERNAL_IDENTITIES[1], True, False, True),
+        (None, False, False, False, False, False),
+        *((identity, False, False, False, False, False) for identity in _EXTERNAL_IDENTITIES),
+        (_EXTERNAL_IDENTITIES[0], True, False, False, False, False),
+        (_EXTERNAL_IDENTITIES[0], False, True, False, False, False),
+        (_EXTERNAL_IDENTITIES[1], True, False, True, False, False),
+        (_EXTERNAL_IDENTITIES[0], False, False, False, True, False),
+        (_EXTERNAL_IDENTITIES[0], False, False, False, False, True),
     ],
 )
 def test_run_approved_plan_end_to_end_and_replay_rejection(
@@ -393,6 +451,8 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     real_docker: bool,
     stale_review: bool,
     strict_docker: bool,
+    interrupt_completion: bool,
+    multi_phase: bool,
 ) -> None:
     """Native approved-plan lifecycle with simulated provider transports."""
     if real_docker:
@@ -406,6 +466,7 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         external_identity=external_identity,
         monkeypatch=monkeypatch,
         strict_docker_image=image_id if strict_docker else None,
+        multi_phase=multi_phase,
     )
     if real_docker:
         spec = json.loads(spec_path.read_bytes())
@@ -419,7 +480,12 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         _write_lf(
             repo / "src" / "app.py",
             "def add(a: int, b: int) -> int:\n    return a + b\n\n"
-            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n"
+            + (
+                "\ndef square(a: int) -> int:\n    return a * a\n"
+                if task.phase_id == "phase-next"
+                else ""
+            ),
         )
         if not strict_docker:
             _write_lf(
@@ -520,6 +586,22 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
 
     monkeypatch.setattr(pr_mod, "run_approved_plan_lifecycle", _bound_run)
 
+    if interrupt_completion:
+
+        def interrupted(*args, **kwargs):
+            raise OSError("injected interruption before ProjectState completion")
+
+        with monkeypatch.context() as injection:
+            injection.setattr(pr_mod, "_transition_project_terminal", interrupted)
+            with pytest.raises(OSError, match="injected interruption"):
+                _bound_run(spec_path)
+        recovered = _bound_run(spec_path)
+        assert recovered["reconciled_completion"]
+        assert recovered["queue_status"] == recovered["project_status"] == "COMPLETED"
+        assert recovered["worker_invocations"] == recovered["reviewer_invocations"] == 0
+        assert cli_main(["--run-approved-plan", str(spec_path)]) == 1
+        return
+
     rc = cli_main(["--run-approved-plan", str(spec_path)])
     if stale_review:
         assert rc == 1
@@ -535,6 +617,35 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     report = json.loads(capsys.readouterr().out)
     assert report["gate_outcome"] == "PASS"
     assert report["queue_status"] == "COMPLETED"
+    if multi_phase:
+        assert report["project_status"] == "RUNNING"
+        project_id, milestone_id, first_phase, _ = external_identity
+        state_dir = tmp_path / "workspace" / "projects" / project_id / "runtime" / "state"
+        state_path = state_dir / "project_state.json"
+        first_state = state_path.read_bytes()
+        prior_queue = state_dir / "phases" / first_phase / "canonical_queue.json"
+        prior_ledger = prior_queue.with_name("repair_budget_ledger.json")
+        prior = (prior_queue.read_bytes(), prior_ledger.read_bytes())
+        assert json.loads(first_state)["completed_phases"] == [first_phase]
+        next_spec, _, _ = _setup_fixture(
+            tmp_path,
+            external_identity=(project_id, milestone_id, "phase-next", "task-next-01"),
+            monkeypatch=monkeypatch,
+            multi_phase=True,
+            continuation=True,
+        )
+        state_path.write_bytes(first_state + b"\n")
+        assert cli_main(["--run-approved-plan", str(next_spec)]) == 1
+        assert "signed and eligible ProjectState" in capsys.readouterr().err
+        state_path.write_bytes(first_state)
+        result = _bound_run(next_spec)
+        assert result["gate_outcome"] == "PASS" and result["project_status"] == "COMPLETED"
+        assert json.loads(state_path.read_bytes())["completed_phases"] == [
+            first_phase,
+            "phase-next",
+        ]
+        assert prior == (prior_queue.read_bytes(), prior_ledger.read_bytes())
+        return
     assert report["project_status"] == "COMPLETED"
     assert report["candidate_sha"] != report["base_sha"]
     assert report["candidate_sha"] == _git(repo, "rev-parse", "HEAD")

@@ -883,52 +883,91 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
     if not projects_dir.is_dir():
         return [f"Projects path is not a directory: {projects_subdir}"]
 
+    accounting_dirs = []
     for project_dir in sorted(projects_dir.iterdir(), key=lambda p: p.name):
         if not project_dir.is_dir():
             continue
         state_dir = project_dir / "runtime" / "state"
+        accounting_dirs.append((state_dir, project_dir.name, False))
+        phase_root = state_dir / "phases"
+        try:
+            if not os.path.lexists(phase_root):
+                continue
+            if not _plain_accounting_directory(phase_root):
+                violations.append(f"Invalid phase accounting root for {project_dir.name}")
+                continue
+            for slot in phase_root.iterdir():
+                if not _plain_accounting_directory(slot):
+                    violations.append(f"Invalid phase accounting directory for {project_dir.name}")
+                    continue
+                accounting_dirs.append((slot, f"{project_dir.name}/{slot.name}", True))
+                names = ("canonical_queue.json", "repair_budget_ledger.json")
+                if not all(os.path.lexists(slot / name) for name in names):
+                    violations.append(
+                        f"Incomplete phase accounting for {project_dir.name}/{slot.name}"
+                    )
+                if any(os.path.lexists(state_dir / name) for name in names):
+                    violations.append(f"Mixed legacy and phase accounting for {project_dir.name}")
+        except OSError as exc:
+            violations.append(f"Cannot inspect phase accounting for {project_dir.name}: {exc}")
+
+    for state_dir, project_name, phase_scoped in accounting_dirs:
+        active_phase = None
+        if phase_scoped:
+            project_state = state_dir.parent.parent / "project_state.json"
+            if os.path.lexists(project_state):
+                try:
+                    info = project_state.lstat()
+                    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                        raise StateError("project state must be a regular file")
+                    project_data = load_json(project_state)
+                    if not isinstance(project_data, dict):
+                        raise StateError("project state must be a JSON object")
+                    active_phase = project_data.get("current_phase")
+                except (OSError, StateError) as exc:
+                    violations.append(f"Cannot inspect ProjectState for {project_name}: {exc}")
         queue_path = state_dir / "canonical_queue.json"
         try:
             st = os.lstat(queue_path)
         except FileNotFoundError:
             st = None
         except OSError as exc:
-            violations.append(f"Cannot inspect queue for {project_dir.name}: {exc}")
+            violations.append(f"Cannot inspect queue for {project_name}: {exc}")
             st = None
 
         if st is not None:
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                violations.append(f"Invalid queue file type for {project_dir.name}")
+                violations.append(f"Invalid queue file type for {project_name}")
             else:
                 try:
                     queue_data = load_json(queue_path)
                 except StateError as exc:
-                    violations.append(f"Invalid canonical_queue.json in {project_dir.name}: {exc}")
+                    violations.append(f"Invalid canonical_queue.json in {project_name}: {exc}")
                 else:
                     if not isinstance(queue_data, dict):
                         violations.append(
-                            f"Malformed canonical_queue.json in {project_dir.name}: "
+                            f"Malformed canonical_queue.json in {project_name}: "
                             "root must be a JSON object"
                         )
                     else:
                         if queue_data.get("reconciliation_required"):
                             violations.append(
-                                f"Non-quiescent queue in {project_dir.name}: "
+                                f"Non-quiescent queue in {project_name}: "
                                 "top-level reconciliation_required is truthy"
                             )
                         if queue_data.get("unresolved_reservation_ids"):
                             violations.append(
-                                f"Non-quiescent queue in {project_dir.name}: "
+                                f"Non-quiescent queue in {project_name}: "
                                 "unresolved_reservation_ids is non-empty"
                             )
                         if "tasks" not in queue_data:
                             violations.append(
-                                f"Malformed canonical_queue.json in {project_dir.name}: "
+                                f"Malformed canonical_queue.json in {project_name}: "
                                 "missing 'tasks' list"
                             )
                         elif not isinstance(queue_data["tasks"], list):
                             violations.append(
-                                f"Malformed canonical_queue.json in {project_dir.name}: "
+                                f"Malformed canonical_queue.json in {project_name}: "
                                 "'tasks' must be a list"
                             )
                         else:
@@ -936,7 +975,7 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
                                 if not isinstance(task, dict):
                                     violations.append(
                                         f"Malformed canonical_queue.json in "
-                                        f"{project_dir.name}: "
+                                        f"{project_name}: "
                                         f"task entry at index {idx} must be a JSON object"
                                     )
                                     continue
@@ -952,21 +991,30 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
                                 )
                                 if task.get("reconciliation_required"):
                                     violations.append(
-                                        f"Non-quiescent task {task_id} in {project_dir.name}: "
+                                        f"Non-quiescent task {task_id} in {project_name}: "
                                         "reconciliation_required is truthy"
                                     )
                                     continue
                                 raw_status = task.get("status")
                                 if not isinstance(raw_status, str) or not raw_status.strip():
                                     violations.append(
-                                        f"Malformed task {task_id} in {project_dir.name}: "
+                                        f"Malformed task {task_id} in {project_name}: "
                                         "missing or non-string 'status'"
                                     )
                                     continue
                                 status = raw_status.strip().upper()
+                                if (
+                                    phase_scoped
+                                    and active_phase == state_dir.name
+                                    and status == "COMPLETED"
+                                ):
+                                    violations.append(
+                                        "Pending phase completion reconciliation for "
+                                        f"{project_name}"
+                                    )
                                 if status not in _QUIESCENT_TASK_STATUSES:
                                     violations.append(
-                                        f"Non-quiescent task {task_id} in {project_dir.name}: "
+                                        f"Non-quiescent task {task_id} in {project_name}: "
                                         f"status={status}"
                                     )
 
@@ -976,25 +1024,22 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
         except FileNotFoundError:
             continue
         except OSError as exc:
-            violations.append(
-                f"Cannot inspect repair_budget_ledger.json for {project_dir.name}: {exc}"
-            )
+            violations.append(f"Cannot inspect repair_budget_ledger.json for {project_name}: {exc}")
             continue
 
         if stat.S_ISLNK(l_st.st_mode) or not stat.S_ISREG(l_st.st_mode):
-            violations.append(f"Invalid repair_budget_ledger.json file type for {project_dir.name}")
+            violations.append(f"Invalid repair_budget_ledger.json file type for {project_name}")
             continue
 
         try:
             ledger_data = load_json(ledger_path)
         except StateError as exc:
-            violations.append(f"Invalid repair_budget_ledger.json in {project_dir.name}: {exc}")
+            violations.append(f"Invalid repair_budget_ledger.json in {project_name}: {exc}")
             continue
 
         if not isinstance(ledger_data, dict):
             violations.append(
-                f"Malformed repair_budget_ledger.json in {project_dir.name}: "
-                "root must be a JSON object"
+                f"Malformed repair_budget_ledger.json in {project_name}: root must be a JSON object"
             )
             continue
 
@@ -1002,7 +1047,7 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
             reservations = ledger_data["reservations"]
             if not isinstance(reservations, dict):
                 violations.append(
-                    f"Malformed repair_budget_ledger.json in {project_dir.name}: "
+                    f"Malformed repair_budget_ledger.json in {project_name}: "
                     "'reservations' must be a JSON object"
                 )
                 continue
@@ -1010,15 +1055,27 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
                 if not isinstance(res_entry, dict):
                     violations.append(
                         f"Malformed reservation {res_id} in repair_budget_ledger.json "
-                        f"for {project_dir.name}"
+                        f"for {project_name}"
                     )
                     continue
                 res_status = str(res_entry.get("status") or "").strip().upper()
                 if res_status == "RESERVED":
                     violations.append(
-                        f"Non-quiescent RESERVED budget entry {res_id} in {project_dir.name}"
+                        f"Non-quiescent RESERVED budget entry {res_id} in {project_name}"
                     )
     return violations
+
+
+def _plain_accounting_directory(path: Path) -> bool:
+    info = path.lstat()
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+    )
 
 
 def _check_audit_sha256_sidecars(workspace_root: Path, projects_subdir: str) -> list[str]:

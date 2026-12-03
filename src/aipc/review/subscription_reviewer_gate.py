@@ -943,6 +943,21 @@ class IndependentSubscriptionReviewerGate:
             transport_factory or default_subscription_reviewer_transport_factory
         )
         self._exclusive_receipt_creation = exclusive_receipt_creation
+        self._invocation_counts = {
+            "gate_evaluations": 0,
+            "durable_call_intents": 0,
+            "transport_invocations": 0,
+            "received_provider_responses": 0,
+            "completed_provider_responses": 0,
+        }
+
+    @property
+    def invocation_counts(self) -> dict[str, int]:
+        counts = self._invocation_counts.copy()
+        counts["unresolved_transport_invocations"] = (
+            counts["transport_invocations"] - counts["received_provider_responses"]
+        )
+        return counts
 
     def evaluate(
         self,
@@ -962,6 +977,7 @@ class IndependentSubscriptionReviewerGate:
         additional_excluded_sessions: tuple[str, ...] = (),
     ) -> SubscriptionReviewerGateDecision:
         """Execute independent subscription review, consensus check, and PhaseGate evaluation."""
+        self._invocation_counts["gate_evaluations"] += 1
         c_root = Path(self.config.candidate_worktree).resolve()
         before_snap = snapshot_candidate_workspace(c_root)
         before_hash = _hash_snapshot(before_snap)
@@ -1347,6 +1363,7 @@ class IndependentSubscriptionReviewerGate:
             sub_cfg,
             transport,
             audit_root=audit_root,
+            invocation_counts=self._invocation_counts,
         )
         if bootstrap is not None:
             claim_bootstrap_review(checked_ctx)

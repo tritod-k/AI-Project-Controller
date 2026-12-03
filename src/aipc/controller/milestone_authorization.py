@@ -530,6 +530,7 @@ class ExternalProjectPlan(CanonicalRecord):
     governance_version: NonBlank | None = None
     docker_criteria: tuple[DockerCriterion, ...] = ()
     environment_template_sha256: Sha256Hex | None = None
+    prior_project_state_sha256: Sha256Hex | None = None
 
     @model_serializer(mode="wrap")
     def omit_absent_verification_requirements(self, handler):
@@ -538,6 +539,8 @@ class ExternalProjectPlan(CanonicalRecord):
             data.pop("docker_criteria", None)
         if self.environment_template_sha256 is None:
             data.pop("environment_template_sha256", None)
+        if self.prior_project_state_sha256 is None:
+            data.pop("prior_project_state_sha256", None)
         return data
 
     @property
@@ -546,7 +549,25 @@ class ExternalProjectPlan(CanonicalRecord):
 
     @property
     def state_dir(self) -> Path:
-        return self.project_root / "runtime" / "state"
+        definition = load_external_project_definition(self)
+        root = self.project_root / "runtime" / "state"
+        slot = external_phase_state_dir(self.project_root, definition, self.phase_id)
+        if slot != root and any(
+            os.path.lexists(root / name)
+            for name in ("canonical_queue.json", "repair_budget_ledger.json")
+        ):
+            raise MilestoneAuthorizationError(
+                "Legacy external accounting must be reconciled before phase-scoped admission"
+            )
+        return slot
+
+
+def external_phase_state_dir(project_root: Path, project: ProjectDefinition, phase_id: str) -> Path:
+    """Choose a grant's accounting slot from the signed project definition."""
+    root = project_root / "runtime" / "state"
+    if len(project.phases) == 1:
+        return root
+    return root / "phases" / phase_id
 
 
 class VerifiedMilestoneGrant(CanonicalRecord):

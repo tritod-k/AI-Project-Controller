@@ -136,6 +136,23 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
     }
     if not required <= included:
         raise LLMConfigurationError("required review evidence is missing, redacted or incomplete")
+    retained_criteria = []
+    if is_bootstrap:
+        for entry in selection:
+            if not entry.evidence_id.startswith("criterion-"):
+                continue
+            if (
+                entry.status not in ("included", "truncated")
+                or entry.redacted
+                or not entry.original_digest
+                or not entry.path
+            ):
+                raise LLMConfigurationError(
+                    "mandatory criterion artifact is unavailable to the Reviewer"
+                )
+            retained_criteria.append(
+                dict(evidence_id=entry.evidence_id, path=entry.path, sha256=entry.original_digest)
+            )
     for criterion in phase.acceptance_criteria:
         if (
             criterion.id in docker_criteria
@@ -191,12 +208,15 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
         )
         body["authorship"] = {"category": category, **author.model_dump(mode="json")}
         body["retained_evidence_directory"] = context.evidence_root
+        body["required_criterion_artifacts"] = retained_criteria
         instructions = INSTRUCTIONS.replace(
             "No tools,\nexecution, source writes, phase advancement or stable promotion "
             "are authorized.",
             "Read-only tools may inspect the complete retained git.diff, the matching checkout, "
             "and the indexed verification evidence. Review every changed file. "
             "Tests, source writes, phase advancement and stable promotion are forbidden. "
+            "Read every required criterion artifact in full from the retained evidence directory "
+            "and verify its SHA-256 before evaluating the criterion. "
             "Use only indexed criterion receipt citations to record behavioral checks.",
         )
     # Redact all projected free text, including paths and observed Git metadata.
