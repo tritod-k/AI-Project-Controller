@@ -190,7 +190,7 @@ def _proof(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApproval, origina
         candidate=approval.candidate_sha,
         worker_receipt_sha256=approval.worker_receipt_sha256,
         receipt=receipt,
-        commands=approval.reverification_commands,
+        expected_commands=approval.reverification_commands,
         requirements=approval.docker_criteria,
         origin="deterministic_reverification",
     )

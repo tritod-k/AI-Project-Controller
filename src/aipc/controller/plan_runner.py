@@ -29,6 +29,7 @@ from typing import Any
 from aipc.adapters.gemini.antigravity_transport import (
     VERIFIED_ENV_TEMPLATE_SHA256,
     ContainerSnapshotVerificationReceipt,
+    normalize_cisl_container_command,
     run_cisl_container_snapshot_verifier,
 )
 from aipc.adapters.subscription_qualification import (
@@ -575,7 +576,10 @@ def _run_approved_plan(
                     receipt=ContainerSnapshotVerificationReceipt.model_validate(
                         receipt.inner_verifier_receipts[-1]
                     ),
-                    commands=validation_commands,
+                    expected_commands=tuple(
+                        " ".join(normalize_cisl_container_command(cmd))
+                        for cmd in validation_commands
+                    ),
                     requirements=docker_criteria,
                 )
             except (OSError, ValueError, IndexError):

@@ -8,12 +8,13 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from aipc.evidence.models import DockerCriterion, NativeDockerEvidence, portable
-
-if TYPE_CHECKING:
-    from aipc.adapters.gemini.antigravity_transport import ContainerSnapshotVerificationReceipt
+from aipc.evidence.models import (
+    ContainerSnapshotVerificationReceipt,
+    DockerCriterion,
+    NativeDockerEvidence,
+    portable,
+)
 
 _DOCKER_NODE = re.compile(r"^(\S+::.+?)\s+(PASSED|FAILED|SKIPPED)(?:\s|\[|$)", re.M)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -105,21 +106,14 @@ def verify_native_docker(
     candidate: str,
     worker_receipt_sha256: str | None,
     receipt: ContainerSnapshotVerificationReceipt,
-    commands: tuple[str, ...],
+    expected_commands: tuple[str, ...],
     requirements: tuple[DockerCriterion, ...],
     origin: str = "original_native",
 ) -> NativeDockerEvidence:
-    from aipc.adapters.gemini.antigravity_transport import normalize_cisl_container_command
-
     if not requirements:
         raise ValueError("signed native verification requirements are absent")
     if (worker_receipt_sha256 is None) != (origin == "standalone_deterministic"):
         raise ValueError("native review proof requires original Worker receipt binding")
-    expected = (
-        commands
-        if origin == "deterministic_reverification"
-        else tuple(" ".join(normalize_cisl_container_command(command)) for command in commands)
-    )
     if (
         not receipt.passed
         or not receipt.snapshot_immutable
@@ -127,8 +121,8 @@ def verify_native_docker(
         or receipt.container_runtime != "docker"
         or receipt.git_mounted_in_container
         or {policy.image for policy in requirements} != {receipt.container_image}
-        or receipt.commands_executed != expected
-        or receipt.exit_codes != (0,) * len(expected)
+        or receipt.commands_executed != expected_commands
+        or receipt.exit_codes != (0,) * len(expected_commands)
     ):
         raise ValueError("native verification image, commands, integrity or status differ")
     worker_tree = git_blob_inventory(workspace, candidate)

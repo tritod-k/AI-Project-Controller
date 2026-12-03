@@ -14,11 +14,10 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import model_serializer
-
 from aipc.agents.models import AgentCapabilities, RawAgentResult, RunStatus
 from aipc.domain.errors import EvidencePathError
-from aipc.domain.models import AgentResult, CanonicalRecord, TestSummary
+from aipc.domain.models import AgentResult, TestSummary
+from aipc.evidence.models import ContainerSnapshotVerificationReceipt
 from aipc.evidence.paths import authorized_root
 from aipc.evidence.test_parser import PytestResultParser
 from aipc.hardening.env_isolation import (
@@ -423,36 +422,6 @@ def _classify_error_text(text: str) -> None:
         provider_failure(429)
     if any(token in lowered for token in ("max_turn_requests", "max_tokens")):
         provider_failure("max_turn_requests")
-
-
-class ContainerSnapshotVerificationReceipt(CanonicalRecord):
-    """Canonical receipt for CISL01 immutable snapshot and tmpfs Docker verification."""
-
-    passed: bool
-    error_code: str | None = None
-    pre_snapshot_hashes: dict[str, str]
-    post_snapshot_hashes: dict[str, str]
-    snapshot_immutable: bool
-    host_git_diff_check_passed: bool
-    host_git_diff_output: str = ""
-    container_image: str
-    container_runtime: str = "docker"
-    staging_tmpfs_path: str = "/tmp/work"
-    pytest_basetemp: str = "/tmp/pytest"
-    git_mounted_in_container: bool = False
-    commands_executed: tuple[str, ...] = ()
-    exit_codes: tuple[int, ...] = ()
-    tests_summary: TestSummary | None = None
-    log_text: str = ""
-    copy_overhead_ms: float = 0.0
-    copy_inventory_digests: tuple[str, ...] = ()
-
-    @model_serializer(mode="wrap")
-    def serialize_receipt(self, handler):
-        data = handler(self)
-        if not self.copy_inventory_digests:
-            data.pop("copy_inventory_digests", None)
-        return data
 
 
 def normalize_cisl_container_command(command: tuple[str, ...] | str) -> list[str]:

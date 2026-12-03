@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StrictInt, field_validator, model_validator
+from pydantic import Field, StrictInt, field_validator, model_serializer, model_validator
 
 from aipc.domain.errors import EvidencePathError
 from aipc.domain.models import (
@@ -47,6 +47,36 @@ class DockerCriterion(CanonicalRecord):
         if self.expected_nodes and len(self.expected_nodes) < self.minimum_passed:
             raise ValueError("signed node list cannot satisfy the minimum passed count")
         return self
+
+
+class ContainerSnapshotVerificationReceipt(CanonicalRecord):
+    """Native CISL observations from a tmpfs Docker verification."""
+
+    passed: bool
+    error_code: str | None = None
+    pre_snapshot_hashes: dict[str, str]
+    post_snapshot_hashes: dict[str, str]
+    snapshot_immutable: bool
+    host_git_diff_check_passed: bool
+    host_git_diff_output: str = ""
+    container_image: str
+    container_runtime: str = "docker"
+    staging_tmpfs_path: str = "/tmp/work"
+    pytest_basetemp: str = "/tmp/pytest"
+    git_mounted_in_container: bool = False
+    commands_executed: tuple[str, ...] = ()
+    exit_codes: tuple[int, ...] = ()
+    tests_summary: TestSummary | None = None
+    log_text: str = ""
+    copy_overhead_ms: float = 0.0
+    copy_inventory_digests: tuple[str, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def serialize_receipt(self, handler):
+        data = handler(self)
+        if not self.copy_inventory_digests:
+            data.pop("copy_inventory_digests", None)
+        return data
 
 
 class NativeDockerEvidence(CanonicalRecord):
