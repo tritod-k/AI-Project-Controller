@@ -15,7 +15,7 @@ from aipc.domain.models import (
     TaskRequest,
     TestSummary,
 )
-from aipc.evidence.models import EvidenceBundle
+from aipc.evidence.models import DockerCriterion, EvidenceBundle
 from aipc.evidence.paths import relative_path
 from aipc.project.models import ProjectDefinition
 from aipc.project.state_models import ProjectState
@@ -32,13 +32,25 @@ class PhaseReviewStage(StrEnum):
 
 class CriterionRule(CanonicalRecord):
     criterion_id: NonBlank
-    kind: Literal["tests", "artifact", "file_changed"]
+    kind: Literal["tests", "artifact", "file_changed", "native_docker"]
     target: NonBlank | None = None
     minimum_passed: PositiveInt = 1
+    docker: DockerCriterion | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_absent_docker_requirement(self, handler):
+        data = handler(self)
+        if self.docker is None:
+            data.pop("docker", None)
+        return data
 
     @model_validator(mode="after")
     def valid_rule(self) -> Self:
-        if self.kind == "tests":
+        if (self.kind == "native_docker") != (self.docker is not None):
+            raise ValueError("native Docker evaluator requires a typed criterion")
+        if self.docker is not None and self.docker.criterion_id != self.criterion_id:
+            raise ValueError("Docker criterion identity mismatch")
+        if self.kind in ("tests", "native_docker"):
             if self.target is not None:
                 raise ValueError("test rules have no target")
         elif self.target is None:
@@ -60,14 +72,62 @@ class _ReviewInputs(CanonicalRecord):
     blockers: tuple[NonBlank, ...] = ()
     max_artifact_bytes: Annotated[StrictInt, Field(ge=1, le=16 * 1024 * 1024)] = 16 * 1024 * 1024
     max_total_bytes: Annotated[StrictInt, Field(ge=1, le=64 * 1024 * 1024)] = 64 * 1024 * 1024
+    required_review_evidence: tuple[NonBlank, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def omit_absent_review_requirements(self, handler):
+        data = handler(self)
+        if not self.required_review_evidence:
+            data.pop("required_review_evidence", None)
+        return data
 
 
 class ReviewContext(_ReviewInputs):
     agent_result: AgentResult
     evidence: EvidenceBundle
+    recovery_approval_id: NonBlank | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_absent_review_authority(self, handler):
+        data = handler(self)
+        if not self.required_review_evidence:
+            data.pop("required_review_evidence", None)
+        if self.recovery_approval_id is None:
+            data.pop("recovery_approval_id", None)
+        return data
+
+
+def awaiting_authorized_review(context: "_ReviewInputs") -> bool:
+    if context.phase_stage != PhaseReviewStage.AWAITING_REVIEW:
+        return False
+    if isinstance(context, ReviewContext) and context.recovery_approval_id is not None:
+        # checked_context has already authenticated this exact terminal subject.
+        return context.state.status == "FAILED"
+    return context.state.status == "RUNNING"
 
 
 CommitSHA = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{40}$")]
+
+
+class ReleaseContribution(CanonicalRecord):
+    parent_sha: CommitSHA
+    tip_sha: CommitSHA
+    kind: Literal["historical_aggregate", "supervisor_maintenance"]
+    author_id: NonBlank
+    author_provider: NonBlank
+    author_session_id: NonBlank
+    changed_paths: tuple[NonBlank, ...] = Field(min_length=1)
+    attribution_sha256: Digest
+
+    @model_validator(mode="after")
+    def verify_contribution_shape(self) -> Self:
+        if (
+            self.parent_sha == self.tip_sha
+            or tuple(sorted(set(self.changed_paths))) != self.changed_paths
+            or any(relative_path(path).as_posix() != path for path in self.changed_paths)
+        ):
+            raise ValueError("invalid release contribution range or changed paths")
+        return self
 
 
 class BootstrapEvidence(CanonicalRecord):
@@ -81,6 +141,24 @@ class BootstrapEvidence(CanonicalRecord):
     candidate_sha: CommitSHA
     allowed_paths: tuple[NonBlank, ...] = Field(min_length=1)
     tests: TestSummary
+    contribution_manifest_version: Literal["1.0"] | None = None
+    contributions: tuple[ReleaseContribution, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def preserve_single_author_encoding(self, handler):
+        data = handler(self)
+        if not self.contributions:
+            data.pop("contributions", None)
+            data.pop("contribution_manifest_version", None)
+        return data
+
+    @property
+    def contributing_sessions(self) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                (self.author_session_id, *(c.author_session_id for c in self.contributions))
+            )
+        )
 
     @model_validator(mode="after")
     def validate_paths(self) -> Self:
@@ -90,6 +168,28 @@ class BootstrapEvidence(CanonicalRecord):
             raise ValueError("bootstrap file paths must be unique")
         if any(relative_path(p).as_posix() != p for p in self.allowed_paths):
             raise ValueError("bootstrap file paths must be canonical")
+        if bool(self.contributions) != (self.contribution_manifest_version is not None):
+            raise ValueError("release contributions require an explicit manifest version")
+        if self.contributions:
+            parent = self.baseline_sha
+            seen = {parent}
+            for contribution in self.contributions:
+                if contribution.parent_sha != parent or contribution.tip_sha in seen:
+                    raise ValueError("release contributions must be contiguous and nonoverlapping")
+                parent = contribution.tip_sha
+                seen.add(parent)
+            if parent != self.candidate_sha:
+                raise ValueError("release contributions must reach the candidate")
+            current = self.contributions[-1]
+            if (
+                current.kind != "supervisor_maintenance"
+                or (current.author_id, current.author_provider, current.author_session_id)
+                != (self.author_id, self.author_provider, self.author_session_id)
+                or any(c.kind == "historical_aggregate" for c in self.contributions[1:])
+            ):
+                raise ValueError(
+                    "release submission must preserve historical and current authorship"
+                )
         return self
 
 

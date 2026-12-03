@@ -95,6 +95,10 @@ class IndependentLLMReviewer:
                             raise LLMProposalError()
                         calls = record.calls + 1
                         self.store.intent(request, calls)
+                        if getattr(context, "recovery_approval_id", None) is not None:
+                            from aipc.controller.review_recovery import claim_authenticated_review
+
+                            claim_authenticated_review(context, request.request_id)
                         try:
                             raw = await asyncio.wait_for(
                                 self.transport.review(request), timeout=self.config.timeout_seconds

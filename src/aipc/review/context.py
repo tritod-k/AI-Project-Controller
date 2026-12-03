@@ -38,6 +38,10 @@ def checked_context(context: ReviewSubject) -> tuple[ReviewSubject, dict[str, by
             require_bootstrap_authority(context)
         elif context.task.task_type == BOOTSTRAP_TASK_TYPE:
             raise ValueError("Worker contexts cannot use the bootstrap review task type")
+        elif context.recovery_approval_id is not None:
+            from aipc.controller.review_recovery import require_recovery_context
+
+            require_recovery_context(context)
         StateManager._checked(context.project, context.state)
         task, state, bundle, checkpoint = (
             context.task,

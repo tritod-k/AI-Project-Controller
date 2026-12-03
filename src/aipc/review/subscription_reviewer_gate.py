@@ -331,7 +331,15 @@ class SubscriptionReviewerGateConfig(CanonicalRecord):
     timeout_seconds: StrictInt = Field(default=60, ge=1, le=600)
     max_prompt_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_output_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
+    max_provider_invocations: Literal[1] | None = None
     allow_api_key_fallback: StrictBool = False
+
+    @model_serializer(mode="wrap")
+    def omit_absent_provider_budget(self, handler):
+        data = handler(self)
+        if self.max_provider_invocations is None:
+            data.pop("max_provider_invocations", None)
+        return data
 
     @model_validator(mode="after")
     def validate_config(self) -> Self:
@@ -657,6 +665,7 @@ def _build_codex_cli_runner(
     subprocess_exec: SubprocessExecCallable,
     additional_read_dirs: tuple[Path, ...] = (),
     codex_executable: Path | str | None = None,
+    require_codex_session: bool = False,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
     """Build a fresh ephemeral read-only `codex exec` CLI runner for subscription review."""
 
@@ -722,7 +731,7 @@ def _build_codex_cli_runner(
                 argv.extend(["--add-dir", str(add_dir)])
             if effective_model is not None:
                 argv.extend(["-m", effective_model])
-            if request.manifest.bootstrap_author_id is not None:
+            if require_codex_session or request.manifest.bootstrap_author_id is not None:
                 argv.append("--json")
             argv.extend(["--output-schema", str(schema_path), "-"])
             assert_argv_no_credentials(argv)
@@ -741,7 +750,7 @@ def _build_codex_cli_runner(
         if returncode != 0:
             raise LLMReviewError(_classify_cli_error(stderr_text))
 
-        if request.manifest.bootstrap_author_id is not None:
+        if require_codex_session or request.manifest.bootstrap_author_id is not None:
             session_id, payload_text = _codex_bootstrap_output(stdout_text)
             if session_id in reviewer_config.worker_session_ids:
                 raise LLMReviewError("response_identity")
@@ -868,6 +877,7 @@ def build_cli_subscription_reviewer_transport_factory(
     additional_read_dirs: tuple[Path, ...] = (),
     codex_executable: Path | str | None = None,
     agy_executable: Path | str | None = None,
+    require_codex_session: bool = False,
 ) -> TransportFactoryCallable:
     """Build a provider-neutral factory producing sanitized Codex/AGY CLI transports."""
     exec_fn = subprocess_exec or _run_sanitized_subprocess_exec
@@ -885,6 +895,7 @@ def build_cli_subscription_reviewer_transport_factory(
                     subprocess_exec=exec_fn,
                     additional_read_dirs=additional_read_dirs,
                     codex_executable=codex_executable,
+                    require_codex_session=require_codex_session,
                 ),
             )
         if family == "google_antigravity":
@@ -948,6 +959,7 @@ class IndependentSubscriptionReviewerGate:
         read_only_sandbox: bool = True,
         attempted_binding_ids: tuple[str, ...] = (),
         explicit_binding_id: str | None = None,
+        additional_excluded_sessions: tuple[str, ...] = (),
     ) -> SubscriptionReviewerGateDecision:
         """Execute independent subscription review, consensus check, and PhaseGate evaluation."""
         c_root = Path(self.config.candidate_worktree).resolve()
@@ -1269,15 +1281,27 @@ class IndependentSubscriptionReviewerGate:
             else "allow_isolated_same_provider_fallback"
         )
         worker_sessions = tuple(
-            s for s in (effective_worker_session, effective_planner_session) if s is not None
+            s
+            for s in (
+                effective_worker_session,
+                effective_planner_session,
+                *additional_excluded_sessions,
+            )
+            if s is not None
         )
+        if bootstrap is not None:
+            worker_sessions = tuple(
+                dict.fromkeys((*worker_sessions, *bootstrap.contributing_sessions))
+            )
         llm_cfg = LLMReviewerConfig(
             reviewer_id=binding.binding_id,
             provider=llm_provider,
             model=binding.model_id,
             timeout_seconds=float(self.config.timeout_seconds),
             max_request_bytes=self.config.max_prompt_bytes,
-            schema_retries=0 if bootstrap is not None else 1,
+            schema_retries=(
+                0 if bootstrap is not None or self.config.max_provider_invocations == 1 else 1
+            ),
         )
         sub_cfg = SubscriptionReviewerConfig(
             llm_config=llm_cfg,
@@ -1296,6 +1320,28 @@ class IndependentSubscriptionReviewerGate:
         else:
             audit_base = out_dir / "llm_reviews"
         audit_root = audit_base / reviewer_session_id
+        if bootstrap is not None or checked_ctx.required_review_evidence:
+            try:
+                build_request(checked_ctx, llm_cfg)
+            except (ValueError, ReviewContextError, LLMConfigurationError):
+                return self._fail_closed(
+                    context=checked_ctx,
+                    candidate_sha=candidate_sha,
+                    worker_id=worker_id,
+                    worker_family=effective_worker_family,
+                    worker_session=effective_worker_session,
+                    planner_family=effective_planner_family,
+                    planner_session=effective_planner_session,
+                    binding=binding,
+                    reviewer_session_id=reviewer_session_id,
+                    before_hash=before_hash,
+                    after_hash=before_hash,
+                    read_only_sandbox=read_only_sandbox,
+                    inherited_chat_history=inherited_chat_history,
+                    gate_outcome="BLOCKED",
+                    rejection_code="MISSING_OR_INVALID_EVIDENCE",
+                    reason="Required review input cannot be constructed without evidence loss.",
+                )
         transport = self.transport_factory(binding, sub_cfg)
         sub_reviewer = SubscriptionIndependentReviewer(
             sub_cfg,
@@ -1303,22 +1349,19 @@ class IndependentSubscriptionReviewerGate:
             audit_root=audit_root,
         )
         if bootstrap is not None:
-            build_request(checked_ctx, llm_cfg)
             claim_bootstrap_review(checked_ctx)
         semantic_review = sub_reviewer.review(checked_ctx)
-        if bootstrap is not None and semantic_review.verdict in ("PASS", "REVISE"):
+        if (
+            bootstrap is not None or getattr(checked_ctx, "recovery_approval_id", None)
+        ) and semantic_review.verdict in ("PASS", "REVISE"):
             actual_session = semantic_review.metadata.get("response_id")
             if (
                 not isinstance(actual_session, str)
                 or not actual_session
                 or actual_session.casefold()
-                in {
-                    session.casefold()
-                    for session in (effective_worker_session, effective_planner_session)
-                    if session
-                }
+                in {session.casefold() for session in worker_sessions if session}
             ):
-                raise ValueError("native Codex bootstrap reviewer session is unverified or shared")
+                raise ValueError("native Codex reviewer session is unverified or shared")
             reviewer_session_id = actual_session
 
         after_snap = snapshot_candidate_workspace(c_root)
@@ -1561,6 +1604,7 @@ class IndependentSubscriptionReviewerGate:
         gate_ctx = (
             checked_ctx
             if checked_ctx.state.last_review is None
+            or getattr(checked_ctx, "recovery_approval_id", None)
             else checked_ctx.model_copy(
                 update={"state": checked_ctx.state.model_copy(update={"last_review": None})}
             )

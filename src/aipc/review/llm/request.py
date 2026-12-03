@@ -15,7 +15,7 @@ from aipc.review.llm.models import (
     SelectedEvidence,
 )
 from aipc.review.llm.security import bounded, clean_json, redact
-from aipc.review.models import BootstrapReviewContext
+from aipc.review.models import BootstrapReviewContext, awaiting_authorized_review
 
 INSTRUCTIONS = """Independent review contract independent-review-v1.
 Review the current attempt against every supplied acceptance criterion. Return only
@@ -54,13 +54,14 @@ def requirement_text(value: str) -> str:
 def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
     config = LLMReviewerConfig.model_validate(config)
     context, evidence = checked_context(context)
-    if context.phase_stage != "AWAITING_REVIEW" or context.state.status != "RUNNING":
+    if not awaiting_authorized_review(context):
         raise ReviewContextError("independent review requires a running review-pending phase")
     is_bootstrap = isinstance(context, BootstrapReviewContext)
     author = context.bootstrap if is_bootstrap else None
     result = None if is_bootstrap else context.agent_result
     author_id = author.author_id if author is not None else result.agent_id
-    if config.reviewer_id == author_id:
+    contributors = {c.author_id for c in author.contributions} if author is not None else set()
+    if config.reviewer_id in {author_id, *contributors}:
         raise LLMConfigurationError("reviewer identity must be independent of the author")
     phase = next(p for p in context.project.phases if p.id == context.task.phase_id)
     item_ids = {i.evidence_id for i in context.evidence.items}
@@ -126,6 +127,21 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
                 redacted=redacted,
             )
         )
+    required = set(context.required_review_evidence)
+    docker_criteria = {r.criterion_id for r in context.rules if r.kind == "native_docker"}
+    if docker_criteria:
+        required.add("native_docker")
+    included = {
+        item.evidence_id for item in selection if item.status == "included" and not item.redacted
+    }
+    if not required <= included:
+        raise LLMConfigurationError("required review evidence is missing, redacted or incomplete")
+    for criterion in phase.acceptance_criteria:
+        if (
+            criterion.id in docker_criteria
+            and evaluate_criterion(context, criterion, evidence).status != "PASS"
+        ):
+            raise LLMConfigurationError("required native Docker evidence did not verify")
     body = dict(
         project_id=context.task.project_id,
         run_id=context.state.run_id,
@@ -170,7 +186,10 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
             worker_claimed_complete=result.worker_claimed_complete,
         )
     else:
-        body["authorship"] = {"category": BOOTSTRAP_AUTHORSHIP, **author.model_dump(mode="json")}
+        category = (
+            "AUTHENTICATED_RELEASE_CONTRIBUTIONS" if author.contributions else BOOTSTRAP_AUTHORSHIP
+        )
+        body["authorship"] = {"category": category, **author.model_dump(mode="json")}
         body["retained_evidence_directory"] = context.evidence_root
         instructions = INSTRUCTIONS.replace(
             "No tools,\nexecution, source writes, phase advancement or stable promotion "

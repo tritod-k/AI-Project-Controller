@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from pydantic import model_serializer
+
 from aipc.agents.models import AgentCapabilities, RawAgentResult, RunStatus
 from aipc.domain.errors import EvidencePathError
 from aipc.domain.models import AgentResult, CanonicalRecord, TestSummary
@@ -104,14 +106,43 @@ CONFIG_GUARD_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _check_no_env_files(workspace: Path) -> None:
+VERIFIED_ENV_TEMPLATE_SHA256 = "5d735cb942520b8e8357235e23dd3d9de4cc6b308d8326abc3e3f299bd9727f8"
+
+
+def _approved_environment_template(path: Path, root: Path, pin: str | None) -> bool:
+    if pin != VERIFIED_ENV_TEMPLATE_SHA256 or path != root / ".env.example":
+        return False
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return False
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin:
+            return False
+        assert_no_secrets(data.decode("utf-8"))
+    except (OSError, UnicodeError, SecretExposureError):
+        return False
+    return True
+
+
+def _check_no_env_files(workspace: Path, *, approved_template_sha256: str | None = None) -> None:
     """Fail closed if any .env file exists inside the attempt workspace."""
     for item in workspace.rglob("*"):
         if ".git" in item.parts:
             continue
         name = item.name.casefold()
         if name == ".env" or name.startswith(".env."):
+            if _approved_environment_template(item, workspace, approved_template_sha256):
+                continue
             raise GeminiAdapterError("sensitive .env file present in attempt workspace")
+    if approved_template_sha256 is not None and not _approved_environment_template(
+        workspace / ".env.example", workspace, approved_template_sha256
+    ):
+        raise GeminiAdapterError("approved environment template is missing or differs")
 
 
 def _git_fingerprint(workspace: Path) -> str:
@@ -187,7 +218,9 @@ def check_build_config_mutations(workspace: Path, pre_snapshots: dict[str, str])
     return violations
 
 
-def scan_workspace_integrity(workspace: Path) -> list[str]:
+def scan_workspace_integrity(
+    workspace: Path, *, approved_template_sha256: str | None = None
+) -> list[str]:
     """Scan the workspace for symlinks, junctions, reparse points, or .env escapes."""
     violations: list[str] = []
     ws_real = workspace.resolve()
@@ -214,7 +247,9 @@ def scan_workspace_integrity(workspace: Path) -> list[str]:
                 except Exception:
                     violations.append(f"unresolvable_link:{p.name}")
             name_lower = p.name.casefold()
-            if name_lower == ".env" or name_lower.startswith(".env."):
+            if (name_lower == ".env" or name_lower.startswith(".env.")) and not (
+                _approved_environment_template(p, ws_real, approved_template_sha256)
+            ):
                 violations.append(f"sensitive_env_file:{p.name}")
     return violations
 
@@ -410,6 +445,14 @@ class ContainerSnapshotVerificationReceipt(CanonicalRecord):
     tests_summary: TestSummary | None = None
     log_text: str = ""
     copy_overhead_ms: float = 0.0
+    copy_inventory_digests: tuple[str, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def serialize_receipt(self, handler):
+        data = handler(self)
+        if not self.copy_inventory_digests:
+            data.pop("copy_inventory_digests", None)
+        return data
 
 
 def normalize_cisl_container_command(command: tuple[str, ...] | str) -> list[str]:
@@ -533,6 +576,8 @@ def run_cisl_container_snapshot_verifier(
     changed_paths: Sequence[str] | None = None,
     pre_config_digests: dict[str, str] | None = None,
     allow_config_mutation: bool = False,
+    approved_template_sha256: str | None = None,
+    require_copy_integrity: bool = False,
     docker_checker: Callable[..., dict[str, object]] | None = None,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> ContainerSnapshotVerificationReceipt:
@@ -540,7 +585,7 @@ def run_cisl_container_snapshot_verifier(
     ws_real = workspace.resolve()
     # Step 1 & 2: Host Controller Pre-Checks
     try:
-        _check_no_env_files(ws_real)
+        _check_no_env_files(ws_real, approved_template_sha256=approved_template_sha256)
     except GeminiAdapterError as exc:
         return _cisl_fail_receipt(
             error_code="ENV_FILE_VIOLATION",
@@ -549,7 +594,9 @@ def run_cisl_container_snapshot_verifier(
             log_text=str(exc),
         )
 
-    integrity_violations = scan_workspace_integrity(ws_real)
+    integrity_violations = scan_workspace_integrity(
+        ws_real, approved_template_sha256=approved_template_sha256
+    )
     if integrity_violations:
         return _cisl_fail_receipt(
             error_code="WORKSPACE_INTEGRITY_VIOLATION",
@@ -668,6 +715,15 @@ def run_cisl_container_snapshot_verifier(
 
     # Step 3: Pre-Verification SHA-256 Snapshot
     pre_snapshot_hashes = _hash_workspace_files(ws_real)
+    if approved_template_sha256 is not None and (
+        pre_snapshot_hashes.get(".env.example") != approved_template_sha256
+    ):
+        return _cisl_fail_receipt(
+            error_code="ENV_FILE_VIOLATION",
+            container_image=container_image,
+            container_runtime=container_runtime,
+            log_text="approved environment template changed during snapshot",
+        )
 
     # Step 4: Fail-Closed Docker Check & tmpfs /tmp/work Container Execution
     checker = docker_checker or check_docker
@@ -699,12 +755,37 @@ def run_cisl_container_snapshot_verifier(
     )
     container_name = f"aipc-cisl-verify-{safe_turn_id}"
 
+    verify_template = (
+        "p=pathlib.Path('/tmp/work/.env.example'); "
+        "observed_template = hashlib.sha256(p.read_bytes()).hexdigest(); "
+        f"sys.exit(73) if observed_template != {approved_template_sha256!r} else None; "
+        if approved_template_sha256 is not None
+        else ""
+    )
+    verify_copy = (
+        "root=pathlib.Path('/tmp/work'); "
+        "inventory=lambda: {p.relative_to(root).as_posix():"
+        "hashlib.sha256(p.read_bytes()).hexdigest() "
+        "for p in root.rglob('*') if p.is_file()}; "
+        "inventory_json=lambda: json.dumps(inventory(),sort_keys=True,separators=(',',':')); "
+        "copy_digest=lambda: hashlib.sha256(inventory_json().encode()).hexdigest(); "
+        "print('__AIPC_COPY_DIGEST__='+copy_digest(), flush=True); "
+        if require_copy_integrity
+        else ""
+    )
+    verify_copy_after = (
+        "print('__AIPC_COPY_DIGEST__='+copy_digest(), flush=True); "
+        if require_copy_integrity
+        else ""
+    )
     bootstrap_script = (
-        "import json, os, pathlib, shutil, subprocess, sys, time; "
+        "import hashlib, json, os, pathlib, shutil, subprocess, sys, time; "
         "t0 = time.perf_counter(); "
         "shutil.copytree('/workspace', '/tmp/work', symlinks=False, dirs_exist_ok=True, "
         "ignore=shutil.ignore_patterns('.git', '.venv', '__pycache__', "
         "'.pytest_cache', '.ruff_cache')); "
+        f"{verify_template}"
+        f"{verify_copy}"
         "[os.chmod(p, 0o644) for p in pathlib.Path('/tmp/work').rglob('*') if p.is_file()]; "
         "copy_ms = round((time.perf_counter() - t0) * 1000.0, 3); "
         "print(f'__AIPC_COPY_OVERHEAD_MS__={copy_ms}', flush=True); "
@@ -712,6 +793,7 @@ def run_cisl_container_snapshot_verifier(
         "codes = ["
         "int(subprocess.run(cmd, cwd='/tmp/work', check=False).returncode) "
         "for cmd in cmds]; "
+        f"{verify_copy_after}"
         "print(f'__AIPC_EXIT_CODES__={json.dumps(codes)}', flush=True); "
         "sys.exit(next((c for c in codes if c != 0), 0))"
     )
@@ -737,6 +819,7 @@ def run_cisl_container_snapshot_verifier(
             container_name,
             "--network",
             "none",
+            *(["--pull", "never"] if require_copy_integrity else []),
             "--read-only",
             "--tmpfs",
             "/tmp:rw,exec,nosuid,size=128m",
@@ -847,6 +930,7 @@ def run_cisl_container_snapshot_verifier(
 
     copy_overhead_ms = 0.0
     parsed_exit_codes: tuple[int, ...] | None = None
+    copy_digests: list[str] = []
     clean_lines: list[str] = []
     for line in (res.stdout or "").splitlines():
         if line.startswith("__AIPC_COPY_OVERHEAD_MS__="):
@@ -854,6 +938,8 @@ def run_cisl_container_snapshot_verifier(
                 copy_overhead_ms = float(line.split("=", 1)[1].strip())
             except ValueError:
                 pass
+        elif require_copy_integrity and line.startswith("__AIPC_COPY_DIGEST__="):
+            copy_digests.append(line.split("=", 1)[1])
         elif line.startswith("__AIPC_EXIT_CODES__="):
             try:
                 raw_codes = json.loads(line.split("=", 1)[1].strip())
@@ -909,7 +995,14 @@ def run_cisl_container_snapshot_verifier(
             copy_overhead_ms=copy_overhead_ms,
         )
 
-    passed = res.returncode == 0 and all(rc == 0 for rc in exit_codes)
+    expected_copy_digest = hashlib.sha256(
+        json.dumps(pre_snapshot_hashes, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    copy_verified = not require_copy_integrity or (
+        copy_digests == [expected_copy_digest, expected_copy_digest]
+        and parsed_exit_codes == (0,) * len(normalized_commands)
+    )
+    passed = res.returncode == 0 and all(rc == 0 for rc in exit_codes) and copy_verified
     return ContainerSnapshotVerificationReceipt(
         passed=passed,
         error_code=None if passed else "CONTAINER_VERIFICATION_FAILED",
@@ -928,6 +1021,7 @@ def run_cisl_container_snapshot_verifier(
         tests_summary=tests_summary,
         log_text=log_text,
         copy_overhead_ms=copy_overhead_ms,
+        copy_inventory_digests=tuple(copy_digests),
     )
 
 

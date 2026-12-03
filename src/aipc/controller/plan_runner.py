@@ -22,9 +22,15 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from aipc.adapters.gemini.antigravity_transport import (
+    VERIFIED_ENV_TEMPLATE_SHA256,
+    ContainerSnapshotVerificationReceipt,
+    run_cisl_container_snapshot_verifier,
+)
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
     qualify_all_subscription_runtimes,
@@ -32,6 +38,7 @@ from aipc.adapters.subscription_qualification import (
 from aipc.adapters.subscription_worker import (
     AntigravitySubscriptionWorkerAutomation,
     SubscriptionWorkerConfig,
+    WorkerAutomationReceipt,
     invoke_antigravity_cli_worker,
 )
 from aipc.agents.role_registry import (
@@ -60,6 +67,7 @@ from aipc.controller.task_queue import (
 from aipc.domain.models import CommandResult, TaskRequest, TestSummary
 from aipc.evidence.collector import EvidenceCollector
 from aipc.evidence.models import EvidenceContext
+from aipc.evidence.native_verification import sha256, verify_native_docker
 from aipc.project.project_loader import load_project
 from aipc.project.scaffolding import (
     build_project_runtime_layout,
@@ -371,6 +379,18 @@ def _run_approved_plan(
         raise ControllerError("External execution specification conflicts with signed limits")
     max_inner_passes = int(inner_limit)
     cisl_image = str(spec.get("cisl_container_image", "aipc-cisl-verify:py313-v1"))
+    docker_criteria = external_plan.docker_criteria if external_plan is not None else ()
+    if docker_criteria and {criterion.image for criterion in docker_criteria} != {cisl_image}:
+        raise ControllerError("Docker verification image differs from signed criteria")
+    template = external_plan.environment_template_sha256 if external_plan is not None else None
+    if template is not None and template != VERIFIED_ENV_TEMPLATE_SHA256:
+        raise ControllerError("unapproved environment template digest")
+    if template is not None or docker_criteria:
+        cisl_verifier = partial(
+            cisl_verifier or run_cisl_container_snapshot_verifier,
+            approved_template_sha256=template,
+            require_copy_integrity=bool(docker_criteria),
+        )
     milestone_id = str(plan_obj.get("milestone_id", grant.milestone_id))
 
     qual_report = qualification_report
@@ -540,14 +560,38 @@ def _run_approved_plan(
 
         # 5. Extract REAL verification log (NEVER synthesize pytest stdout or durations!)
         real_log_text, real_tests = _extract_real_verification_log(receipt)
-        if not real_log_text.strip() or (
-            external_plan is not None
-            and (
-                receipt.inner_halt_reason != "INNER_VERIFICATION_PASSED"
-                or receipt.base_commit_sha != attempt_base_sha
-                or not candidate_sha
-                or _git_clean_run(repo_path, "rev-parse", "HEAD") != candidate_sha
-                or _git_clean_run(repo_path, "status", "--porcelain")
+        native_docker = None
+        invalid_docker_proof = False
+        if docker_criteria and receipt.inner_halt_reason == "INNER_VERIFICATION_PASSED":
+            try:
+                raw_receipt = (worker_evidence_dir / task_id / "worker_receipt.json").read_bytes()
+                if WorkerAutomationReceipt.model_validate_json(raw_receipt) != receipt:
+                    raise ValueError("retained Worker receipt differs from native outcome")
+                native_docker = verify_native_docker(
+                    repo_path,
+                    baseline=attempt_base_sha,
+                    candidate=candidate_sha,
+                    worker_receipt_sha256=sha256(raw_receipt),
+                    receipt=ContainerSnapshotVerificationReceipt.model_validate(
+                        receipt.inner_verifier_receipts[-1]
+                    ),
+                    commands=validation_commands,
+                    requirements=docker_criteria,
+                )
+            except (OSError, ValueError, IndexError):
+                invalid_docker_proof = True
+        if (
+            invalid_docker_proof
+            or not real_log_text.strip()
+            or (
+                external_plan is not None
+                and (
+                    receipt.inner_halt_reason != "INNER_VERIFICATION_PASSED"
+                    or receipt.base_commit_sha != attempt_base_sha
+                    or not candidate_sha
+                    or _git_clean_run(repo_path, "rev-parse", "HEAD") != candidate_sha
+                    or _git_clean_run(repo_path, "status", "--porcelain")
+                )
             )
         ):
             blocker = (
@@ -626,7 +670,9 @@ def _run_approved_plan(
             collector = EvidenceCollector(
                 EvidenceContext(run_id=proj_state.run_id, last_stable_checkpoint=attempt_base_sha)
             )
-            evidence_bundle = collector.collect(task_req, agent_result, repo_path, collected_dir)
+            evidence_bundle = collector.collect(
+                task_req, agent_result, repo_path, collected_dir, native_docker=native_docker
+            )
         finally:
             if temp_test_log.exists():
                 temp_test_log.unlink()
@@ -661,7 +707,12 @@ def _run_approved_plan(
             evidence_root=str(manifest_dir),
             checkpoint=checkpoint,
             phase_stage=PhaseReviewStage.AWAITING_REVIEW,
-            rules=(
+            required_review_evidence=("git_diff", "test_log") if external_plan is not None else (),
+            rules=tuple(
+                CriterionRule(criterion_id=policy.criterion_id, kind="native_docker", docker=policy)
+                for policy in docker_criteria
+            )
+            or (
                 CriterionRule(
                     criterion_id=next(phase for phase in project_def.phases if phase.id == phase_id)
                     .acceptance_criteria[0]
@@ -686,6 +737,9 @@ def _run_approved_plan(
             timeout_seconds=timeout_seconds,
             max_prompt_bytes=131072,
             max_output_bytes=65536,
+            # One transport call per external attempt. Admission has already bounded
+            # the total number of attempts by the signed review allowance.
+            max_provider_invocations=1 if external_plan is not None else None,
             allow_api_key_fallback=False,
         )
         reviewer_gate = IndependentSubscriptionReviewerGate(

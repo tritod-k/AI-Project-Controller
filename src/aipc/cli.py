@@ -1043,7 +1043,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
 
+    parser.add_argument("--run-review-recovery", metavar="TRUST_JSON")
+    parser.add_argument("--review-recovery-trust-sha256", metavar="SHA256")
     args = parser.parse_args(argv)
+
+    if args.run_review_recovery or args.review_recovery_trust_sha256:
+        if (
+            not (args.run_review_recovery and args.review_recovery_trust_sha256)
+            or args.run_approved_plan
+        ):
+            parser.error("review recovery requires both trust inputs and a dedicated execution")
+        from aipc.controller.review_recovery import run_review_recovery
+
+        try:
+            report = run_review_recovery(
+                Path(args.run_review_recovery), args.review_recovery_trust_sha256
+            )
+        except Exception as exc:
+            sys.stderr.write(f"Native review recovery error: {exc}\n")
+            return 1
+        print(json.dumps(report, indent=2))
+        return 0 if report["gate_outcome"] == "PASS" else 1
 
     # -1. --run-approved-plan complete native blocking lifecycle
     if args.run_approved_plan:

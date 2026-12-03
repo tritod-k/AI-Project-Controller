@@ -1,6 +1,6 @@
 """Evidence-specific records, without changing canonical communication contracts."""
 
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, StrictInt, field_validator, model_validator
 
@@ -16,6 +16,9 @@ from aipc.domain.models import (
 from aipc.evidence.paths import relative_path
 
 Availability = Literal["collected", "unavailable", "failed"]
+Sha256 = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
+DockerImage = Annotated[str, Field(strict=True, pattern=r"^sha256:[0-9a-f]{64}$")]
+GitSHA = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{40}$")]
 
 
 def portable(value: str) -> str:
@@ -23,6 +26,41 @@ def portable(value: str) -> str:
         return relative_path(value).as_posix()
     except EvidencePathError as exc:
         raise ValueError("evidence path must be portable") from exc
+
+
+class DockerCriterion(CanonicalRecord):
+    criterion_id: NonBlank
+    image: DockerImage
+    test_paths: tuple[NonBlank, ...] = Field(min_length=1)
+    minimum_passed: PositiveInt
+    expected_nodes: tuple[NonBlank, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> Self:
+        paths = set(self.test_paths)
+        if len(paths) != len(self.test_paths) or any(portable(path) != path for path in paths):
+            raise ValueError("Docker criterion requires distinct canonical test paths")
+        if len(set(self.expected_nodes)) != len(self.expected_nodes) or any(
+            "::" not in node or node.split("::", 1)[0] not in paths for node in self.expected_nodes
+        ):
+            raise ValueError("Docker criterion nodes must be distinct and inside signed test scope")
+        if self.expected_nodes and len(self.expected_nodes) < self.minimum_passed:
+            raise ValueError("signed node list cannot satisfy the minimum passed count")
+        return self
+
+
+class NativeDockerEvidence(CanonicalRecord):
+    baseline_sha: GitSHA
+    candidate_sha: GitSHA
+    original_worker_receipt_sha256: Sha256 | None
+    verifier_receipt_sha256: Sha256
+    origin: Literal["original_native", "deterministic_reverification", "standalone_deterministic"]
+    image: DockerImage
+    commands: tuple[NonBlank, ...] = Field(min_length=1)
+    exit_codes: tuple[StrictInt, ...]
+    snapshot_sha256: dict[NonBlank, Sha256]
+    baseline_test_sha256: dict[NonBlank, Sha256]
+    passed_nodes: dict[NonBlank, tuple[NonBlank, ...]]
 
 
 class EvidenceContext(CanonicalRecord):

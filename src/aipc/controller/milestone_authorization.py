@@ -25,10 +25,11 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 from uuid import uuid4
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 
 from aipc.controller.errors import ControllerError
 from aipc.domain.models import CanonicalRecord, NonBlank, PositiveInt
+from aipc.evidence.models import DockerCriterion
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.version.models import Identifier
 
@@ -527,6 +528,17 @@ class ExternalProjectPlan(CanonicalRecord):
     validation_commands: tuple[NonBlank, ...] = Field(min_length=1)
     external_project: ExternalProjectBinding
     governance_version: NonBlank | None = None
+    docker_criteria: tuple[DockerCriterion, ...] = ()
+    environment_template_sha256: Sha256Hex | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_absent_verification_requirements(self, handler):
+        data = handler(self)
+        if not self.docker_criteria:
+            data.pop("docker_criteria", None)
+        if self.environment_template_sha256 is None:
+            data.pop("environment_template_sha256", None)
+        return data
 
     @property
     def project_root(self) -> Path:
@@ -1231,6 +1243,11 @@ def _verify_external_project_plan(
             raise MilestoneAuthorizationError(
                 "External project configuration differs from approval"
             )
+        phase = next(p for p in definition.phases if p.id == plan.phase_id)
+        criteria = {item.id for item in phase.acceptance_criteria}
+        pinned_criteria = {item.criterion_id for item in plan.docker_criteria}
+        if len(pinned_criteria) != len(plan.docker_criteria) or not pinned_criteria <= criteria:
+            raise MilestoneAuthorizationError("Docker criteria do not match the approved phase")
         for relative in (*plan.in_scope, *plan.out_of_scope):
             if (
                 _normalize_rel_path(relative, label="signed scope") != relative

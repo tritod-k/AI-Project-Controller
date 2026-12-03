@@ -447,6 +447,29 @@ def test_b02_same_provider_fallback_labels_reduced_independence_and_escalates_hi
     assert hr_dec.phase_gate_decision is None
 
 
+def test_signed_review_call_limit_rejects_wrong_binding_without_retry(b02_ctx, tmp_path):
+    calls = []
+
+    async def wrong_binding(request, _env, _session_id):
+        calls.append(request.request_id)
+        return {**proposal(request, status="PASS"), "request_id": "f" * 64}
+
+    gate = IndependentSubscriptionReviewerGate(
+        config=SubscriptionReviewerGateConfig(
+            candidate_worktree=b02_ctx.task.workspace,
+            evidence_output_dir=str(tmp_path / "signed"),
+            max_provider_invocations=1,
+        ),
+        role_registry=_registry(),
+        transport_factory=lambda _binding, config: CodexSubscriptionReviewerTransport(
+            config, runner=wrong_binding
+        ),
+    )
+    decision = gate.evaluate(b02_ctx, expected_candidate_sha=b02_ctx.checkpoint.git_commit)
+    assert decision.gate_outcome != "PASS"
+    assert len(calls) == 1
+
+
 def test_b02_fails_closed_on_quota_timeout_malformed_output_and_objective_veto(
     b02_ctx: Any,
     review_case: dict[str, Any],

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from aipc.adapters.gemini.antigravity_transport import VERIFIED_ENV_TEMPLATE_SHA256
 from aipc.adapters.gemini.doctor import DEFAULT_CISL_VERIFIER_IMAGE, check_docker
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
@@ -121,6 +122,7 @@ def _setup_fixture(
     external_aggregate_limit: int | None = None,
     external_identity: tuple[str, str, str, str] | None = None,
     monkeypatch: pytest.MonkeyPatch | None = None,
+    strict_docker_image: str | None = None,
 ) -> tuple[Path, Path, Path]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -132,6 +134,10 @@ def _setup_fixture(
         repo / "tests" / "test_app.py",
         "from src.app import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
     )
+    if strict_docker_image:
+        (repo / ".env.example").write_bytes(
+            (Path(__file__).resolve().parents[2] / ".env.example").read_bytes()
+        )
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "initial")
     base_sha = _git(repo, "rev-parse", "HEAD")
@@ -183,6 +189,11 @@ def _setup_fixture(
     gov_bytes = _write_lf(proj_dir / "review_governance.yaml", yaml.safe_dump(gov, sort_keys=False))
     gov_sha = hashlib.sha256(gov_bytes).hexdigest()
 
+    validation_commands = (
+        ("python3 -m pytest -vv tests/test_app.py",)
+        if strict_docker_image
+        else ("python3 -m pytest -q",)
+    )
     plan_payload = {
         "governance_version": "1.4",
         "project_id": project_id,
@@ -193,7 +204,7 @@ def _setup_fixture(
         "objective": "Add multiply(a, b) to src/app.py and test it.",
         "base_commit_sha": base_sha,
         "in_scope": list(in_scope),
-        "validation_commands": ["python3 -m pytest -q"],
+        "validation_commands": validation_commands,
     }
     if external_identity:
         plan_payload["external_project"] = {
@@ -204,6 +215,19 @@ def _setup_fixture(
             "policy_sha256": gov_sha,
             "source_branch": "main",
         }
+        if strict_docker_image:
+            plan_payload.update(
+                environment_template_sha256=VERIFIED_ENV_TEMPLATE_SHA256,
+                docker_criteria=[
+                    {
+                        "criterion_id": "ac-01",
+                        "image": strict_docker_image,
+                        "test_paths": ["tests/test_app.py"],
+                        "minimum_passed": 1,
+                        "expected_nodes": ["tests/test_app.py::test_add"],
+                    }
+                ],
+            )
     proposal = layout.runtime_root / "plans" / "proposals" / "plan.json"
     _write_lf(proposal, json.dumps(plan_payload, indent=2) + "\n")
     snap = snapshot_approved_plan(
@@ -317,7 +341,7 @@ def _setup_fixture(
                 title="Add multiply helper",
                 objective="Add multiply(a, b) to src/app.py and test it.",
                 in_scope=in_scope,
-                validation_commands=("python3 -m pytest -q",),
+                validation_commands=validation_commands,
                 max_attempts=max_attempts,
                 approval_id=approval_id,
                 approval_evidence_path=str(record_path.resolve()),
@@ -352,12 +376,13 @@ _EXTERNAL_IDENTITIES = (
 
 
 @pytest.mark.parametrize(
-    ("external_identity", "real_docker", "stale_review"),
+    ("external_identity", "real_docker", "stale_review", "strict_docker"),
     [
-        (None, False, False),
-        *((identity, False, False) for identity in _EXTERNAL_IDENTITIES),
-        (_EXTERNAL_IDENTITIES[0], True, False),
-        (_EXTERNAL_IDENTITIES[0], False, True),
+        (None, False, False, False),
+        *((identity, False, False, False) for identity in _EXTERNAL_IDENTITIES),
+        (_EXTERNAL_IDENTITIES[0], True, False, False),
+        (_EXTERNAL_IDENTITIES[0], False, True, False),
+        (_EXTERNAL_IDENTITIES[1], True, False, True),
     ],
 )
 def test_run_approved_plan_end_to_end_and_replay_rejection(
@@ -367,6 +392,7 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     external_identity: tuple[str, str, str, str] | None,
     real_docker: bool,
     stale_review: bool,
+    strict_docker: bool,
 ) -> None:
     """Native approved-plan lifecycle with simulated provider transports."""
     if real_docker:
@@ -376,7 +402,10 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         assert isinstance(image_id, str) and image_id.startswith("sha256:")
         assert image_id == os.environ.get("AIPC_TEST_CISL_IMAGE_ID", image_id)
     spec_path, repo, _ = _setup_fixture(
-        tmp_path, external_identity=external_identity, monkeypatch=monkeypatch
+        tmp_path,
+        external_identity=external_identity,
+        monkeypatch=monkeypatch,
+        strict_docker_image=image_id if strict_docker else None,
     )
     if real_docker:
         spec = json.loads(spec_path.read_bytes())
@@ -392,12 +421,13 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
             "def add(a: int, b: int) -> int:\n    return a + b\n\n"
             "def multiply(a: int, b: int) -> int:\n    return a * b\n",
         )
-        _write_lf(
-            repo / "tests" / "test_app.py",
-            "from src.app import add, multiply\n\n"
-            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
-            "def test_multiply() -> None:\n    assert multiply(3, 4) == 12\n",
-        )
+        if not strict_docker:
+            _write_lf(
+                repo / "tests" / "test_app.py",
+                "from src.app import add, multiply\n\n"
+                "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+                "def test_multiply() -> None:\n    assert multiply(3, 4) == 12\n",
+            )
         return WorkerInvocationResponse(
             session_id="sess-worker-01",
             model_used=resolved_model,
@@ -424,6 +454,26 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         async def review(self, request):
             if stale_review:
                 _git(repo, "commit", "--allow-empty", "-m", "Synthetic stale review")
+            if strict_docker:
+                request_data = json.loads(request.input_json)
+                items = {row["evidence_id"]: row for row in request_data["evidence_selection"]}
+                content = {
+                    row["evidence_id"]: row["content"]
+                    for row in request_data["bounded_evidence_content"]
+                }
+                for name in ("git_diff", "test_log", "native_docker"):
+                    assert items[name]["status"] == "included" and not items[name]["redacted"]
+                    assert (
+                        items[name]["original_digest"]
+                        == hashlib.sha256(content[name].encode()).hexdigest()
+                    )
+                assert "def multiply" in content["git_diff"]
+                assert "tests/test_app.py::test_add PASSED" in content["test_log"]
+                proof = json.loads(content["native_docker"])
+                assert proof["passed_nodes"]["ac-01"] == ["tests/test_app.py::test_add"]
+                assert proof["candidate_sha"] == request_data["git_commit"]
+                assert proof["origin"] == "original_native"
+                assert request.config.schema_retries == 0
             payload = {
                 "request_id": request.request_id,
                 "verdict": "PASS",
@@ -431,8 +481,10 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
                     {
                         "criterion_id": "ac-01",
                         "status": "PASS",
-                        "reason": "2 passed in Docker.",
-                        "evidence_ids": ["test_log"],
+                        "reason": "Verified the supplied named Docker outcomes.",
+                        "evidence_ids": ["native_docker", "test_log"]
+                        if strict_docker
+                        else ["test_log"],
                         "required_fix": None,
                     }
                 ],

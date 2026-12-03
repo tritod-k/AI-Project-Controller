@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -17,9 +17,11 @@ from pydantic import Field, model_validator
 from aipc.domain.models import CanonicalRecord, NonBlank, Timestamp
 from aipc.evidence.git_diff import observe_git
 from aipc.evidence.models import ArtifactRecord, EvidenceBundle, EvidenceItem, TestEvidence
+from aipc.evidence.native_verification import git_read
 from aipc.evidence.paths import authorized_root, check_ancestors, exclusive_directory, source_file
 from aipc.evidence.test_parser import PytestResultParser
 from aipc.review.models import (
+    BootstrapEvidence,
     BootstrapReviewContext,
     BootstrapReviewPreparation,
     BoundReview,
@@ -336,7 +338,8 @@ def verify_bootstrap_review_submission(
         or review.metadata.get("response_id") != reviewer_session
         or not isinstance(reviewer_session, str)
         or not reviewer_session
-        or reviewer_session.casefold() == context.bootstrap.author_session_id.casefold()
+        or reviewer_session.casefold()
+        in {value.casefold() for value in context.bootstrap.contributing_sessions}
     ):
         raise ValueError("bootstrap review does not prove a separate native Codex session")
     if submission == _live_submission.get():
@@ -350,6 +353,52 @@ def verify_bootstrap_review_submission(
         raise ValueError("retained native bootstrap review is missing or inconsistent")
 
 
+def verify_release_contributions(
+    workspace: Path, bootstrap: BootstrapEvidence, evidence: Mapping[str, bytes]
+) -> None:
+    for index, contribution in enumerate(bootstrap.contributions, 1):
+        raw = evidence.get(f"release-contribution-{index:03d}", b"")
+        if hashlib.sha256(raw).hexdigest() != contribution.attribution_sha256:
+            raise ValueError(
+                "release contribution attribution is missing or differs from the signed digest"
+            )
+        attribution = json.loads(raw)
+        if contribution.kind == "historical_aggregate":
+            previous = BootstrapEvidence.model_validate(attribution)
+            if previous.contributions:
+                raise ValueError("historical aggregate must retain its original scope and encoding")
+            attribution = dict(
+                parent_sha=previous.baseline_sha,
+                tip_sha=previous.candidate_sha,
+                kind="historical_aggregate",
+                author_id=previous.author_id,
+                author_provider=previous.author_provider,
+                author_session_id=previous.author_session_id,
+                changed_paths=list(sorted(previous.allowed_paths)),
+            )
+        expected = contribution.model_dump(mode="json", exclude={"attribution_sha256"})
+        if attribution != expected:
+            raise ValueError("release contribution identity, session or scope is uncorroborated")
+        tip = contribution.tip_sha
+        parent = contribution.parent_sha
+        history = (
+            git_read(workspace, "rev-list", "--reverse", "--parents", f"{parent}..{tip}")
+            .decode()
+            .splitlines()
+        )
+        cursor = parent
+        for commit in history:
+            ancestry = commit.split()
+            if len(ancestry) != 2 or ancestry[1] != cursor:
+                raise ValueError("release contribution requires a complete linear Git range")
+            cursor = ancestry[0]
+        changed = git_read(workspace, "diff", "--name-only", "--no-renames", "-z", parent, tip)
+        if cursor != tip or set(changed.decode().split("\0")[:-1]) != set(
+            contribution.changed_paths
+        ):
+            raise ValueError("release contribution differs from its exact Git range")
+
+
 def check_bootstrap_observations(
     context: BootstrapReviewContext, evidence: dict[str, bytes]
 ) -> None:
@@ -357,6 +406,7 @@ def check_bootstrap_observations(
 
     bootstrap = context.bootstrap
     workspace = authorized_root(Path(context.task.workspace))
+    verify_release_contributions(workspace, bootstrap, evidence)
     git = observe_git(workspace, bootstrap.baseline_sha, context.max_artifact_bytes)
     receipt = CandidateVerificationReceipt.model_validate_json(evidence["verification_receipt"])
     changed = {change.path for change in git.evidence.changes}
@@ -395,6 +445,7 @@ def build_bootstrap_evidence(
     verification_receipt_path: Path,
     test_log_path: Path,
     criterion_receipts: tuple[CriterionExecutionReceipt, ...] = (),
+    contribution_evidence: tuple[Path, ...] = (),
 ) -> BootstrapReviewContext:
     """Prepare transferable evidence exclusively. Authority is established after packaging."""
     target = authorized_root(Path(context.evidence_root), must_exist=False)
@@ -425,6 +476,14 @@ def build_bootstrap_evidence(
 
     record("task", "task.json", _canonical(context.task))
     record("bootstrap_evidence", "bootstrap-author.json", _canonical(context.bootstrap))
+    if len(contribution_evidence) != len(context.bootstrap.contributions):
+        raise ValueError("each release contribution requires retained attribution bytes")
+    for index, path in enumerate(contribution_evidence, 1):
+        record(
+            f"release-contribution-{index:03d}",
+            f"contribution-{index:03d}.json",
+            _read(path, limit),
+        )
     record(
         "verification_receipt",
         "candidate-verification.json",

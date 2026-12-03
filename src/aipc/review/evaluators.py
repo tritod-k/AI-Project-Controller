@@ -1,6 +1,7 @@
 """Small objective evaluators, explicitly selected by trusted criterion configuration."""
 
 from aipc.domain.models import CriterionResult
+from aipc.evidence.models import NativeDockerEvidence
 
 
 def test_outcome(context, minimum=1):
@@ -33,6 +34,37 @@ def evaluate_criterion(context, criterion, evidence_bytes):
     elif rule.kind == "tests":
         status, notes = test_outcome(context, rule.minimum_passed)
         evidence = [context.evidence.tests.log_ref] if context.evidence.tests.log_ref else []
+    elif rule.kind == "native_docker":
+        try:
+            proof = NativeDockerEvidence.model_validate_json(evidence_bytes["native_docker"])
+            if proof.original_worker_receipt_sha256 is None:
+                raise ValueError("standalone Docker verification cannot replace Worker evidence")
+            policy = rule.docker
+            assert policy is not None
+            nodes = proof.passed_nodes[criterion.id]
+            valid = (
+                proof.baseline_sha == context.evidence.git.baseline
+                and proof.candidate_sha == context.checkpoint.git_commit
+                and proof.image == policy.image
+                and len(nodes) == len(set(nodes))
+                and len(nodes) >= policy.minimum_passed
+                and proof.exit_codes == (0,) * len(proof.commands)
+                and (not policy.expected_nodes or set(nodes) == set(policy.expected_nodes))
+                and {node.split("::", 1)[0] for node in nodes} == set(policy.test_paths)
+                and all(
+                    proof.baseline_test_sha256.get(path) == proof.snapshot_sha256[path]
+                    for path in policy.test_paths
+                )
+            )
+        except (KeyError, ValueError):
+            valid = False
+        status = "PASS" if valid else "UNVERIFIED"
+        notes = (
+            "Named Docker outcomes match the pinned criterion."
+            if valid
+            else "Docker proof is incomplete or mismatched."
+        )
+        evidence = ["native_docker"] if valid else []
     elif rule.kind == "artifact":
         item = next((i for i in context.evidence.items if i.evidence_id == rule.target), None)
         status = "PASS" if item and item.status == "collected" else "UNVERIFIED"

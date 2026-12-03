@@ -72,3 +72,22 @@ def test_structurally_valid_external_contract_cannot_create_unsigned_queue(tmp_p
         )
     assert not queue_path.exists()
     assert not ledger_path.exists()
+
+
+def test_review_recovery_claim_is_exclusive_and_durable(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aipc.controller.review_recovery import claim_reviewer_call
+
+    path = tmp_path / "review-intent.json"
+
+    def claim():
+        try:
+            claim_reviewer_call(path, approval_id="signed-recovery", request_id="a" * 64)
+        except FileExistsError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: claim(), range(2))) == [False, True]
+    assert not claim()

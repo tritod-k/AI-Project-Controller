@@ -12,6 +12,7 @@ from aipc.review.models import (
     PhaseGateDecision,
     ReviewContext,
     ReviewSubject,
+    awaiting_authorized_review,
 )
 from aipc.review.reviewer import blockers
 from aipc.version.models import StableCheckpointAuthorization
@@ -40,9 +41,13 @@ class PhaseGate:
             raise PhaseGateError("reference review identity belongs to another snapshot")
         if review.task_id != context.task.task_id:
             raise PhaseGateError("review task identity mismatch")
-        if context.phase_stage != "AWAITING_REVIEW" or context.state.status != "RUNNING":
+        if not awaiting_authorized_review(context):
             raise PhaseGateError("project must be running with an explicit review-pending phase")
-        if context.state.last_review is not None and context.state.last_review != review:
+        if (
+            context.state.last_review is not None
+            and context.state.last_review != review
+            and not (isinstance(context, ReviewContext) and context.recovery_approval_id)
+        ):
             raise PhaseGateError("persisted review disagrees with supplied review")
         phase = next(p for p in context.project.phases if p.id == context.task.phase_id)
         ids = [c.criterion_id for c in review.criteria]

@@ -20,6 +20,7 @@ from aipc.evidence.models import (
     EvidenceBundle,
     EvidenceContext,
     EvidenceItem,
+    NativeDockerEvidence,
     TestEvidence,
 )
 from aipc.evidence.paths import authorized_root, exclusive_directory, relative_path
@@ -44,7 +45,14 @@ class EvidenceCollector:
         self.parser = parser if parser is not None else PytestResultParser()
 
     def collect(
-        self, task: TaskRequest, agent_result: AgentResult, workspace: Path, destination: Path
+        self,
+        task: TaskRequest,
+        agent_result: AgentResult,
+        workspace: Path,
+        destination: Path,
+        *,
+        native_docker: NativeDockerEvidence | None = None,
+        trusted_test_log: bytes | None = None,
     ) -> EvidenceBundle:
         if not isinstance(task, TaskRequest) or not isinstance(agent_result, AgentResult):
             raise EvidenceValidationError("expected canonical typed task and agent result")
@@ -73,7 +81,9 @@ class EvidenceCollector:
         except OSError as exc:
             raise EvidenceError("cannot reserve evidence attempt directory") from exc
         try:
-            return self._collect(task, result, workspace, target, context)
+            return self._collect(
+                task, result, workspace, target, context, native_docker, trusted_test_log
+            )
         except (OSError, StateError, ValidationError) as exc:
             raise EvidenceError(
                 "evidence bundle could not be finalized; preserve partial directory"
@@ -86,6 +96,8 @@ class EvidenceCollector:
         workspace: Path,
         target: Path,
         context: EvidenceContext,
+        native_docker: NativeDockerEvidence | None,
+        trusted_test_log: bytes | None,
     ) -> EvidenceBundle:
         index = ArtifactIndex(workspace, target, self.max_bytes)
         items: list[EvidenceItem] = []
@@ -148,6 +160,16 @@ class EvidenceCollector:
         generated("task.json", "task", task.model_dump(mode="json"))
         generated("normalized_agent_result.json", "agent_result", result.model_dump(mode="json"))
         snapshot = observe_git(workspace, context.last_stable_checkpoint, self.max_bytes)
+        if native_docker is not None:
+            proof = NativeDockerEvidence.model_validate(native_docker)
+            if (
+                proof.candidate_sha != snapshot.evidence.head
+                or proof.baseline_sha != snapshot.evidence.baseline
+            ):
+                raise EvidenceValidationError(
+                    "Docker provenance differs from collected Git evidence"
+                )
+            generated("native-docker.json", "native_docker", proof.model_dump(mode="json"))
         for name, kind, data in (
             ("git-status.txt", "git_status", snapshot.status),
             ("git.diff", "git_diff", snapshot.diff),
@@ -174,7 +196,26 @@ class EvidenceCollector:
             errors.append("Git evidence collection failed")
         if result.evidence.git_diff_path is not None:
             copy("worker_diff", "worker_diff", result.evidence.git_diff_path)
-        test_log = copy("test_log", "test_log", result.evidence.test_log_path, preferred="test.log")
+        if trusted_test_log is None:
+            test_log = copy(
+                "test_log", "test_log", result.evidence.test_log_path, preferred="test.log"
+            )
+        else:
+            if native_docker is None or len(trusted_test_log) > self.max_bytes:
+                raise EvidenceValidationError(
+                    "Controller test log requires bounded native provenance"
+                )
+            (target / "test.log").write_bytes(trusted_test_log)
+            test_log = index.index("test.log", "test_log", "controller")
+            items.append(
+                EvidenceItem(
+                    evidence_id="test_log",
+                    kind="test_log",
+                    status="collected",
+                    path=test_log,
+                    source="controller",
+                )
+            )
         terminal_log = copy(
             "terminal_log",
             "terminal_log",

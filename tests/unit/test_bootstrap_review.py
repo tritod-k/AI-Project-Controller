@@ -632,3 +632,41 @@ def test_ordinary_worker_cannot_modify_protected_queue(bootstrap_case):
         finding.rule_id == "PROTECTED_HARNESS_MODIFIED" and finding.file_path == _TASK_QUEUE
         for finding in evaluation.findings
     )
+
+
+def test_release_contributions_require_contiguous_attributed_ranges(bootstrap_case):
+    from aipc.review.models import ReleaseContribution
+
+    author = bootstrap_case.context.bootstrap
+    first = ReleaseContribution(
+        parent_sha=author.baseline_sha,
+        tip_sha="a" * 40,
+        kind="historical_aggregate",
+        author_id="historical-supervisor",
+        author_provider="openai",
+        author_session_id="historical-session",
+        changed_paths=author.allowed_paths,
+        attribution_sha256="b" * 64,
+    )
+    second = ReleaseContribution(
+        parent_sha=first.tip_sha,
+        tip_sha=author.candidate_sha,
+        kind="supervisor_maintenance",
+        author_id=author.author_id,
+        author_provider=author.author_provider,
+        author_session_id=author.author_session_id,
+        changed_paths=author.allowed_paths,
+        attribution_sha256="c" * 64,
+    )
+    data = author.model_dump(mode="json")
+    assert "contributions" not in data
+    assert "contribution_manifest_version" not in data
+    versioned = {**data, "contribution_manifest_version": "1.0"}
+    assert (
+        type(author).model_validate({**versioned, "contributions": (first, second)}).contributions
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        type(author).model_validate({**versioned, "contributions": (second, first)})
+    with pytest.raises(ValueError, match="current authorship"):
+        forged = second.model_copy(update={"author_session_id": "unattributed"})
+        type(author).model_validate({**versioned, "contributions": (first, forged)})
