@@ -126,25 +126,52 @@ def normalize(context, request, raw):
             ):
                 raise ValueError("contradictory criterion fix")
             objective = next((r for r in context.rules if r.criterion_id == definition.id), None)
+            required_refs = next(
+                (
+                    set(r.evidence_ids)
+                    for r in request.config.semantic_requirements
+                    if r.criterion_id == definition.id
+                ),
+                set(),
+            )
             if objective:
                 criterion = evaluate_criterion(context, definition, evidence)
-                # The proposal may identify defects beyond an existence/test rule.
-                if criterion.status == "PASS" and assessment.status != "PASS":
-                    criterion = CriterionResult(
-                        criterion_id=definition.id,
-                        status=assessment.status,
-                        evidence=assessment.evidence_ids,
-                        notes=redact(assessment.reason),
-                    )
+                # The proposal may identify defects beyond an existence/test rule,
+                # and an independent PASS must still explicitly cite retained evidence.
+                if criterion.status == "PASS":
+                    if assessment.status != "PASS":
+                        criterion = CriterionResult(
+                            criterion_id=definition.id,
+                            status=assessment.status,
+                            evidence=assessment.evidence_ids,
+                            notes=redact(assessment.reason),
+                        )
+                    else:
+                        obj_required = set(required_refs)
+                        if objective.kind == "artifact" and objective.target:
+                            obj_required.add(objective.target)
+                        elif objective.kind == "native_docker":
+                            obj_required.add("native_docker")
+                        cited = set(assessment.evidence_ids)
+                        has_citations = bool(cited) and obj_required <= cited
+                        if not has_citations:
+                            criterion = CriterionResult(
+                                criterion_id=definition.id,
+                                status="UNVERIFIED",
+                                evidence=assessment.evidence_ids,
+                                notes=(
+                                    "Semantic PASS lacks required retained evidence citations; "
+                                    "reviewer must cite verified evidence explicitly."
+                                ),
+                            )
+                        else:
+                            criterion = CriterionResult(
+                                criterion_id=definition.id,
+                                status="PASS",
+                                evidence=assessment.evidence_ids,
+                                notes=redact(assessment.reason),
+                            )
             else:
-                required_refs = next(
-                    (
-                        set(r.evidence_ids)
-                        for r in request.config.semantic_requirements
-                        if r.criterion_id == definition.id
-                    ),
-                    set(),
-                )
                 usable = (
                     bool(assessment.evidence_ids)
                     and set(assessment.evidence_ids) <= complete

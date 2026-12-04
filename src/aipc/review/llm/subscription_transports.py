@@ -203,6 +203,7 @@ class CodexSubscriptionReviewerTransport:
         self.last_session_id: str | None = None
         self.last_independence_level: str | None = None
         self.last_sanitized_env_verified: bool = False
+        self._launch_observer: Callable[[], None] | None = None
 
     async def review(self, request: LLMReviewRequest) -> LLMReviewRawResult:
         independence_level = _validate_request_and_sha(request, self.subscription_config)
@@ -231,8 +232,14 @@ class CodexSubscriptionReviewerTransport:
 
         try:
             if self._runner is not None:
+                if self._launch_observer is not None and not getattr(
+                    self._runner, "_handles_launch_observer", False
+                ):
+                    self._launch_observer()
                 raw_out = await self._runner(request, sanitized_env, session_id)
             else:
+                if self._launch_observer is not None:
+                    self._launch_observer()
                 raw_out = await self._run_live_codex_sdk(
                     request=request,
                     workspace=workspace or Path.cwd().resolve(),
@@ -414,6 +421,7 @@ class AntigravitySubscriptionReviewerTransport:
         self.last_session_id: str | None = None
         self.last_independence_level: str | None = None
         self.last_sanitized_env_verified: bool = False
+        self._launch_observer: Callable[[], None] | None = None
 
     async def review(self, request: LLMReviewRequest) -> LLMReviewRawResult:
         independence_level = _validate_request_and_sha(request, self.subscription_config)

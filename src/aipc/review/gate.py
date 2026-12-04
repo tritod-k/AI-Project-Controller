@@ -100,6 +100,16 @@ class PhaseGate:
                     raise PhaseGateError(
                         "independent native bootstrap review is missing or inconsistent"
                     ) from exc
+                for criterion in review.criteria:
+                    if (
+                        criterion.status == "PASS"
+                        and f"criterion-{criterion.criterion_id}" in evidence_bytes
+                        and f"criterion-{criterion.criterion_id}" not in set(criterion.evidence)
+                    ):
+                        raise PhaseGateError(
+                            "bootstrap criterion PASS must explicitly cite its indexed "
+                            "criterion evidence"
+                        )
             worker_failed = isinstance(context, ReviewContext) and (
                 context.agent_result.status != "COMPLETED"
                 or context.agent_result.errors

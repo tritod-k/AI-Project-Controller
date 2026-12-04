@@ -418,12 +418,17 @@ def _verify_criterion_evidence(context: BootstrapReviewContext, evidence: dict[s
     from aipc.review.trusted_acceptance_harness import (
         CriterionExecutionReceipt,
         TrustedHarnessManifest,
+        _observe_candidate_tree,
+        verify_authenticated_criterion_execution,
     )
 
     try:
         manifest = TrustedHarnessManifest.model_validate_json(evidence["criterion-manifest"])
         if manifest.project_id != context.task.project_id or not manifest.required_criterion_ids:
             raise ValueError("missing criterion authority")
+        workspace = authorized_root(Path(context.task.workspace))
+        _, tree = _observe_candidate_tree(workspace, context.bootstrap.candidate_sha)
+        observed_tree = hashlib.sha256(tree).hexdigest()
         seen = set()
         expected_sources = {
             f"criterion-source-{manifest.pinned_file_sha256[name]}"
@@ -444,28 +449,28 @@ def _verify_criterion_evidence(context: BootstrapReviewContext, evidence: dict[s
                 if raw.pop("status") != "PASS":
                     raise ValueError("criterion status differs")
                 receipt = CriterionExecutionReceipt.model_validate(raw)
-                test_file = receipt.test_node_id.split("::", 1)[0]
-                if (
-                    test_file in manifest.controller_tests
-                    and receipt.test_file_sha256 != manifest.pinned_file_sha256[test_file]
-                ):
-                    raise ValueError("Controller criterion receipt pins different test bytes")
                 log_id = f"criterion-execution-{receipt.log_sha256}"
                 log = evidence[log_id]
                 if (
-                    receipt.criterion_id != criterion
-                    or receipt.manifest_digest != manifest.manifest_digest
-                    or receipt.candidate_sha != context.bootstrap.candidate_sha
-                    or (receipt.task_id, receipt.phase_id, receipt.attempt)
-                    != (context.task.task_id, context.task.phase_id, context.task.attempt)
-                    or not receipt.source_tree_sha256
-                    or not receipt.test_file_sha256
-                    or not receipt.passed
-                    or receipt.exit_code != 0
-                    or not criterion_log_matches(log, receipt.log_sha256)
+                    not criterion_log_matches(log, receipt.log_sha256)
                     or receipt.test_node_id in observed
                 ):
-                    raise ValueError("criterion identity, log or source binding differs")
+                    raise ValueError("criterion log digest or duplicate node mismatch")
+                verify_authenticated_criterion_execution(
+                    manifest=manifest,
+                    workspace_root=workspace,
+                    candidate_sha=context.bootstrap.candidate_sha,
+                    criterion_id=criterion,
+                    task_id=context.task.task_id,
+                    phase_id=context.task.phase_id,
+                    attempt=context.task.attempt,
+                    expected_node=receipt.test_node_id,
+                    expected_receipt=receipt,
+                    expected_log=log,
+                    is_bootstrap=True,
+                    require_source_bound_receipts=True,
+                    observed_source_tree_sha256=observed_tree,
+                )
                 observed.add(receipt.test_node_id)
                 seen.add(log_id)
             if observed != expected:

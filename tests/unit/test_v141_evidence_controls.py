@@ -132,10 +132,15 @@ def test_signed_review_call_limit_rejects_wrong_binding_without_retry(b02_ctx, t
     assert len(calls) == 1
     assert gate.invocation_counts == {
         "gate_evaluations": 1,
+        "logical_review_requests": 1,
         "durable_call_intents": 1,
+        "transport_preparations": 1,
+        "confirmed_process_launches": 1,
         "transport_invocations": 1,
         "received_provider_responses": 1,
         "completed_provider_responses": 1,
+        "pre_launch_failures": 0,
+        "ambiguous_or_interrupted_outcomes": 0,
         "unresolved_transport_invocations": 0,
     }
 
@@ -159,9 +164,14 @@ def test_rejected_reviewer_gate_records_no_transport_call(b02_ctx, tmp_path):
     assert decision.gate_outcome != "PASS"
     assert gate.invocation_counts == {
         "gate_evaluations": 1,
+        "logical_review_requests": 0,
         "durable_call_intents": 0,
+        "transport_preparations": 0,
+        "confirmed_process_launches": 0,
         "transport_invocations": 0,
         "received_provider_responses": 0,
         "completed_provider_responses": 0,
+        "pre_launch_failures": 0,
+        "ambiguous_or_interrupted_outcomes": 0,
         "unresolved_transport_invocations": 0,
     }

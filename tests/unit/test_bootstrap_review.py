@@ -51,7 +51,6 @@ from aipc.review.subscription_reviewer_gate import (
 )
 from aipc.review.trusted_acceptance_harness import (
     _DEFAULT_PROTECTED_HARNESS_GLOBS,
-    CriterionExecutionReceipt,
     SelfDevelopmentDogfoodingCoordinator,
     TrustedAcceptanceHarnessValidator,
     build_trusted_harness_manifest,
@@ -241,40 +240,18 @@ def bootstrap_case(tmp_path, review_case, request):
     )
     if mode == "wrong-pin":
         protected_file.write_bytes(b"baseline = False\n")
-    if mode is True or mode == "pinned" or controller:
-        criterion_receipts = TrustedAcceptanceHarnessValidator().execute_and_record_criteria(
-            manifest=manifest,
-            workspace=workspace,
-            candidate_sha=candidate,
-            phase_id=task.phase_id,
-            task_id=task.task_id,
-            attempt=task.attempt,
-        )
-        execution_logs = {}
-        for path in private.glob("exec_*.json"):
-            record = json.loads(path.read_bytes())
-            execution_logs[record["receipt"]["log_sha256"]] = record["execution_log"].encode()
-    else:
-        dummy_log = b"synthetic isolated criterion transcript"
-        log_sha = hashlib.sha256(dummy_log).hexdigest()
-        execution_logs = {log_sha: dummy_log}
-        criterion_receipts = tuple(
-            CriterionExecutionReceipt(
-                criterion_id=criterion,
-                candidate_sha=candidate,
-                manifest_digest=manifest.manifest_digest,
-                test_node_id=nodes[0],
-                exit_code=0,
-                passed=True,
-                log_sha256=log_sha,
-                phase_id=task.phase_id,
-                task_id=task.task_id,
-                attempt=task.attempt,
-                source_tree_sha256="b" * 64,
-                test_file_sha256="c" * 64,
-            )
-            for criterion, nodes in manifest.criterion_test_nodes.items()
-        )
+    criterion_receipts = TrustedAcceptanceHarnessValidator().execute_and_record_criteria(
+        manifest=manifest,
+        workspace=workspace,
+        candidate_sha=candidate,
+        phase_id=task.phase_id,
+        task_id=task.task_id,
+        attempt=task.attempt,
+    )
+    execution_logs = {}
+    for path in private.glob("exec_*.json"):
+        record = json.loads(path.read_bytes())
+        execution_logs[record["receipt"]["log_sha256"]] = record["execution_log"].encode()
     context = build_bootstrap_evidence(
         context=preparation,
         verification_receipt_path=receipt_path,

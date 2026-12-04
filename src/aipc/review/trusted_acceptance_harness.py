@@ -29,6 +29,7 @@ from pydantic import (
     model_validator,
 )
 
+from aipc.acceptance_checks import criterion_transcript_corroborates_pass
 from aipc.controller.milestone_authorization import (
     MilestoneAuthorizationTrustContext,
     _normalize_milestone_id,
@@ -1041,6 +1042,159 @@ class CriterionExecutionReceipt(CanonicalRecord):
         if (self.source_tree_sha256 is None) != (self.test_file_sha256 is None):
             raise ValueError("Source tree and test file digests must be supplied together")
         return self
+
+
+def verify_authenticated_criterion_execution(
+    *,
+    manifest: TrustedHarnessManifest,
+    workspace_root: Path,
+    candidate_sha: str,
+    criterion_id: str,
+    task_id: str,
+    phase_id: str,
+    attempt: int,
+    expected_node: str,
+    expected_receipt: CriterionExecutionReceipt | None = None,
+    expected_log: bytes | None = None,
+    keyring: TrustedExecutionKeyring | None = None,
+    declared_changed_files: frozenset[str] = frozenset(),
+    is_bootstrap: bool = False,
+    require_source_bound_receipts: bool = True,
+    observed_source_tree_sha256: str | None = None,
+) -> tuple[CriterionExecutionReceipt, str]:
+    """Authoritative shared verifier for Controller-authenticated criterion execution records."""
+    if manifest.manifest_digest is None or manifest.trusted_manifest_path is None:
+        raise ValueError("criterion manifest is missing trusted digest or path")
+    exp_node = _normalize_test_node_id(expected_node)
+    exec_record_path = Path(manifest.trusted_manifest_path).resolve().parent / (
+        _retained_exec_record_filename(
+            criterion_id,
+            candidate_sha,
+            phase_id=phase_id,
+            task_id=task_id,
+            attempt=attempt,
+            test_node_id=exp_node,
+        )
+    )
+    if exec_record_path.is_symlink() or not exec_record_path.is_file():
+        raise ValueError("retained authenticated criterion execution record is missing")
+    try:
+        retained = json.loads(exec_record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("retained criterion execution record is unreadable") from exc
+    if not isinstance(retained, dict):
+        raise ValueError("retained criterion execution record must be a JSON object")
+    retained_receipt = retained.get("receipt")
+    retained_log = retained.get("execution_log")
+    retained_key_id = retained.get("key_id")
+    controller_mac = retained.get("controller_mac")
+    if (
+        not isinstance(retained_receipt, dict)
+        or not isinstance(retained_log, str)
+        or not isinstance(retained_key_id, str)
+        or not retained_key_id.strip()
+        or not isinstance(controller_mac, str)
+        or not controller_mac.strip()
+    ):
+        raise ValueError("retained criterion execution record is missing authentication fields")
+    retained_rec = CriterionExecutionReceipt.model_validate(retained_receipt)
+    active_keyring = keyring or TrustedExecutionKeyring.load_existing(
+        _default_keyring_path(manifest)
+    )
+    if active_keyring is None or not active_keyring.verify(
+        manifest,
+        retained_rec,
+        key_id=retained_key_id,
+        controller_mac=controller_mac,
+    ):
+        raise ValueError("criterion execution receipt Controller HMAC authentication failed")
+    retained_log_bytes = retained_log.encode("utf-8")
+    retained_log_sha = hashlib.sha256(retained_log_bytes).hexdigest()
+    if retained_rec.log_sha256 is None or not hmac.compare_digest(
+        retained_log_sha, retained_rec.log_sha256
+    ):
+        raise ValueError("criterion execution log digest mismatch")
+    if expected_log is not None and expected_log != retained_log_bytes:
+        raise ValueError("indexed criterion execution log differs from retained record")
+    if (
+        retained_rec.criterion_id != criterion_id
+        or retained_rec.candidate_sha != candidate_sha
+        or retained_rec.manifest_digest != manifest.manifest_digest
+        or retained_rec.passed is not True
+        or retained_rec.exit_code != 0
+        or retained_rec.phase_id is None
+        or not retained_rec.phase_id.strip()
+        or retained_rec.phase_id != phase_id
+        or retained_rec.task_id is None
+        or not retained_rec.task_id.strip()
+        or retained_rec.task_id != task_id
+        or retained_rec.attempt is None
+        or retained_rec.attempt != attempt
+        or _normalize_test_node_id(retained_rec.test_node_id) != exp_node
+    ):
+        raise ValueError("criterion execution receipt identity or outcome mismatch")
+    if expected_receipt is not None and expected_receipt != retained_rec:
+        raise ValueError("supplied criterion receipt differs from authenticated retained record")
+
+    parts = retained_rec.test_node_id.split("::")
+    if len(parts) < 2:
+        raise ValueError("criterion test_node_id must include test function")
+    func_name = parts[-1].split("[")[0]
+    norm_test_file = _normalize_rel_path(parts[0])
+    if (
+        not func_name.startswith("test_")
+        or Path(norm_test_file).is_absolute()
+        or not norm_test_file.startswith("tests/")
+        or not norm_test_file.endswith(".py")
+        or norm_test_file not in manifest.pinned_file_sha256
+        or not (
+            norm_test_file in manifest.controller_tests
+            or any(
+                fnmatch.fnmatchcase(norm_test_file, glob_pat)
+                for glob_pat in manifest.protected_harness_globs
+            )
+        )
+        or norm_test_file in declared_changed_files
+    ):
+        raise ValueError("criterion test file is unauthorized or modified")
+    if norm_test_file in manifest.controller_tests:
+        if not is_bootstrap:
+            raise ValueError("Controller test namespace requires bootstrap context")
+        source = _read_operator_test(manifest, workspace_root, norm_test_file).decode("utf-8")
+    else:
+        test_path = (workspace_root / norm_test_file).resolve()
+        if not test_path.is_relative_to(workspace_root) or not test_path.is_file():
+            raise ValueError("pinned criterion test file is missing")
+        if (
+            hashlib.sha256(test_path.read_bytes()).hexdigest()
+            != manifest.pinned_file_sha256[norm_test_file]
+        ):
+            raise ValueError("pinned criterion test file digest mismatch")
+        source = test_path.read_text(encoding="utf-8")
+    if not _test_function_exists_in_source(source, func_name):
+        raise ValueError("criterion test function missing from pinned source")
+    if (
+        len(TrustedAcceptanceHarnessValidator().inspect_python_test_source(norm_test_file, source))
+        != 0
+    ):
+        raise ValueError("criterion test source failed behavioral assertion audit")
+
+    if require_source_bound_receipts or retained_rec.source_tree_sha256 is not None:
+        observed_tree = observed_source_tree_sha256
+        if observed_tree is None:
+            _, tree = _observe_candidate_tree(workspace_root, candidate_sha)
+            observed_tree = hashlib.sha256(tree).hexdigest()
+        if (
+            retained_rec.source_tree_sha256 is None
+            or not hmac.compare_digest(retained_rec.source_tree_sha256, observed_tree)
+            or retained_rec.test_file_sha256 != manifest.pinned_file_sha256[norm_test_file]
+        ):
+            raise ValueError("criterion source tree or test file digest mismatch")
+
+    if not criterion_transcript_corroborates_pass(retained_log, exp_node):
+        raise ValueError("criterion execution transcript does not corroborate named test PASS")
+
+    return retained_rec, norm_test_file
 
 
 def _retained_exec_record_filename(
@@ -3929,86 +4083,26 @@ class TrustedAcceptanceHarnessValidator:
                     return None
                 results: list[tuple[CriterionExecutionReceipt, str]] = []
                 for exp_node in expected_nodes:
-                    exec_record_path = Path(
-                        manifest.trusted_manifest_path
-                    ).resolve().parent / _retained_exec_record_filename(
-                        cid,
-                        candidate_sha,
-                        phase_id=review_context.task.phase_id,
-                        task_id=task_id,
-                        attempt=review_context.task.attempt,
-                        test_node_id=exp_node,
-                    )
-                    if not exec_record_path.is_file():
-                        return None
                     try:
-                        retained = json.loads(exec_record_path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        return None
-                    if not isinstance(retained, dict):
-                        return None
-                    retained_receipt = retained.get("receipt")
-                    retained_log = retained.get("execution_log")
-                    retained_key_id = retained.get("key_id")
-                    controller_mac = retained.get("controller_mac")
-                    if (
-                        not isinstance(retained_receipt, dict)
-                        or not isinstance(retained_log, str)
-                        or not isinstance(retained_key_id, str)
-                        or not retained_key_id.strip()
-                        or not isinstance(controller_mac, str)
-                        or not controller_mac.strip()
-                    ):
-                        return None
-                    try:
-                        retained_rec = CriterionExecutionReceipt.model_validate(retained_receipt)
+                        retained_rec, norm_test_file = verify_authenticated_criterion_execution(
+                            manifest=manifest,
+                            workspace_root=workspace_root,
+                            candidate_sha=candidate_sha,
+                            criterion_id=cid,
+                            task_id=task_id,
+                            phase_id=review_context.task.phase_id,
+                            attempt=review_context.task.attempt,
+                            expected_node=exp_node,
+                            keyring=keyring,
+                            declared_changed_files=declared_changed_files,
+                            is_bootstrap=isinstance(review_context, BootstrapReviewContext),
+                            require_source_bound_receipts=require_source_bound_receipts,
+                            observed_source_tree_sha256=_observed_source_tree_sha256()
+                            if (require_source_bound_receipts)
+                            else None,
+                        )
                     except ValueError:
                         return None
-                    active_keyring = keyring or TrustedExecutionKeyring.load_existing(
-                        _default_keyring_path(manifest)
-                    )
-                    if active_keyring is None or not active_keyring.verify(
-                        manifest,
-                        retained_rec,
-                        key_id=retained_key_id,
-                        controller_mac=controller_mac,
-                    ):
-                        return None
-                    retained_log_sha = hashlib.sha256(retained_log.encode("utf-8")).hexdigest()
-                    if (
-                        retained_rec.log_sha256 is None
-                        or retained_log_sha != retained_rec.log_sha256
-                    ):
-                        return None
-                    if (
-                        retained_rec.criterion_id != cid
-                        or retained_rec.candidate_sha != candidate_sha
-                        or retained_rec.manifest_digest != manifest.manifest_digest
-                        or retained_rec.passed is not True
-                        or retained_rec.exit_code != 0
-                        or retained_rec.phase_id is None
-                        or not retained_rec.phase_id.strip()
-                        or retained_rec.phase_id != review_context.task.phase_id
-                        or retained_rec.task_id is None
-                        or not retained_rec.task_id.strip()
-                        or retained_rec.task_id != task_id
-                        or retained_rec.task_id != review_context.task.task_id
-                        or retained_rec.attempt is None
-                        or retained_rec.attempt != review_context.task.attempt
-                        or _normalize_test_node_id(retained_rec.test_node_id) != exp_node
-                    ):
-                        return None
-                    norm_test_file = _verify_test_node(retained_rec.test_node_id)
-                    if norm_test_file is None:
-                        return None
-                    if require_source_bound_receipts or retained_rec.source_tree_sha256 is not None:
-                        if (
-                            retained_rec.source_tree_sha256 is None
-                            or retained_rec.source_tree_sha256 != _observed_source_tree_sha256()
-                            or retained_rec.test_file_sha256
-                            != manifest.pinned_file_sha256[norm_test_file]
-                        ):
-                            return None
                     if cid_exec_receipts and not any(
                         rec == retained_rec for rec in cid_exec_receipts
                     ):

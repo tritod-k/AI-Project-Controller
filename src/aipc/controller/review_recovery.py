@@ -609,10 +609,35 @@ def _recovery_result(
         _write_settlement(settlement_path, settlement_key, settlement)
     else:
         raise ControllerError("persisted settlement differs from current native decision")
+    meta = decision.review_result.metadata if decision.review_result is not None else {}
+    durable_claims = int(claim is not None)
+    pre_launch_failures = int(bool(meta.get("pre_launch_failure")))
+    received_responses = int(bool(meta.get("response_id")))
+    completed_responses = int(
+        bool(meta.get("response_id")) and decision.gate_outcome in ("PASS", "REVISE")
+    )
+    if pre_launch_failures:
+        confirmed_launches = 0
+    elif (
+        bool(meta.get("launch_confirmed"))
+        or received_responses
+        or decision.gate_outcome in ("PASS", "REVISE")
+    ):
+        confirmed_launches = durable_claims
+    else:
+        confirmed_launches = durable_claims if meta.get("error_code") not in ("sdk_missing",) else 0
+    ambiguous_outcomes = max(0, confirmed_launches - received_responses)
     result = dict(
         approval_id=approval.approval_id,
         gate_outcome=decision.gate_outcome,
-        reviewer_invocations=int(claim is not None),
+        reviewer_invocations=confirmed_launches,
+        durable_call_claims=durable_claims,
+        confirmed_process_launches=confirmed_launches,
+        observed_transport_invocations=confirmed_launches,
+        received_provider_responses=received_responses,
+        completed_provider_responses=completed_responses,
+        pre_launch_failures=pre_launch_failures,
+        ambiguous_or_interrupted_outcomes=ambiguous_outcomes,
         worker_invocations=0,
         original_attempt=approval.attempt,
         original_verdict=prior.review_result.verdict,

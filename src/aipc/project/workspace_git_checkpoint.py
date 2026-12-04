@@ -16,7 +16,8 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Literal
 
-from aipc.domain.errors import StateError
+from aipc.acceptance_checks import all_phases_completed
+from aipc.domain.errors import AIPCError, StateError
 from aipc.domain.models import CanonicalRecord
 from aipc.hardening.env_isolation import build_sanitized_child_env
 from aipc.hardening.errors import ChildEnvironmentIsolationError, SecretExposureError
@@ -888,6 +889,60 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
         if not project_dir.is_dir():
             continue
         state_dir = project_dir / "runtime" / "state"
+        project_state_file = state_dir / "project_state.json"
+        if os.path.lexists(project_state_file):
+            try:
+                p_info = project_state_file.lstat()
+                if not stat.S_ISREG(p_info.st_mode) or stat.S_ISLNK(p_info.st_mode):
+                    raise StateError("project state must be a regular file")
+                p_data = load_json(project_state_file)
+                if not isinstance(p_data, dict):
+                    raise StateError("project state must be a JSON object")
+                p_status = str(p_data.get("status") or "").strip().upper()
+                p_active = p_data.get("current_phase")
+                p_completed = p_data.get("completed_phases")
+                completed_list = p_completed if isinstance(p_completed, list) else []
+                if (
+                    p_status == "RUNNING"
+                    and isinstance(p_active, str)
+                    and p_active in completed_list
+                ):
+                    violations.append(
+                        f"Pending phase transition reconciliation for {project_dir.name}: "
+                        f"current_phase '{p_active}' is already in completed_phases"
+                    )
+                project_yaml = project_dir / "PROJECT.yaml"
+                if os.path.lexists(project_yaml):
+                    y_info = project_yaml.lstat()
+                    if not stat.S_ISREG(y_info.st_mode) or stat.S_ISLNK(y_info.st_mode):
+                        raise StateError("PROJECT.yaml must be a regular file")
+                    from aipc.project.project_loader import load_project
+
+                    project_def = load_project(project_yaml)
+                    required_phases = [phase.id for phase in project_def.phases]
+                    if (
+                        p_status == "RUNNING"
+                        and p_active is None
+                        and all_phases_completed(completed_list, required_phases)
+                    ):
+                        violations.append(
+                            f"Pending terminal project completion reconciliation for "
+                            f"{project_dir.name}: all required phases completed while "
+                            "ProjectState remains RUNNING"
+                        )
+                    if (
+                        p_status == "COMPLETED"
+                        and required_phases
+                        and not all_phases_completed(completed_list, required_phases)
+                    ):
+                        violations.append(
+                            f"Inconsistent ProjectState for {project_dir.name}: "
+                            "status is COMPLETED before all required phases completed"
+                        )
+            except (OSError, AIPCError, ValueError) as exc:
+                violations.append(
+                    f"Cannot inspect ProjectState lifecycle for {project_dir.name}: {exc}"
+                )
         accounting_dirs.append((state_dir, project_dir.name, False))
         phase_root = state_dir / "phases"
         try:

@@ -31,15 +31,34 @@ def pending_phase_completion(state, phase, required, attempt, candidate_sha, res
 
 
 def reviewer_invocation_summary(counts):
+    launches = counts.get("confirmed_process_launches", counts["transport_invocations"])
+    unresolved = max(0, launches - counts["received_provider_responses"])
     return {
         **counts,
-        "unresolved_transport_invocations": (
-            counts["transport_invocations"] - counts["received_provider_responses"]
-        ),
+        "unresolved_transport_invocations": unresolved,
+        "ambiguous_or_interrupted_outcomes": unresolved,
     }
 
 
-_DOCKER_NODE = re.compile(r"^(\S+::.+?)\s+(PASSED|FAILED|SKIPPED)(?:\s|\[|$)", re.M)
+_DOCKER_NODE = re.compile(r"^(\S+::.+?)\s+(PASSED|FAILED|SKIPPED|ERROR)(?:\s|\[|$)", re.M)
+_PYTEST_BAD_SUMMARY = re.compile(r"\b[1-9]\d*\s+(?:failed|error|errors|skipped|xfailed)\b", re.I)
+
+
+def criterion_transcript_corroborates_pass(log_text: str, test_node_id: str) -> bool:
+    """Verify the retained pytest transcript explicitly records PASSED for the exact test node."""
+    if not log_text or not test_node_id:
+        return False
+    norm_expected = test_node_id.replace("\\", "/").strip()
+    if _PYTEST_BAD_SUMMARY.search(log_text):
+        return False
+    matched_expected = False
+    for raw_node, status in _DOCKER_NODE.findall(log_text):
+        norm_obs = raw_node.replace("\\", "/").strip()
+        if status != "PASSED":
+            return False
+        if norm_obs == norm_expected or norm_obs.startswith(norm_expected + "["):
+            matched_expected = True
+    return matched_expected
 
 
 def all_phases_completed(completed: Collection[str], required: Collection[str]) -> bool:

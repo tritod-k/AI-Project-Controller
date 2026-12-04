@@ -578,10 +578,15 @@ def _run_approved_plan(
     total_worker_invocations = 0
     reviewer_accounting = {
         "gate_evaluations": 0,
+        "logical_review_requests": 0,
         "durable_call_intents": 0,
+        "transport_preparations": 0,
+        "confirmed_process_launches": 0,
         "transport_invocations": 0,
         "received_provider_responses": 0,
         "completed_provider_responses": 0,
+        "pre_launch_failures": 0,
+        "ambiguous_or_interrupted_outcomes": 0,
         "unresolved_transport_invocations": 0,
     }
     required_fixes: list[str] = []

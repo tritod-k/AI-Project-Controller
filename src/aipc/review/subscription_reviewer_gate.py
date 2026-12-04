@@ -666,6 +666,7 @@ def _build_codex_cli_runner(
     additional_read_dirs: tuple[Path, ...] = (),
     codex_executable: Path | str | None = None,
     require_codex_session: bool = False,
+    on_launch: Callable[[], None] | None = None,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
     """Build a fresh ephemeral read-only `codex exec` CLI runner for subscription review."""
 
@@ -736,6 +737,8 @@ def _build_codex_cli_runner(
             argv.extend(["--output-schema", str(schema_path), "-"])
             assert_argv_no_credentials(argv)
 
+            if on_launch is not None:
+                on_launch()
             returncode, stdout_text, stderr_text = await subprocess_exec(
                 argv,
                 workspace,
@@ -765,6 +768,7 @@ def _build_codex_cli_runner(
             payload=payload_text or None,
         )
 
+    _run_codex_cli._handles_launch_observer = True  # type: ignore[attr-defined]
     return _run_codex_cli
 
 
@@ -888,7 +892,13 @@ def build_cli_subscription_reviewer_transport_factory(
     ) -> LLMReviewerTransport:
         family = _normalize_family(binding.provider_family)
         if family == "openai_codex":
-            return CodexSubscriptionReviewerTransport(
+            transport_ref: list[CodexSubscriptionReviewerTransport] = []
+
+            def _notify_launch() -> None:
+                if transport_ref and transport_ref[0]._launch_observer is not None:
+                    transport_ref[0]._launch_observer()
+
+            transport = CodexSubscriptionReviewerTransport(
                 reviewer_config,
                 runner=_build_codex_cli_runner(
                     reviewer_config,
@@ -896,8 +906,11 @@ def build_cli_subscription_reviewer_transport_factory(
                     additional_read_dirs=additional_read_dirs,
                     codex_executable=codex_executable,
                     require_codex_session=require_codex_session,
+                    on_launch=_notify_launch,
                 ),
             )
+            transport_ref.append(transport)
+            return transport
         if family == "google_antigravity":
             return AntigravitySubscriptionReviewerTransport(
                 reviewer_config,
@@ -919,7 +932,9 @@ def default_subscription_reviewer_transport_factory(
     reviewer_config: SubscriptionReviewerConfig,
 ) -> LLMReviewerTransport:
     """Build the default read-only subscription reviewer transport for a qualified binding."""
-    return build_cli_subscription_reviewer_transport_factory()(binding, reviewer_config)
+    return build_cli_subscription_reviewer_transport_factory(
+        require_codex_session=True,
+    )(binding, reviewer_config)
 
 
 class IndependentSubscriptionReviewerGate:
@@ -945,10 +960,14 @@ class IndependentSubscriptionReviewerGate:
         self._exclusive_receipt_creation = exclusive_receipt_creation
         self._invocation_counts = {
             "gate_evaluations": 0,
+            "logical_review_requests": 0,
             "durable_call_intents": 0,
+            "transport_preparations": 0,
+            "confirmed_process_launches": 0,
             "transport_invocations": 0,
             "received_provider_responses": 0,
             "completed_provider_responses": 0,
+            "pre_launch_failures": 0,
         }
 
     @property
@@ -1366,17 +1385,57 @@ class IndependentSubscriptionReviewerGate:
         if bootstrap is not None:
             claim_bootstrap_review(checked_ctx)
         semantic_review = sub_reviewer.review(checked_ctx)
-        if (
-            bootstrap is not None or getattr(checked_ctx, "recovery_approval_id", None)
-        ) and semantic_review.verdict in ("PASS", "REVISE"):
+        require_native_codex_session = (
+            bootstrap is not None
+            or getattr(checked_ctx, "recovery_approval_id", None) is not None
+            or (reviewer_family == "openai_codex" and bool(checked_ctx.required_review_evidence))
+        )
+        if require_native_codex_session and semantic_review.verdict in ("PASS", "REVISE"):
             actual_session = semantic_review.metadata.get("response_id")
+            excluded_lower = {
+                session.casefold()
+                for session in (
+                    *worker_sessions,
+                    *(additional_excluded_sessions or ()),
+                    effective_worker_session,
+                    effective_planner_session,
+                )
+                if session
+            }
+            is_synthetic = isinstance(actual_session, str) and (
+                actual_session.startswith("codex-rev-")
+                or actual_session.startswith("rev-sess-")
+                or actual_session == default_sess
+            )
             if (
                 not isinstance(actual_session, str)
-                or not actual_session
-                or actual_session.casefold()
-                in {session.casefold() for session in worker_sessions if session}
+                or not actual_session.strip()
+                or is_synthetic
+                or actual_session.casefold() in excluded_lower
             ):
-                raise ValueError("native Codex reviewer session is unverified or shared")
+                if bootstrap is not None or getattr(checked_ctx, "recovery_approval_id", None):
+                    raise ValueError("native Codex reviewer session is unverified or shared")
+                return self._fail_closed(
+                    context=checked_ctx,
+                    candidate_sha=candidate_sha,
+                    worker_id=worker_id,
+                    worker_family=effective_worker_family,
+                    worker_session=effective_worker_session,
+                    planner_family=effective_planner_family,
+                    planner_session=effective_planner_session,
+                    binding=binding,
+                    reviewer_session_id=reviewer_session_id,
+                    before_hash=before_hash,
+                    after_hash=before_hash,
+                    read_only_sandbox=True,
+                    inherited_chat_history=False,
+                    gate_outcome="BLOCKED",
+                    rejection_code="SHARED_SESSION_REJECTED",
+                    reason=(
+                        "External Codex review requires a verified provider-observed "
+                        "session identity distinct from worker, planner, and excluded sessions."
+                    ),
+                )
             reviewer_session_id = actual_session
 
         after_snap = snapshot_candidate_workspace(c_root)

@@ -56,7 +56,7 @@ class IndependentLLMReviewer:
 
     def _count(self, event: str) -> None:
         if self.invocation_counts is not None:
-            self.invocation_counts[event] += 1
+            self.invocation_counts[event] = self.invocation_counts.get(event, 0) + 1
 
     def review(self, context) -> ReviewResult:
         # A dedicated loop/thread also works inside the existing async Controller.
@@ -69,6 +69,7 @@ class IndependentLLMReviewer:
             ).result()
 
     async def review_async(self, context) -> ReviewResult:
+        self._count("logical_review_requests")
         caller_context = context
         context, _ = checked_context(context)
         request = build_request(context, self.config)
@@ -105,11 +106,26 @@ class IndependentLLMReviewer:
                             from aipc.controller.review_recovery import claim_authenticated_review
 
                             claim_authenticated_review(context, request.request_id)
+                        self._count("transport_preparations")
+                        launch_observed = [False]
+                        has_hook = hasattr(self.transport, "_launch_observer")
+                        if has_hook:
+
+                            def _mark_launched(flag: list[bool] = launch_observed) -> None:
+                                if not flag[0]:
+                                    flag[0] = True
+                                    self._count("confirmed_process_launches")
+                                    self._count("transport_invocations")
+
+                            self.transport._launch_observer = _mark_launched
                         try:
-                            self._count("transport_invocations")
                             raw = await asyncio.wait_for(
                                 self.transport.review(request), timeout=self.config.timeout_seconds
                             )
+                            if not has_hook and not launch_observed[0]:
+                                launch_observed[0] = True
+                                self._count("confirmed_process_launches")
+                                self._count("transport_invocations")
                         except (LLMReviewError, TimeoutError) as exc:
                             code = (
                                 exc.code
@@ -118,9 +134,30 @@ class IndependentLLMReviewer:
                                 if isinstance(exc, TimeoutError)
                                 else "service"
                             )
+                            pre_launch = (
+                                not launch_observed[0] if has_hook else code in ("sdk_missing",)
+                            )
+                            if pre_launch:
+                                self._count("pre_launch_failures")
+                            elif not launch_observed[0]:
+                                launch_observed[0] = True
+                                self._count("confirmed_process_launches")
+                                self._count("transport_invocations")
                             result = infrastructure_result(context, request, code)
+                            result = result.model_copy(
+                                update=dict(
+                                    metadata=result.metadata
+                                    | dict(
+                                        launch_confirmed=not pre_launch,
+                                        pre_launch_failure=pre_launch,
+                                    )
+                                )
+                            )
                             self.store.complete(request, result)
                             return result
+                        finally:
+                            if has_hook:
+                                self.transport._launch_observer = None
                         self._count("received_provider_responses")
                         raw = LLMReviewRawResult.model_validate(raw)
                         if raw.status == "completed":

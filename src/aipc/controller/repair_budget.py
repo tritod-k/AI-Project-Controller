@@ -1082,6 +1082,52 @@ class DurableRepairBudgetLedger:
             self._verify_policy_binding(state, loaded_policy)
         return state
 
+    def _load_for_mutation(
+        self,
+        *,
+        loaded_policy: LoadedReviewGovernancePolicy | None,
+        trust_context: PolicyTrustContext | None,
+    ) -> tuple[
+        RepairBudgetLedgerState, LoadedReviewGovernancePolicy | None, VerifiedMilestoneGrant | None
+    ]:
+        """Load ledger for mutations; fail closed on unauthenticated external ledgers."""
+        from aipc.controller.task_queue import is_external_project_milestone
+
+        state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+        if is_external_project_milestone(state.milestone_id):
+            grant = self._external_grant(state.milestone_id, trust_context)
+            assert grant is not None and trust_context is not None
+            effective_policy = load_policy_trust_context(trust_context)
+            if loaded_policy is not None and loaded_policy != effective_policy:
+                raise RepairBudgetError("External Ledger policy trust mismatch")
+            self._verify_policy_binding(state, effective_policy)
+            return state, effective_policy, grant
+        return state, loaded_policy, None
+
+    def _verify_external_reservation_binding(
+        self,
+        state: RepairBudgetLedgerState,
+        res: BudgetReservationRecord,
+        effective_policy: LoadedReviewGovernancePolicy | None,
+        grant: VerifiedMilestoneGrant | None,
+    ) -> None:
+        """Bind external Ledger reservation mutations to the verified grant and policy."""
+        if grant is None:
+            return
+        assert effective_policy is not None and grant.external_plan is not None
+        if (
+            _normalize_milestone(res.milestone_id) != _normalize_milestone(state.milestone_id)
+            or _normalize_milestone(res.milestone_id) != _normalize_milestone(grant.milestone_id)
+            or res.task_id != grant.external_plan.task_id
+            or res.root_task != grant.external_plan.task_id
+            or res.approval_id != effective_policy.approval_id
+            or not hmac.compare_digest(res.policy_sha256, effective_policy.policy_sha256)
+        ):
+            raise RepairBudgetError(
+                f"External Ledger reservation '{res.reservation_id}' "
+                "fails authenticated grant/policy binding"
+            )
+
     def _verify_policy_binding(
         self,
         state: RepairBudgetLedgerState,
@@ -2135,12 +2181,15 @@ class DurableRepairBudgetLedger:
             else None
         )
         with _acquire_ledger_lock(self._path):
-            state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            state, effective_policy, grant = self._load_for_mutation(
+                loaded_policy=loaded_policy, trust_context=trust_context
+            )
             res = state.reservations.get(clean_res_id)
             if res is None:
                 raise RepairBudgetError(
                     f"Unknown or missing worker invocation reservation '{clean_res_id}'"
                 )
+            self._verify_external_reservation_binding(state, res, effective_policy, grant)
             if (
                 clean_claim_id is not None
                 and res.dispatch_claim_id is not None
@@ -2206,12 +2255,15 @@ class DurableRepairBudgetLedger:
             else None
         )
         with _acquire_ledger_lock(self._path):
-            state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            state, effective_policy, grant = self._load_for_mutation(
+                loaded_policy=loaded_policy, trust_context=trust_context
+            )
             res = state.reservations.get(clean_res_id)
             if res is None:
                 raise RepairBudgetError(
                     f"Unknown or missing worker invocation reservation '{clean_res_id}'"
                 )
+            self._verify_external_reservation_binding(state, res, effective_policy, grant)
             if (
                 clean_claim_id is not None
                 and res.dispatch_claim_id is not None
@@ -3124,7 +3176,9 @@ class DurableRepairBudgetLedger:
         clean_provider = provider.strip()
 
         with _acquire_ledger_lock(self._path):
-            state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            state, effective_policy, grant = self._load_for_mutation(
+                loaded_policy=loaded_policy, trust_context=trust_context
+            )
             res: BudgetReservationRecord | None = None
             selected_key: str | None = None
             if clean_res_id is not None and clean_op is not None:
@@ -3162,6 +3216,7 @@ class DurableRepairBudgetLedger:
                 raise RepairBudgetError(
                     "Unknown or missing budget reservation for finalize_attempt_budget"
                 )
+            self._verify_external_reservation_binding(state, res, effective_policy, grant)
             if selected_key != res.reservation_id or (
                 clean_res_id is not None and clean_res_id != selected_key
             ):
@@ -3235,7 +3290,9 @@ class DurableRepairBudgetLedger:
             raise RepairBudgetError("release_attempt_budget requires a non-blank reason")
 
         with _acquire_ledger_lock(self._path):
-            state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
+            state, effective_policy, grant = self._load_for_mutation(
+                loaded_policy=loaded_policy, trust_context=trust_context
+            )
             res: BudgetReservationRecord | None = None
             selected_key: str | None = None
             if clean_res_id is not None and clean_op is not None:
@@ -3273,6 +3330,7 @@ class DurableRepairBudgetLedger:
                 raise RepairBudgetError(
                     "Unknown or missing budget reservation for release_attempt_budget"
                 )
+            self._verify_external_reservation_binding(state, res, effective_policy, grant)
             if selected_key != res.reservation_id or (
                 clean_res_id is not None and clean_res_id != selected_key
             ):

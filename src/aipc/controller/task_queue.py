@@ -1660,6 +1660,14 @@ class PersistentTaskQueue:
                         ledger.release_attempt_budget(  # type: ignore[attr-defined]
                             reservation_id=res_id,
                             reason="atomic_dispatch_aborted_before_running",
+                            **(
+                                {
+                                    "loaded_policy": loaded_policy,
+                                    "trust_context": self._policy_trust_context,
+                                }
+                                if self._policy_trust_context is not None
+                                else {}
+                            ),
                         )
                 raise
             return reservation, dispatched
@@ -2607,6 +2615,11 @@ class PersistentTaskQueue:
                 attempt_id=attempt.attempt_id,
                 worker_id=attempt.worker_id,
                 provider=attempt.provider,
+                **(
+                    {"trust_context": self._policy_trust_context}
+                    if self._policy_trust_context is not None
+                    else {}
+                ),
             )
             finished = attempt.model_copy(
                 update=dict(
@@ -3547,6 +3560,11 @@ def reconcile_queue_and_budget_consistency(
                         ledger.release_attempt_budget(  # type: ignore[attr-defined]
                             reservation_id=res_id,
                             reason="orphan_reserved_task_not_in_progress",
+                            **(
+                                {"trust_context": queue._policy_trust_context}
+                                if getattr(queue, "_policy_trust_context", None) is not None
+                                else {}
+                            ),
                         )
                         released_ids.append(res_id)
                         reasons.append(
