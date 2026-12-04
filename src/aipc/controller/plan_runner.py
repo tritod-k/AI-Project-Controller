@@ -217,9 +217,7 @@ def _transition_project_terminal(
     current = state_mgr.load(project_def)
     if outcome == "PASS":
         if current.current_phase is not None:
-            return state_mgr.complete_phase(
-                project_def, complete_project_when_final=True
-            ).status.value
+            current = state_mgr.complete_phase(project_def)
         if current.status == ProjectStatus.RUNNING and set(current.completed_phases) == {
             phase.id for phase in project_def.phases
         }:
@@ -406,7 +404,14 @@ def _run_approved_plan(
             attempt = queued_task.attempts[-1]
             if (
                 state.status == ProjectStatus.RUNNING
-                and state.current_phase == phase_id
+                and (
+                    state.current_phase == phase_id
+                    or (
+                        state.current_phase is None
+                        and phase_id in state.completed_phases
+                        and set(state.completed_phases) == {item.id for item in project_def.phases}
+                    )
+                )
                 and attempt.gate_verdict == attempt.review_verdict == "PASS"
                 and attempt.candidate_sha == initial_base_sha
                 and attempt.review_id
