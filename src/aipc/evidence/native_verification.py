@@ -9,6 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from aipc.acceptance_checks import scoped_docker_outcomes
 from aipc.evidence.models import (
     ContainerSnapshotVerificationReceipt,
     DockerCriterion,
@@ -16,7 +17,6 @@ from aipc.evidence.models import (
     portable,
 )
 
-_DOCKER_NODE = re.compile(r"^(\S+::.+?)\s+(PASSED|FAILED|SKIPPED)(?:\s|\[|$)", re.M)
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -78,51 +78,10 @@ def git_blob_inventory(root: Path, commit: str) -> dict[str, str]:
     return {path: hashes[object_id] for path, object_id in tree.items()}
 
 
-def _aggregate_passed_nodes(receipt: ContainerSnapshotVerificationReceipt) -> tuple[str, ...]:
-    summary = receipt.tests_summary
-    outcomes = _DOCKER_NODE.findall(receipt.log_text)
-    nodes = tuple(node for node, _ in outcomes)
-    if (
-        not summary
-        or summary.failed
-        or summary.skipped
-        or summary.passed != len(nodes)
-        or summary.total != len(nodes)
-        or len(set(nodes)) != len(nodes)
-        or any(status != "PASSED" for _, status in outcomes)
-    ):
-        raise ValueError("required named outcomes do not match signed test scope and counts")
-    return nodes
-
-
-def _scoped_passed_nodes(nodes: tuple[str, ...], policy: DockerCriterion) -> tuple[str, ...]:
-    expected = set(policy.expected_nodes)
-    paths = set(policy.test_paths)
-    scoped = tuple(
-        node
-        for node in nodes
-        if node.split("::", 1)[0] in paths and (not expected or node in expected)
-    )
-    if (
-        len(scoped) < policy.minimum_passed
-        or {node.split("::", 1)[0] for node in scoped} != paths
-        or (expected and set(scoped) != expected)
-    ):
-        raise ValueError("required named outcomes do not match signed test scope and counts")
-    return scoped
-
-
 def _verified_criterion_outcomes(
     receipt: ContainerSnapshotVerificationReceipt, requirements: tuple[DockerCriterion, ...]
 ) -> dict[str, tuple[str, ...]]:
-    nodes = _aggregate_passed_nodes(receipt)
-    outcomes = {policy.criterion_id: _scoped_passed_nodes(nodes, policy) for policy in requirements}
-    # A shared test can support several criteria. Its execution counts only once.
-    if len(outcomes) != len(requirements) or set(nodes) != {
-        node for scoped in outcomes.values() for node in scoped
-    }:
-        raise ValueError("required named outcomes do not match signed test scope and counts")
-    return outcomes
+    return scoped_docker_outcomes(receipt.tests_summary, receipt.log_text, requirements)
 
 
 def verify_test_outcomes(

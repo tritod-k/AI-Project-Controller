@@ -953,11 +953,9 @@ class IndependentSubscriptionReviewerGate:
 
     @property
     def invocation_counts(self) -> dict[str, int]:
-        counts = self._invocation_counts.copy()
-        counts["unresolved_transport_invocations"] = (
-            counts["transport_invocations"] - counts["received_provider_responses"]
-        )
-        return counts
+        from aipc.acceptance_checks import reviewer_invocation_summary
+
+        return reviewer_invocation_summary(self._invocation_counts)
 
     def evaluate(
         self,

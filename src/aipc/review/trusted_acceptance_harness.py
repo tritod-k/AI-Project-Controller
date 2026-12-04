@@ -19,7 +19,15 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, Self
 from uuid import uuid4
 
-from pydantic import Field, StrictBool, StrictInt, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from aipc.controller.milestone_authorization import (
     MilestoneAuthorizationTrustContext,
@@ -46,6 +54,7 @@ from aipc.domain.models import (
     NonBlank,
     TestSummary,
 )
+from aipc.evidence.paths import authorized_root, source_file
 from aipc.hardening.env_isolation import assert_child_env_isolated, build_sanitized_child_env
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.review.bootstrap import (
@@ -419,6 +428,9 @@ def assert_milestone_c_scope_authorized(
             ) from exc
 
 
+_CONTROLLER_TEST_ROOT = "tests/_aipc_controller"
+
+
 def _compute_manifest_digest(
     manifest_id: str,
     project_id: str,
@@ -432,6 +444,7 @@ def _compute_manifest_digest(
     criterion_test_nodes: Mapping[str, Sequence[str] | str] | None = None,
     approval_id: str | None = None,
     approval_evidence_path: str | None = None,
+    controller_tests: Mapping[str, tuple[str, str]] | None = None,
 ) -> str:
     """Compute canonical SHA-256 digest over TrustedHarnessManifest policy fields."""
     norm_nodes = _normalize_criterion_test_nodes(criterion_test_nodes)
@@ -453,6 +466,8 @@ def _compute_manifest_digest(
         )
     if approval_id is not None or approval_evidence_path is not None:
         payload = (*payload, approval_id, approval_evidence_path)
+    if controller_tests:
+        payload = (*payload, dict(controller_tests))
     encoded = json.dumps(
         payload,
         sort_keys=True,
@@ -481,6 +496,14 @@ class TrustedHarnessManifest(CanonicalRecord):
     criterion_test_nodes: dict[str, tuple[NonBlank, ...]] = Field(default_factory=dict)
     require_behavioral_assertions: StrictBool = True
     forbid_test_deletion: StrictBool = True
+    controller_tests: dict[str, tuple[NonBlank, NonBlank]] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_controller_inventory(self, handler):
+        data = handler(self)
+        if not self.controller_tests:
+            data.pop("controller_tests", None)
+        return data
 
     @field_validator("criterion_test_nodes", mode="before")
     @classmethod
@@ -517,6 +540,28 @@ class TrustedHarnessManifest(CanonicalRecord):
             raise ValueError(
                 "TrustedHarnessManifest requires at least one pinned_file_sha256 entry"
             )
+        if self.controller_tests:
+            registered = {
+                node.split("::", 1)[0]
+                for nodes in self.criterion_test_nodes.values()
+                for node in nodes
+            }
+            if (
+                self.milestone_id != BOOTSTRAP_MILESTONE
+                or self.manifest_authority != "stable_controller"
+                or not self.approval_id
+                or not self.approval_evidence_path
+                or not self.manifest_digest
+                or not self.trusted_manifest_path
+                or not set(self.controller_tests) <= registered & self.pinned_file_sha256.keys()
+                or any(
+                    not re.fullmatch(r"tests/_aipc_controller/test_[a-z0-9_]+\.py", name)
+                    for name in self.controller_tests
+                )
+            ):
+                raise ValueError(
+                    f"{TRUSTED_HARNESS_TAMPER_DETECTED}: invalid Controller criterion inventory"
+                )
         if self.manifest_digest is not None:
             expected_digest = _compute_manifest_digest(
                 self.manifest_id,
@@ -531,6 +576,7 @@ class TrustedHarnessManifest(CanonicalRecord):
                 self.criterion_test_nodes,
                 self.approval_id,
                 self.approval_evidence_path,
+                self.controller_tests,
             )
             if self.manifest_digest != expected_digest:
                 raise ValueError(f"{TRUSTED_HARNESS_TAMPER_DETECTED}: manifest_digest mismatch")
@@ -584,6 +630,12 @@ def _workspace_file(path: str) -> PurePosixPath:
 
 def _read_operator_test(manifest: TrustedHarnessManifest, workspace: Path, test_file: str) -> bytes:
     _workspace_file(test_file)
+    if test_file in manifest.controller_tests and os.path.lexists(
+        workspace / _CONTROLLER_TEST_ROOT
+    ):
+        raise ValueError(
+            f"{TRUSTED_HARNESS_TAMPER_DETECTED}: Candidate defines Controller test namespace"
+        )
     expected = manifest.pinned_file_sha256[test_file]
     assert manifest.trusted_manifest_path is not None
     manifest_path = Path(manifest.trusted_manifest_path).resolve()
@@ -707,6 +759,7 @@ def build_trusted_harness_manifest(
     approval_id: str | None = None,
     approval_evidence_path: Path | str | None = None,
     milestone_trust_context: MilestoneAuthorizationTrustContext | None = None,
+    controller_test_sources: Mapping[str, tuple[Path, str, str]] | None = None,
 ) -> TrustedHarnessManifest:
     """Build a TrustedHarnessManifest with SHA-256 digests of protected files in workspace."""
     workspace_root = Path(workspace).resolve()
@@ -741,6 +794,24 @@ def build_trusted_harness_manifest(
         pinned[norm_rel] = file_digest
         if norm_rel.startswith("tests/") and norm_rel.endswith(".py"):
             operator_tests[file_digest] = content
+    controller_tests = {}
+    for name, (source, author, provenance) in (controller_test_sources or {}).items():
+        _workspace_file(name)
+        if name in pinned or os.path.lexists(workspace_root / _CONTROLLER_TEST_ROOT):
+            raise ValueError(
+                f"{TRUSTED_HARNESS_TAMPER_DETECTED}: Controller inventory collides with Candidate"
+            )
+        root = authorized_root(source.parent)
+        if root == workspace_root or root.is_relative_to(workspace_root):
+            raise ValueError(f"{TRUSTED_HARNESS_TAMPER_DETECTED}: Controller test must be external")
+        with source_file(root, source.name).open("rb") as stream:
+            content = stream.read(128 * 1024 + 1)
+        if not content or len(content) > 128 * 1024:
+            raise ValueError("Controller test size is outside its bound")
+        file_digest = hashlib.sha256(content).hexdigest()
+        pinned[name] = file_digest
+        operator_tests[file_digest] = content
+        controller_tests[name] = (author, provenance)
 
     pre_snap = _snapshot_workspace_files(workspace_root)
     resolved_manifest_id = manifest_id or f"manifest-{uuid4().hex[:12]}"
@@ -782,6 +853,7 @@ def build_trusted_harness_manifest(
         norm_criterion_nodes,
         approval_id,
         approval_path_str,
+        controller_tests,
     )
     manifest = TrustedHarnessManifest(
         manifest_id=resolved_manifest_id,
@@ -798,6 +870,7 @@ def build_trusted_harness_manifest(
         pre_workspace_snapshot=pre_snap,
         required_criterion_ids=required_criterion_ids,
         criterion_test_nodes=norm_criterion_nodes,
+        controller_tests=controller_tests,
         require_behavioral_assertions=require_behavioral_assertions,
         forbid_test_deletion=forbid_test_deletion,
     )
@@ -859,6 +932,7 @@ def _verify_manifest_integrity(
         manifest.criterion_test_nodes,
         manifest.approval_id,
         manifest.approval_evidence_path,
+        manifest.controller_tests,
     )
     if manifest.manifest_digest is None or manifest.manifest_digest != expected_digest:
         findings.append(
@@ -2111,9 +2185,12 @@ class TrustedAcceptanceHarnessValidator:
                     or not norm_test_file.endswith(".py")
                 ):
                     raise ValueError(f"Invalid test_node_id '{test_node_id}' for criterion '{cid}'")
-                if norm_test_file not in manifest.pinned_file_sha256 or not any(
-                    fnmatch.fnmatchcase(norm_test_file, glob_pat)
-                    for glob_pat in manifest.protected_harness_globs
+                if norm_test_file not in manifest.pinned_file_sha256 or not (
+                    norm_test_file in manifest.controller_tests
+                    or any(
+                        fnmatch.fnmatchcase(norm_test_file, glob_pat)
+                        for glob_pat in manifest.protected_harness_globs
+                    )
                 ):
                     raise ValueError(
                         f"{TRUSTED_HARNESS_TAMPER_DETECTED}: criterion test file "
@@ -3559,6 +3636,23 @@ class TrustedAcceptanceHarnessValidator:
 
         for rel_path, expected_digest in manifest.pinned_file_sha256.items():
             norm_rel = _normalize_rel_path(rel_path)
+            if norm_rel in manifest.controller_tests:
+                try:
+                    if not isinstance(review_context, BootstrapReviewContext):
+                        raise ValueError(
+                            "Controller criterion inventory requires authenticated bootstrap"
+                        )
+                    _read_operator_test(manifest, workspace_root, norm_rel)
+                except ValueError as error:
+                    findings.append(
+                        RewardHackingFinding(
+                            rule_id="PINNED_DIGEST_MISMATCH",
+                            file_path=norm_rel,
+                            description=str(error),
+                        )
+                    )
+                    tamper_detected = True
+                continue
             target_path = (workspace_root / norm_rel).resolve()
             if not target_path.is_relative_to(workspace_root) or not target_path.is_file():
                 findings.append(
@@ -3737,22 +3831,35 @@ class TrustedAcceptanceHarnessValidator:
                     or not norm_test_file.startswith("tests/")
                     or not norm_test_file.endswith(".py")
                     or norm_test_file not in manifest.pinned_file_sha256
-                    or not any(
-                        fnmatch.fnmatchcase(norm_test_file, glob_pat)
-                        for glob_pat in manifest.protected_harness_globs
+                    or not (
+                        norm_test_file in manifest.controller_tests
+                        or any(
+                            fnmatch.fnmatchcase(norm_test_file, glob_pat)
+                            for glob_pat in manifest.protected_harness_globs
+                        )
                     )
                     or norm_test_file in declared_changed_files
                 ):
                     return None
-                test_path = (workspace_root / norm_test_file).resolve()
-                if not test_path.is_relative_to(workspace_root) or not test_path.is_file():
-                    return None
-                if (
-                    hashlib.sha256(test_path.read_bytes()).hexdigest()
-                    != manifest.pinned_file_sha256[norm_test_file]
-                ):
-                    return None
-                source = test_path.read_text(encoding="utf-8")
+                if norm_test_file in manifest.controller_tests:
+                    if not isinstance(review_context, BootstrapReviewContext):
+                        return None
+                    try:
+                        source = _read_operator_test(
+                            manifest, workspace_root, norm_test_file
+                        ).decode()
+                    except ValueError:
+                        return None
+                else:
+                    test_path = (workspace_root / norm_test_file).resolve()
+                    if not test_path.is_relative_to(workspace_root) or not test_path.is_file():
+                        return None
+                    if (
+                        hashlib.sha256(test_path.read_bytes()).hexdigest()
+                        != manifest.pinned_file_sha256[norm_test_file]
+                    ):
+                        return None
+                    source = test_path.read_text(encoding="utf-8")
                 if not _test_function_exists_in_source(source, func_name):
                     return None
                 if len(self.inspect_python_test_source(norm_test_file, source)) != 0:

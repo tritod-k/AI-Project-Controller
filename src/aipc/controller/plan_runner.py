@@ -27,6 +27,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from aipc.acceptance_checks import (
+    all_phases_completed,
+    pending_phase_completion,
+    reviewer_runtime_qualified,
+)
 from aipc.adapters.gemini.antigravity_transport import (
     VERIFIED_ENV_TEMPLATE_SHA256,
     ContainerSnapshotVerificationReceipt,
@@ -175,17 +180,14 @@ def _build_role_registry(
     qualification: ProviderRuntimeQualificationReport,
 ) -> RoleBasedModelRegistry:
     obs = to_runtime_observation(qualification)
-    if (
-        (obs.provider_id, obs.provider_family, obs.auth_mode)
-        != (reviewer_provider, reviewer_family, reviewer_auth_mode)
-        or obs.operating_profile != "subscription_only"
-        or not qualification.subscription_auth_present
-        or "reviewer" not in obs.supported_modes
-        or obs.capabilities.get("read_only_review") != "AVAILABLE"
-        or obs.model_states.get(reviewer_model) != "QUALIFIED"
-        or not evaluate_runtime_eligibility(
+    if not reviewer_runtime_qualified(
+        obs,
+        identity=(reviewer_provider, reviewer_family, reviewer_auth_mode),
+        model=reviewer_model,
+        authenticated=qualification.subscription_auth_present,
+        eligible=evaluate_runtime_eligibility(
             qualification, role="reviewer", requested_model=reviewer_model
-        ).eligible
+        ).eligible,
     ):
         raise ControllerError("Runtime observation does not authorize a qualified Reviewer binding")
     reg = build_default_subscription_role_registry((obs,))
@@ -218,9 +220,9 @@ def _transition_project_terminal(
     if outcome == "PASS":
         if current.current_phase is not None:
             current = state_mgr.complete_phase(project_def)
-        if current.status == ProjectStatus.RUNNING and set(current.completed_phases) == {
-            phase.id for phase in project_def.phases
-        }:
+        if current.status == ProjectStatus.RUNNING and all_phases_completed(
+            current.completed_phases, {phase.id for phase in project_def.phases}
+        ):
             return state_mgr.transition(project_def, ProjectStatus.COMPLETED).status.value
     elif outcome == "WAITING_PROVIDER":
         if current.status != ProjectStatus.WAITING_PROVIDER:
@@ -402,23 +404,13 @@ def _run_approved_plan(
             manager = StateManager(layout.project_state_path)
             state = manager.load(project_def)
             attempt = queued_task.attempts[-1]
-            if (
-                state.status == ProjectStatus.RUNNING
-                and (
-                    state.current_phase == phase_id
-                    or (
-                        state.current_phase is None
-                        and phase_id in state.completed_phases
-                        and set(state.completed_phases) == {item.id for item in project_def.phases}
-                    )
-                )
-                and attempt.gate_verdict == attempt.review_verdict == "PASS"
-                and attempt.candidate_sha == initial_base_sha
-                and attempt.review_id
-                and any(
-                    row.attempt_id == attempt.attempt_id and row.status == "CONSUMED"
-                    for row in budget.reservations.values()
-                )
+            if pending_phase_completion(
+                state,
+                phase_id,
+                {item.id for item in project_def.phases},
+                attempt,
+                initial_base_sha,
+                budget.reservations.values(),
             ):
                 verify_external_checkout(external_plan, initial_base_sha)
                 _verify_settlement(

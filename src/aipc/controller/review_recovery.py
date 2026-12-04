@@ -5,15 +5,15 @@ from __future__ import annotations
 import hmac
 import json
 import os
-import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_serializer, model_validator
 
+from aipc.acceptance_checks import recovery_response_identity_matches, recovery_settlement_bytes
 from aipc.controller.errors import ControllerError
 from aipc.controller.milestone_authorization import (
     external_phase_state_dir,
@@ -64,6 +64,34 @@ class ReviewRecoveryApproval(CanonicalRecord):
     reviewer_model: Literal["codex-subscription-default"] = "codex-subscription-default"
     reviewer_invocations: Literal[1] = 1
     worker_invocations: Literal[0] = 0
+    historical_candidate_root: Path | None = None
+    isolated_candidate_root: Path | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_rebinding(self, handler):
+        data = handler(self)
+        if self.historical_candidate_root is None:
+            data.pop("historical_candidate_root", None)
+            data.pop("isolated_candidate_root", None)
+        return data
+
+    @model_validator(mode="after")
+    def _validate_candidate_rebinding(self):
+        historical, isolated = self.historical_candidate_root, self.isolated_candidate_root
+        if historical is None and isolated is None:
+            return self
+        if (
+            historical is None
+            or isolated is None
+            or not historical.is_absolute()
+            or not isolated.is_absolute()
+            or ".." in historical.parts
+            or ".." in isolated.parts
+            or historical.is_relative_to(isolated)
+            or isolated.is_relative_to(historical)
+        ):
+            raise ValueError("historical recovery requires two distinct signed Candidate locations")
+        return self
 
 
 class SignedReviewRecovery(CanonicalRecord):
@@ -225,6 +253,14 @@ def _terminal_inputs(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApprova
     from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateDecision
 
     workspace = trust.workspace_root
+    recorded_candidate = approval.historical_candidate_root or trust.candidate_root
+    if (
+        approval.isolated_candidate_root is not None
+        and approval.isolated_candidate_root != trust.candidate_root
+    ):
+        raise ControllerError(
+            "recovery trust disagrees with the signed isolated Candidate location"
+        )
     project_root = workspace / "projects" / approval.project_id
     runtime = project_root / "runtime"
     state_dir = runtime / "state"
@@ -252,7 +288,7 @@ def _terminal_inputs(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApprova
         or state.status != "FAILED"
         or project.project.id != approval.project_id
         or queue.project_id != approval.project_id
-        or Path(project.project.workspace) != trust.candidate_root
+        or Path(project.project.workspace) != recorded_candidate
         or task.contract.task_id != approval.task_id
         or task.contract.phase_id != approval.phase_id
         or state.active_task_id != approval.task_id
@@ -300,7 +336,7 @@ def _terminal_inputs(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApprova
         or not worker.inner_verifier_receipts
         or worker.base_commit_sha != approval.baseline_sha
         or worker.candidate_commit_sha != approval.candidate_sha
-        or Path(worker.candidate_worktree) != trust.candidate_root
+        or Path(worker.candidate_worktree) != recorded_candidate
         or worker.inner_halt_reason != "INNER_VERIFICATION_PASSED"
         or worker.forbidden_paths_violated
         or prior.gate_outcome != "REVISE"
@@ -315,6 +351,14 @@ def _terminal_inputs(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApprova
     ):
         raise ControllerError(
             "review recovery receipts disagree with prior Worker or review lineage"
+        )
+    if approval.historical_candidate_root is not None:
+        project = project.model_copy(
+            update={
+                "project": project.project.model_copy(
+                    update={"workspace": str(trust.candidate_root)}
+                )
+            }
         )
     return project, state, worker, prior, review_dir
 
@@ -342,6 +386,10 @@ def prepare_recovery_context(
     ) != _recorded_task_digest(original_dir):
         raise ControllerError("retained task identity or AgentResult differs from prior review")
     proof, log = _proof(trust, approval, worker)
+    if approval.historical_candidate_root is not None:
+        if Path(task_request.workspace) != approval.historical_candidate_root:
+            raise ControllerError("historical task workspace differs from signed original location")
+        task_request = task_request.model_copy(update={"workspace": str(trust.candidate_root)})
     evidence = EvidenceCollector(
         EvidenceContext(run_id=state.run_id, last_stable_checkpoint=approval.baseline_sha)
     ).collect(
@@ -399,19 +447,11 @@ def _recorded_task_digest(review_dir: Path) -> str:
     return json.loads(_read(records[0]))["manifest"]["task_digest"]
 
 
-def _settlement_bytes(key: bytes, evidence: dict) -> bytes:
-    payload = json.dumps(
-        evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    ).encode()
-    mac = hmac.digest(key, b"AIPC_EXTERNAL_REVIEW_SETTLEMENT_V1\0" + payload, "sha256")
-    return mac.hex().encode() + b"\n" + payload
-
-
 def _write_settlement(path: Path, key: bytes, evidence: dict) -> None:
     require_external_path(path, label="Controller settlement")
     try:
         with path.open("xb") as stream:
-            stream.write(_settlement_bytes(key, evidence))
+            stream.write(recovery_settlement_bytes(key, evidence))
             stream.flush()
             os.fsync(stream.fileno())
     except FileExistsError as error:
@@ -422,7 +462,7 @@ def _verify_settlement(path: Path, key: bytes, evidence: dict) -> None:
     if not path.is_file():
         raise ControllerError("Controller-authenticated settlement unavailable; replay denied")
     raw = _read(path)
-    if not hmac.compare_digest(raw, _settlement_bytes(key, evidence)):
+    if not hmac.compare_digest(raw, recovery_settlement_bytes(key, evidence)):
         raise ControllerError("Controller settlement authentication failed; replay denied")
 
 
@@ -434,13 +474,12 @@ def _observed_recovery_response(output, decision, claim, excluded_sessions):
     if response_id is None and decision.gate_outcome != "PASS":
         return {}
     request_id = claim.get("request_id") if isinstance(claim, dict) else None
-    if (
-        not isinstance(request_id, str)
-        or not re.fullmatch(r"[a-f0-9]{64}", request_id)
-        or request_id != meta.get("review_request_id")
-        or not isinstance(response_id, str)
-        or response_id in excluded_sessions
-        or response_id != decision.session_audit.reviewer_session_id
+    if not recovery_response_identity_matches(
+        request_id,
+        meta.get("review_request_id"),
+        response_id,
+        decision.session_audit.reviewer_session_id,
+        excluded_sessions,
     ):
         raise ControllerError("Recovery response identity is missing, mismatched or excluded")
     records = tuple((output / "llm_reviews").glob(f"*/{request_id}/record.json"))
@@ -645,6 +684,11 @@ def run_review_recovery(
         claim = output / "call-intent.json"
         require_external_path(output, label="review recovery outputs")
         context = ReviewContext.model_validate_json(_read(trust.context_path))
+        historical_task = context.task
+        if approval.historical_candidate_root is not None:
+            historical_task = historical_task.model_copy(
+                update={"workspace": str(approval.historical_candidate_root)}
+            )
         evidence = checked_evidence(context)
         proof, log = _proof(trust, approval, worker)
         if (
@@ -657,7 +701,8 @@ def run_review_recovery(
             or context.task.task_id != approval.task_id
             or (context.task.phase_id, context.task.attempt)
             != (approval.phase_id, approval.attempt)
-            or digest(context.task) != _recorded_task_digest(original_dir)
+            or Path(context.task.workspace) != trust.candidate_root
+            or digest(historical_task) != _recorded_task_digest(original_dir)
             or digest(context.agent_result) != prior.bound_review.provenance.agent_result_digest
             or {rule.docker.criterion_id: rule.docker for rule in context.rules if rule.docker}
             != {policy.criterion_id: policy for policy in approval.docker_criteria}

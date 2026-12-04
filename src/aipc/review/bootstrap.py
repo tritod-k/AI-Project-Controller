@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, model_validator
 
+from aipc.acceptance_checks import criterion_log_matches
 from aipc.domain.models import CanonicalRecord, NonBlank, Timestamp
 from aipc.evidence.git_diff import observe_git
 from aipc.evidence.models import ArtifactRecord, EvidenceBundle, EvidenceItem, TestEvidence
@@ -424,6 +425,17 @@ def _verify_criterion_evidence(context: BootstrapReviewContext, evidence: dict[s
         if manifest.project_id != context.task.project_id or not manifest.required_criterion_ids:
             raise ValueError("missing criterion authority")
         seen = set()
+        expected_sources = {
+            f"criterion-source-{manifest.pinned_file_sha256[name]}"
+            for name in manifest.controller_tests
+        }
+        if expected_sources != {key for key in evidence if key.startswith("criterion-source-")}:
+            raise ValueError("Controller criterion source inventory differs")
+        if any(
+            hashlib.sha256(evidence[key]).hexdigest() != key.removeprefix("criterion-source-")
+            for key in expected_sources
+        ):
+            raise ValueError("Controller criterion source digest differs")
         for criterion in manifest.required_criterion_ids:
             receipts = json.loads(evidence[f"criterion-{criterion}"])
             expected = set(manifest.criterion_test_nodes[criterion])
@@ -432,6 +444,12 @@ def _verify_criterion_evidence(context: BootstrapReviewContext, evidence: dict[s
                 if raw.pop("status") != "PASS":
                     raise ValueError("criterion status differs")
                 receipt = CriterionExecutionReceipt.model_validate(raw)
+                test_file = receipt.test_node_id.split("::", 1)[0]
+                if (
+                    test_file in manifest.controller_tests
+                    and receipt.test_file_sha256 != manifest.pinned_file_sha256[test_file]
+                ):
+                    raise ValueError("Controller criterion receipt pins different test bytes")
                 log_id = f"criterion-execution-{receipt.log_sha256}"
                 log = evidence[log_id]
                 if (
@@ -444,8 +462,7 @@ def _verify_criterion_evidence(context: BootstrapReviewContext, evidence: dict[s
                     or not receipt.test_file_sha256
                     or not receipt.passed
                     or receipt.exit_code != 0
-                    or not log
-                    or hashlib.sha256(log).hexdigest() != receipt.log_sha256
+                    or not criterion_log_matches(log, receipt.log_sha256)
                     or receipt.test_node_id in observed
                 ):
                     raise ValueError("criterion identity, log or source binding differs")
@@ -585,6 +602,18 @@ def build_bootstrap_evidence(
         if criterion_manifest is None or criterion_execution_logs is None:
             raise ValueError("bootstrap criterion execution evidence requires manifest and logs")
         record("criterion-manifest", "criterion-manifest.json", _canonical(criterion_manifest))
+        from aipc.review.trusted_acceptance_harness import _read_operator_test
+
+        sources = {
+            criterion_manifest.pinned_file_sha256[name]: _read_operator_test(
+                criterion_manifest, workspace, name
+            )
+            for name in criterion_manifest.controller_tests
+        }
+        for index, (source_digest, raw_source) in enumerate(sorted(sources.items()), 1):
+            record(
+                f"criterion-source-{source_digest}", f"criterion-source-{index:03d}.py", raw_source
+            )
         for index, (log_digest, raw_log) in enumerate(sorted(criterion_execution_logs.items()), 1):
             if len(raw_log) > limit or hashlib.sha256(raw_log).hexdigest() != log_digest:
                 raise ValueError("bootstrap criterion execution evidence exceeds bound or differs")

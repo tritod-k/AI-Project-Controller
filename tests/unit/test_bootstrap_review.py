@@ -100,17 +100,20 @@ def bootstrap_case(tmp_path, review_case, request):
         encoding="utf-8",
     )
     mode = getattr(request, "param", False)
+    controller = mode == "controller"
     protected_path = _OTHER_PROTECTED_FILE if mode == "other" else _TASK_QUEUE
     protected_file = workspace / protected_path
-    if isinstance(mode, str):
+    if isinstance(mode, str) and not controller:
         protected_file.parent.mkdir(parents=True, exist_ok=True)
         protected_file.write_bytes(b"baseline = True\n")
     baseline = _init_git_worktree(workspace)
-    if isinstance(mode, str):
+    if isinstance(mode, str) and not controller:
         protected_file.write_bytes(b"baseline = False\n")
     candidate = _init_git_worktree(workspace, "x = 2\n")
     approved_paths = (
-        ("candidate.py", protected_path) if isinstance(mode, str) else ("candidate.py",)
+        ("candidate.py", protected_path)
+        if isinstance(mode, str) and not controller
+        else ("candidate.py",)
     )
     subprocess.run(
         ["git", "clone", "--quiet", "--no-local", str(workspace), str(stable)],
@@ -200,6 +203,21 @@ def bootstrap_case(tmp_path, review_case, request):
         pinned_paths += (_TASK_QUEUE,)
     if mode == "wrong-pin":
         protected_file.write_bytes(b"baseline = True\n")
+    criterion_file = "tests/trusted/test_scope.py"
+    controller_options = {}
+    if controller:
+        criterion_file = "tests/_aipc_controller/test_contract.py"
+        source = private / "test_controller_contract.py"
+        source.write_bytes(
+            b"from aipc import release_marker\n\n"
+            b"def test_scope():\n    assert release_marker() % 7 == 0\n"
+        )
+        controller_options = dict(
+            manifest_authority="stable_controller",
+            controller_test_sources={
+                criterion_file: (source, "fixture-controller", "synthetic independent inventory")
+            },
+        )
     manifest = build_trusted_harness_manifest(
         project_id=task.project_id,
         milestone_id=BOOTSTRAP_MILESTONE,
@@ -216,13 +234,14 @@ def bootstrap_case(tmp_path, review_case, request):
         trusted_manifest_file=private / "trusted-harness.json",
         required_criterion_ids=("AC-tests", "AC-design"),
         criterion_test_nodes={
-            "AC-tests": ("tests/trusted/test_scope.py::test_scope",),
-            "AC-design": ("tests/trusted/test_scope.py::test_scope",),
+            "AC-tests": (f"{criterion_file}::test_scope",),
+            "AC-design": (f"{criterion_file}::test_scope",),
         },
+        **controller_options,
     )
     if mode == "wrong-pin":
         protected_file.write_bytes(b"baseline = False\n")
-    if mode is True or mode == "pinned":
+    if mode is True or mode == "pinned" or controller:
         criterion_receipts = TrustedAcceptanceHarnessValidator().execute_and_record_criteria(
             manifest=manifest,
             workspace=workspace,
@@ -578,7 +597,7 @@ def test_codex_bootstrap_uses_actual_jsonl_thread_id():
         _codex_bootstrap_output("\n".join(map(json.dumps, events[1:])))
 
 
-@pytest.mark.parametrize("bootstrap_case", [True, "pinned"], indirect=True)
+@pytest.mark.parametrize("bootstrap_case", [True, "pinned", "controller"], indirect=True)
 def test_bootstrap_trusted_acceptance_reaches_only_human_merge_review(bootstrap_case):
     case = bootstrap_case
     trust = case.establish()
@@ -615,6 +634,37 @@ def test_bootstrap_trusted_acceptance_reaches_only_human_merge_review(bootstrap_
         )
         assert bundle.trusted_acceptance.passed
         assert not bundle.auto_promote_stable_performed
+
+
+@pytest.mark.parametrize("bootstrap_case", ["controller"], indirect=True)
+def test_controller_inventory_rejects_candidate_namespace_and_blob_substitution(bootstrap_case):
+    case = bootstrap_case
+    workspace = case.workspace
+    manifest = case.manifest
+    (test_file,) = manifest.controller_tests
+    namespace = (workspace / test_file).parent
+    namespace.mkdir()
+    validator = TrustedAcceptanceHarnessValidator()
+    options = dict(
+        manifest=manifest,
+        workspace=workspace,
+        candidate_sha=case.context.bootstrap.candidate_sha,
+        phase_id=case.context.task.phase_id,
+        task_id=case.context.task.task_id,
+        attempt=case.context.task.attempt,
+    )
+    with pytest.raises(ValueError, match="Candidate defines Controller test namespace"):
+        validator.execute_and_record_criteria(**options)
+    namespace.rmdir()
+    blob = (
+        Path(manifest.trusted_manifest_path).parent
+        / "operator-test-blobs"
+        / manifest.pinned_file_sha256[test_file]
+    )
+    blob.chmod(0o600)
+    blob.write_bytes(b"changed external test bytes")
+    with pytest.raises(ValueError, match="operator test digest mismatch"):
+        validator.execute_and_record_criteria(**options)
 
 
 @pytest.mark.parametrize(
