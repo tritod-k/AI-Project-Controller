@@ -393,6 +393,153 @@ def test_f3_external_ledger_rejects_unauthenticated_finalize_and_release(tmp_pat
     assert consumed.status == "CONSUMED"
 
 
+def test_f3_production_ledger_cannot_bypass_shared_auth_guard_and_preserves_legacy(
+    tmp_path, monkeypatch
+):
+    import aipc.controller.repair_budget as rb
+    from aipc.acceptance_checks import external_ledger_mutation_authorized
+    from aipc.controller.milestone_authorization import load_and_verify_milestone_authorization
+    from aipc.controller.task_queue import PersistentTaskQueue
+
+    spec_path, repo, _projects_root = _setup_fixture(
+        tmp_path, external_identity=("ext-proj", "ext-m1", "phase-s0", "ext-task-01")
+    )
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    p_ctx = PolicyTrustContext.model_validate(spec["policy_trust_context"])
+    loaded_pol = load_policy_trust_context(p_ctx)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    grant = load_and_verify_milestone_authorization(p_ctx.milestone_trust_context)
+    assert grant.external_plan is not None
+    ledger_path = grant.external_plan.state_dir / "repair_budget_ledger.json"
+    queue_path = grant.external_plan.state_dir / "canonical_queue.json"
+    ledger = DurableRepairBudgetLedger(ledger_path)
+    if not ledger_path.exists():
+        ledger.initialize(
+            loaded_policy=loaded_pol, registered_roots=(spec["task_id"],), trust_context=p_ctx
+        )
+    queue = PersistentTaskQueue(
+        queue_path,
+        repair_budget_path=ledger_path,
+        policy_trust_context=p_ctx,
+        milestone_trust_context=p_ctx.milestone_trust_context,
+    )
+    res, dispatch_entry = queue.reserve_and_begin_dispatch(
+        spec["task_id"],
+        ledger=ledger,
+        worker_id="worker-1",
+        provider="gemini-antigravity",
+        operation_id="op-f3-guard",
+        candidate_sha=base_sha,
+        route="INITIAL_WORKER_DISPATCH",
+        target_paths=("src/app.py", "tests/test_app.py"),
+    )
+    inv_res = ledger.reserve_worker_invocation(
+        event_id=f"cisl-inv-{spec['task_id']}-att-01-pass-00",
+        task_id=spec["task_id"],
+        outer_attempt=1,
+        inner_pass_index=0,
+        candidate_sha=base_sha,
+        target_paths=("src/app.py", "tests/test_app.py"),
+        loaded_policy=loaded_pol,
+        trust_context=p_ctx,
+    ).reservation
+    assert inv_res is not None
+    before_bytes = ledger_path.read_bytes()
+    before_counters = ledger.load(trust_context=p_ctx).milestone_worker_invocations_consumed
+
+    # Spy on production guard: every mutation path MUST invoke it; denial preserves bytes/counters
+    guard_calls: list[dict] = []
+
+    def spy_guard(**kwargs):
+        guard_calls.append(kwargs)
+        return external_ledger_mutation_authorized(**kwargs)
+
+    monkeypatch.setattr(rb, "external_ledger_mutation_authorized", spy_guard)
+
+    # Mismatched authority (different policy_sha256) rejected across all 4 mutation methods
+    wrong_pol = loaded_pol.model_copy(update={"policy_sha256": "f" * 64})
+    for fn in (
+        lambda: ledger.finalize_attempt_budget(
+            reservation_id=res.reservation_id,
+            attempt_id=dispatch_entry.active_attempt_id,
+            loaded_policy=wrong_pol,
+            trust_context=p_ctx,
+        ),
+        lambda: ledger.release_attempt_budget(
+            reservation_id=res.reservation_id,
+            reason="wrong_policy",
+            loaded_policy=wrong_pol,
+            trust_context=p_ctx,
+        ),
+        lambda: ledger.consume_worker_invocation(
+            reservation_id=inv_res.reservation_id,
+            attempt_id=dispatch_entry.active_attempt_id,
+            worker_id="worker-1",
+            provider="gemini-antigravity",
+            loaded_policy=wrong_pol,
+            trust_context=p_ctx,
+        ),
+        lambda: ledger.mark_worker_invocation_interrupted(
+            reservation_id=inv_res.reservation_id,
+            attempt_id=dispatch_entry.active_attempt_id,
+            worker_id="worker-1",
+            provider="gemini-antigravity",
+            loaded_policy=wrong_pol,
+            trust_context=p_ctx,
+        ),
+    ):
+        with pytest.raises(RepairBudgetError, match="External Ledger policy trust mismatch"):
+            fn()
+        assert ledger_path.read_bytes() == before_bytes
+        assert (
+            ledger.load(trust_context=p_ctx).milestone_worker_invocations_consumed
+            == before_counters
+        )
+
+    # Guard cannot be bypassed: forcing ValueError blocks authenticated call and preserves bytes
+    monkeypatch.setattr(
+        rb,
+        "external_ledger_mutation_authorized",
+        lambda **kw: (_ for _ in ()).throw(ValueError("guard-enforced-stop")),
+    )
+    with pytest.raises(RepairBudgetError, match="guard-enforced-stop"):
+        ledger.consume_worker_invocation(
+            reservation_id=inv_res.reservation_id,
+            attempt_id=dispatch_entry.active_attempt_id,
+            worker_id="worker-1",
+            provider="gemini-antigravity",
+            loaded_policy=loaded_pol,
+            trust_context=p_ctx,
+        )
+    assert ledger_path.read_bytes() == before_bytes
+
+    # Restore spy and confirm valid authenticated consume_worker_invocation + release_attempt_budget
+    # pass through the guard with both state-level and reservation-level checks
+    monkeypatch.setattr(rb, "external_ledger_mutation_authorized", spy_guard)
+    guard_calls.clear()
+    consumed_inv = ledger.consume_worker_invocation(
+        reservation_id=inv_res.reservation_id,
+        attempt_id=dispatch_entry.active_attempt_id,
+        worker_id="worker-1",
+        provider="gemini-antigravity",
+        loaded_policy=loaded_pol,
+        trust_context=p_ctx,
+    )
+    assert consumed_inv.status == "CONSUMED"
+    assert any(c.get("reservation") is not None for c in guard_calls)
+    released = ledger.release_attempt_budget(
+        reservation_id=res.reservation_id,
+        reason="authorized_cleanup",
+        loaded_policy=loaded_pol,
+        trust_context=p_ctx,
+    )
+    assert released.status == "RELEASED"
+    # Legacy milestone compatibility remains intact without external trust context
+    assert external_ledger_mutation_authorized(
+        state_milestone_id="milestone-c6", trust_context_present=False
+    )
+
+
 # ---------------------------------------------------------------------------
 # F4: FINAL-04 terminal lifecycle quiescence vs valid pause between phases
 # ---------------------------------------------------------------------------

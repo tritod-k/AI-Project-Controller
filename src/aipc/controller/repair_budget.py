@@ -24,6 +24,7 @@ from pydantic import (
     model_validator,
 )
 
+from aipc.acceptance_checks import external_ledger_mutation_authorized
 from aipc.domain.errors import StateError
 from aipc.domain.models import CanonicalRecord, NonBlank, NonNegativeInt, PositiveInt
 from aipc.storage.json_store import load_json, write_json_atomic
@@ -1094,15 +1095,51 @@ class DurableRepairBudgetLedger:
         from aipc.controller.task_queue import is_external_project_milestone
 
         state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
-        if is_external_project_milestone(state.milestone_id):
-            grant = self._external_grant(state.milestone_id, trust_context)
-            assert grant is not None and trust_context is not None
-            effective_policy = load_policy_trust_context(trust_context)
-            if loaded_policy is not None and loaded_policy != effective_policy:
-                raise RepairBudgetError("External Ledger policy trust mismatch")
-            self._verify_policy_binding(state, effective_policy)
-            return state, effective_policy, grant
-        return state, loaded_policy, None
+        is_ext = is_external_project_milestone(state.milestone_id)
+        if not is_ext:
+            external_ledger_mutation_authorized(
+                state_milestone_id=state.milestone_id,
+                trust_context_present=trust_context is not None,
+                is_external=False,
+            )
+            return state, loaded_policy, None
+        grant = (
+            self._external_grant(state.milestone_id, trust_context)
+            if trust_context is not None
+            else None
+        )
+        effective_policy = (
+            load_policy_trust_context(trust_context) if trust_context is not None else None
+        )
+        try:
+            external_ledger_mutation_authorized(
+                state_milestone_id=state.milestone_id,
+                trust_context_present=trust_context is not None,
+                is_external=True,
+                grant_milestone_id=grant.milestone_id if grant is not None else None,
+                grant_task_id=(
+                    grant.external_plan.task_id
+                    if (grant is not None and grant.external_plan is not None)
+                    else None
+                ),
+                effective_policy_id=(
+                    effective_policy.policy.policy_id if effective_policy is not None else None
+                ),
+                effective_approval_id=(
+                    effective_policy.approval_id if effective_policy is not None else None
+                ),
+                effective_policy_sha256=(
+                    effective_policy.policy_sha256 if effective_policy is not None else None
+                ),
+                supplied_policy_matches=(
+                    loaded_policy is None or loaded_policy == effective_policy
+                ),
+            )
+        except ValueError as exc:
+            raise RepairBudgetError(str(exc)) from exc
+        assert effective_policy is not None and grant is not None
+        self._verify_policy_binding(state, effective_policy)
+        return state, effective_policy, grant
 
     def _verify_external_reservation_binding(
         self,
@@ -1114,19 +1151,28 @@ class DurableRepairBudgetLedger:
         """Bind external Ledger reservation mutations to the verified grant and policy."""
         if grant is None:
             return
-        assert effective_policy is not None and grant.external_plan is not None
-        if (
-            _normalize_milestone(res.milestone_id) != _normalize_milestone(state.milestone_id)
-            or _normalize_milestone(res.milestone_id) != _normalize_milestone(grant.milestone_id)
-            or res.task_id != grant.external_plan.task_id
-            or res.root_task != grant.external_plan.task_id
-            or res.approval_id != effective_policy.approval_id
-            or not hmac.compare_digest(res.policy_sha256, effective_policy.policy_sha256)
-        ):
-            raise RepairBudgetError(
-                f"External Ledger reservation '{res.reservation_id}' "
-                "fails authenticated grant/policy binding"
+        try:
+            external_ledger_mutation_authorized(
+                state_milestone_id=state.milestone_id,
+                trust_context_present=True,
+                is_external=True,
+                grant_milestone_id=grant.milestone_id,
+                grant_task_id=(
+                    grant.external_plan.task_id if grant.external_plan is not None else None
+                ),
+                effective_policy_id=(
+                    effective_policy.policy.policy_id if effective_policy is not None else None
+                ),
+                effective_approval_id=(
+                    effective_policy.approval_id if effective_policy is not None else None
+                ),
+                effective_policy_sha256=(
+                    effective_policy.policy_sha256 if effective_policy is not None else None
+                ),
+                reservation=res,
             )
+        except ValueError as exc:
+            raise RepairBudgetError(str(exc)) from exc
 
     def _verify_policy_binding(
         self,

@@ -144,3 +144,80 @@ def scoped_docker_outcomes(summary, log, requirements):
     }:
         raise ValueError(error)
     return results
+
+
+_LEGACY_MILESTONES = frozenset(
+    {
+        "milestone-a",
+        "milestone-b",
+        "milestone-c",
+        "milestone-c5",
+        "milestone-c6",
+        "milestone-c7",
+        "milestone-d",
+    }
+)
+
+
+def _norm_milestone_id(milestone_id: str) -> str:
+    low = milestone_id.strip().lower().replace("_", "-")
+    if low in {"milestone-c5", "milestone-c.5", "c.5"}:
+        return "milestone-c5"
+    if low in {"milestone-c6", "milestone-c.6", "c.6"}:
+        return "milestone-c6"
+    return low
+
+
+def external_ledger_mutation_authorized(
+    *,
+    state_milestone_id: str,
+    trust_context_present: bool,
+    is_external: bool | None = None,
+    grant_milestone_id: str | None = None,
+    grant_task_id: str | None = None,
+    effective_policy_id: str | None = None,
+    effective_approval_id: str | None = None,
+    effective_policy_sha256: str | None = None,
+    supplied_policy_matches: bool = True,
+    reservation: object | None = None,
+) -> bool:
+    """Enforce authenticated authority and reservation binding for external Ledger mutations."""
+    norm_state = _norm_milestone_id(state_milestone_id)
+    external = (
+        is_external
+        if is_external is not None
+        else (
+            norm_state not in _LEGACY_MILESTONES
+            and not norm_state.startswith(("milestone-", "workstream-", "phase-"))
+        )
+    )
+    if not external:
+        return True
+    if not trust_context_present or grant_milestone_id is None or grant_task_id is None:
+        raise ValueError("External Ledger requires signed policy and milestone trust context")
+    if not effective_policy_id or not effective_approval_id or not effective_policy_sha256:
+        raise ValueError("External Ledger requires verified effective policy metadata")
+    if not supplied_policy_matches:
+        raise ValueError("External Ledger policy trust mismatch")
+    if _norm_milestone_id(grant_milestone_id) != norm_state:
+        raise ValueError("External Ledger grant milestone mismatch")
+    if reservation is not None:
+        res_ms = _norm_milestone_id(str(getattr(reservation, "milestone_id", "")))
+        res_task = getattr(reservation, "task_id", None)
+        res_root = getattr(reservation, "root_task", None)
+        res_approval = getattr(reservation, "approval_id", None)
+        res_sha = getattr(reservation, "policy_sha256", None)
+        if (
+            res_ms != norm_state
+            or res_ms != _norm_milestone_id(grant_milestone_id)
+            or res_task != grant_task_id
+            or res_root != grant_task_id
+            or res_approval != effective_approval_id
+            or not isinstance(res_sha, str)
+            or not hmac.compare_digest(res_sha, effective_policy_sha256)
+        ):
+            res_id = getattr(reservation, "reservation_id", "<unknown>")
+            raise ValueError(
+                f"External Ledger reservation '{res_id}' fails authenticated grant/policy binding"
+            )
+    return True
