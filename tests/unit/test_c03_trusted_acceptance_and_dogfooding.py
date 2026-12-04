@@ -4158,7 +4158,7 @@ def test_required_criterion_rejects_unpinned_test_file_and_unauthenticated_retai
         test_node_id=trusted_node,
         passed=True,
         exit_code=0,
-        execution_log="executed via trusted harness\n",
+        execution_log=f"{trusted_node} PASSED [100%]\n1 passed in 0.01s\n",
         phase_id="c03",
         task_id=task_id,
         attempt=1,
