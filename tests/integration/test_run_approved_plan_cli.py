@@ -124,6 +124,15 @@ def test_external_reviewer_registry_rejects_unobserved_model():
     from aipc.controller.plan_runner import _build_role_registry
 
     report = _make_fake_qual_report()
+    compatibility = report.model_copy(update={"model_eligibility": {}})
+    assert _build_role_registry(
+        reviewer_provider=report.provider_id,
+        reviewer_family=report.provider_family,
+        reviewer_auth_mode=report.auth_mode,
+        reviewer_model=report.supported_model_ids[0],
+        binding_id="reviewer-native-strict",
+        qualification=compatibility,
+    )
     with pytest.raises(ControllerError, match="qualified Reviewer"):
         _build_role_registry(
             reviewer_provider=report.provider_id,

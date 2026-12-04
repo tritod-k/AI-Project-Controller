@@ -53,7 +53,8 @@ def reviewer_runtime_qualified(observation, *, identity, model, authenticated, e
         and authenticated
         and "reviewer" in observation.supported_modes
         and observation.capabilities.get("read_only_review") == "AVAILABLE"
-        and observation.model_states.get(model) == "QUALIFIED"
+        and model in observation.supported_models
+        and observation.model_states.get(model, "QUALIFIED") == "QUALIFIED"
         and eligible
     )
 
