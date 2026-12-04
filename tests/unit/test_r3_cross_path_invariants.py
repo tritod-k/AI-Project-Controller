@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 from tests.integration.test_run_approved_plan_cli import _setup_fixture
+from tests.review.conftest import review_case as review_case
+from tests.unit.test_b02_subscription_reviewer_gate import b02_ctx as b02_ctx
 from tests.unit.test_v141_evidence_controls import _registry, proposal
 
 from aipc.acceptance_checks import criterion_transcript_corroborates_pass
@@ -34,9 +36,6 @@ from aipc.review.trusted_acceptance_harness import (
     verify_authenticated_criterion_execution,
 )
 
-pytest_plugins = ("tests.unit.test_b02_subscription_reviewer_gate",)
-
-
 # ---------------------------------------------------------------------------
 # F1: Authenticated criterion evidence & truthful Reviewer citations
 # ---------------------------------------------------------------------------
@@ -58,7 +57,7 @@ def test_f1_transcript_corroboration_rejects_missing_or_failed_named_node():
     )
 
 
-def test_f1_normalize_never_fabricates_citation_for_uncited_objective_pass(b02_ctx):
+def test_f1_normalize_never_fabricates_citation_for_uncited_objective_pass(b02_ctx):  # noqa: F811
     ctx = b02_ctx.model_copy(
         update={
             "rules": (
@@ -194,7 +193,8 @@ def test_f1_shared_verifier_rejects_forged_tree_and_unauthenticated_record(tmp_p
 
 
 def test_f2_ordinary_external_codex_rejects_synthetic_and_accepts_provider_session(
-    b02_ctx, tmp_path
+    b02_ctx,  # noqa: F811
+    tmp_path,
 ):
     ext_ctx = b02_ctx.model_copy(update={"required_review_evidence": ("git_diff", "test_log")})
 
@@ -253,7 +253,7 @@ def test_f2_ordinary_external_codex_rejects_synthetic_and_accepts_provider_sessi
     assert ok_dec.session_audit.reviewer_session_id == real_uuid
 
 
-def test_f2_pre_launch_failure_distinguished_from_confirmed_launch(b02_ctx, tmp_path):
+def test_f2_pre_launch_failure_distinguished_from_confirmed_launch(b02_ctx, tmp_path):  # noqa: F811
     launched = []
 
     async def never_called(*_args):
