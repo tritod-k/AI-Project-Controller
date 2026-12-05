@@ -896,7 +896,7 @@ def _build_agy_cli_runner(
                 raise LLMReviewError(err_kind)
 
         response_text = ""
-        conv_id = session_id
+        conv_id = None
         for line in stdout_text.splitlines():
             if not line.strip():
                 continue
@@ -907,7 +907,7 @@ def _build_agy_cli_runner(
             if isinstance(frame, dict) and frame.get("event") == "result":
                 res = frame.get("result") or {}
                 if isinstance(res, dict):
-                    conv_id = str(res.get("conversation_id") or session_id)
+                    conv_id = _sub_tr._agy_observed_session(res)
                     response_text = str(res.get("response") or "").strip()
 
         payload_text = _strip_code_fences(response_text)
@@ -1443,10 +1443,9 @@ class IndependentSubscriptionReviewerGate:
         if bootstrap is not None:
             claim_bootstrap_review(checked_ctx)
         semantic_review = sub_reviewer.review(checked_ctx)
-        require_native_codex_session = (
-            bootstrap is not None
-            or getattr(checked_ctx, "recovery_approval_id", None) is not None
-            or (reviewer_family == "openai_codex" and bool(checked_ctx.required_review_evidence))
+        recovering = getattr(checked_ctx, "recovery_approval_id", None) is not None
+        require_native_session = (
+            bootstrap is not None or recovering or bool(checked_ctx.required_review_evidence)
         )
         has_completed_provider_response = semantic_review.verdict in ("PASS", "REVISE") or (
             semantic_review.verdict == "BLOCKED"
@@ -1457,7 +1456,12 @@ class IndependentSubscriptionReviewerGate:
                 or "actual_model" in semantic_review.metadata
             )
         )
-        if require_native_codex_session and has_completed_provider_response:
+        malformed_recovery_response = (
+            recovering and semantic_review.metadata.get("error_code") == "malformed_proposal"
+        )
+        if require_native_session and (
+            has_completed_provider_response or malformed_recovery_response
+        ):
             actual_session = semantic_review.metadata.get("response_id")
             excluded_lower = {
                 session.casefold()
@@ -1470,9 +1474,8 @@ class IndependentSubscriptionReviewerGate:
                 if session
             }
             is_synthetic = isinstance(actual_session, str) and (
-                actual_session.startswith("codex-rev-")
-                or actual_session.startswith("rev-sess-")
-                or actual_session == default_sess
+                actual_session.casefold().startswith(("codex-rev-", "agy-rev-", "rev-sess-"))
+                or actual_session.casefold() == reviewer_session_id.casefold()
             )
             if (
                 not isinstance(actual_session, str)
@@ -1480,7 +1483,7 @@ class IndependentSubscriptionReviewerGate:
                 or is_synthetic
                 or actual_session.casefold() in excluded_lower
             ):
-                if bootstrap is not None or getattr(checked_ctx, "recovery_approval_id", None):
+                if bootstrap is not None or recovering:
                     raise ValueError("native Codex reviewer session is unverified or shared")
                 return self._fail_closed(
                     context=checked_ctx,
@@ -1499,7 +1502,7 @@ class IndependentSubscriptionReviewerGate:
                     gate_outcome="BLOCKED",
                     rejection_code="SHARED_SESSION_REJECTED",
                     reason=(
-                        "External Codex review requires a verified provider-observed "
+                        "External review requires a verified provider-observed "
                         "session identity distinct from worker, planner, and excluded sessions."
                     ),
                 )

@@ -95,10 +95,9 @@ class IndependentLLMReviewer:
                     return result
                 while True:
                     record = self.store.load(request)
-                    if record.stage in ("PLANNED", "INVALID"):
+                    attempts_left = record.calls < self.config.schema_retries + 1
+                    if record.stage == "PLANNED" or (record.stage == "INVALID" and attempts_left):
                         self._current(caller_context, request)
-                        if record.calls >= self.config.schema_retries + 1:
-                            raise LLMProposalError()
                         calls = record.calls + 1
                         self.store.intent(request, calls)
                         self._count("durable_call_intents")
@@ -156,36 +155,36 @@ class IndependentLLMReviewer:
                         raw = LLMReviewRawResult.model_validate(raw)
                         if raw.status == "completed":
                             self._count("completed_provider_responses")
-                        raw = self.store.received(request, raw, calls)
+                        launch_confirmed = launch_observed[0] if has_hook else None
+                        raw = self.store.received(
+                            request, raw, calls, launch_confirmed=launch_confirmed
+                        )
                     else:
                         raw = self.store.raw(request, record)
+                        launch_confirmed = record.launch_confirmed
                     try:
                         current = self._current(caller_context, request)
                         result = normalize(current, request, raw)
-                        if has_hook:
-                            result = result.model_copy(
-                                update=dict(
-                                    metadata=result.metadata
-                                    | dict(
-                                        launch_confirmed=bool(launch_observed[0]),
-                                        pre_launch_failure=False,
-                                    )
-                                )
-                            )
                         self._current(caller_context, request)
-                        self.store.complete(request, result)
-                        return result
                     except LLMProposalError:
                         self.store.invalid(request)
-                        if self.store.load(request).calls >= self.config.schema_retries + 1:
-                            result = infrastructure_result(context, request, "malformed_proposal")
-                            self.store.complete(request, result)
-                            return result
+                        if self.store.load(request).calls < self.config.schema_retries + 1:
+                            continue
+                        result = infrastructure_result(
+                            context, request, "malformed_proposal", raw=raw
+                        )
                     except LLMReviewError as exc:
                         code = exc.code if exc.code in _CODES else "service"
                         result = infrastructure_result(context, request, code)
-                        self.store.complete(request, result)
-                        return result
+                    if launch_confirmed is not None:
+                        result = result.model_copy(
+                            update=dict(
+                                metadata=result.metadata
+                                | dict(launch_confirmed=launch_confirmed, pre_launch_failure=False)
+                            )
+                        )
+                    self.store.complete(request, result)
+                    return result
         except LLMConfigurationError:
             raise
         except Exception as exc:

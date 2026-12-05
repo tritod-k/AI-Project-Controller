@@ -50,6 +50,12 @@ ALLOWED_SUBSCRIPTION_REVIEW_MODES: frozenset[str] = frozenset(
     {"codex_subscription", "antigravity_subscription"}
 )
 
+
+def _agy_observed_session(result: Mapping[str, Any]) -> str | None:
+    session = result.get("conversation_id")
+    return session.strip() or None if isinstance(session, str) else None
+
+
 _PLAN_READONLY_ALLOW_RULES: tuple[str, ...] = (
     "read_file(*)",
     "grep_search(*)",
@@ -574,7 +580,7 @@ class AntigravitySubscriptionReviewerTransport:
             raise LLMReviewError("auth")
 
         response_text = ""
-        conv_id = session_id
+        conv_id = None
         for line in (stdout_b or b"").decode("utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
@@ -585,7 +591,7 @@ class AntigravitySubscriptionReviewerTransport:
             if isinstance(frame, dict) and frame.get("event") == "result":
                 res = frame.get("result") or {}
                 if isinstance(res, dict):
-                    conv_id = str(res.get("conversation_id") or session_id)
+                    conv_id = _agy_observed_session(res)
                     response_text = str(res.get("response") or "").strip()
         if response_text.startswith("```"):
             lines = [ln for ln in response_text.splitlines() if not ln.strip().startswith("```")]

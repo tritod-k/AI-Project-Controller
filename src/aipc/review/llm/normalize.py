@@ -57,7 +57,7 @@ def metadata(request, raw=None):
     )
 
 
-def infrastructure_result(context, request, code):
+def infrastructure_result(context, request, code, *, raw=None):
     phase = next(p for p in context.project.phases if p.id == context.task.phase_id)
     return ReviewResult(
         schema_version="1.0",
@@ -78,7 +78,7 @@ def infrastructure_result(context, request, code):
         required_fixes=[],
         risks=["Independent review infrastructure requires resolution; preserve the attempt."],
         next_phase_allowed=False,
-        metadata=metadata(request) | dict(error_code=code),
+        metadata=metadata(request, raw) | dict(error_code=code),
     )
 
 

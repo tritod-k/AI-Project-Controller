@@ -604,10 +604,7 @@ class TrustedHarnessManifest(CanonicalRecord):
                     f"{TRUSTED_HARNESS_TAMPER_DETECTED}: docker_container backend requires "
                     "an immutable sha256 approved_container_image"
                 )
-            if self.execution_assurance_class not in (
-                None,
-                "deterministic_isolated_execution_evidence",
-            ):
+            if self.execution_assurance_class != "deterministic_isolated_execution_evidence":
                 raise ValueError(
                     f"{TRUSTED_HARNESS_TAMPER_DETECTED}: invalid execution_assurance_class "
                     "for docker_container"
@@ -1118,6 +1115,17 @@ def _verify_manifest_integrity(
 ) -> list[RewardHackingFinding]:
     """Verify manifest policy digest and trusted manifest storage boundary."""
     findings: list[RewardHackingFinding] = []
+    if (
+        manifest.execution_backend == "docker_container"
+        and manifest.execution_assurance_class != "deterministic_isolated_execution_evidence"
+    ):
+        findings.append(
+            RewardHackingFinding(
+                rule_id="MANIFEST_ASSURANCE_CLASS_INVALID",
+                file_path="manifest",
+                description=f"{TRUSTED_HARNESS_TAMPER_DETECTED}: invalid execution_assurance_class",
+            )
+        )
     if manifest.manifest_authority not in ("trusted_operator", "stable_controller"):
         findings.append(
             RewardHackingFinding(
@@ -1275,10 +1283,7 @@ class CriterionExecutionReceipt(CanonicalRecord):
                 raise ValueError(
                     "docker_container receipt requires container_image_digest and command_executed"
                 )
-            if self.execution_assurance_class not in (
-                None,
-                "deterministic_isolated_execution_evidence",
-            ):
+            if self.execution_assurance_class != "deterministic_isolated_execution_evidence":
                 raise ValueError("invalid execution_assurance_class for docker_container receipt")
         else:
             if self.container_image_digest is not None:
@@ -1441,6 +1446,11 @@ def verify_authenticated_criterion_execution(
 
     if manifest.execution_backend == "docker_container":
         if (
+            manifest.execution_assurance_class != "deterministic_isolated_execution_evidence"
+            or retained_rec.execution_assurance_class != manifest.execution_assurance_class
+        ):
+            raise ValueError("criterion execution_assurance_class mismatch")
+        if (
             retained_rec.execution_backend != "docker_container"
             or retained_rec.container_image_digest != manifest.approved_container_image
             or retained_rec.command_executed != _canonical_container_criterion_command(exp_node)
@@ -1453,7 +1463,7 @@ def verify_authenticated_criterion_execution(
         or retained_rec.container_image_digest is not None
     ):
         raise ValueError("host_sandbox manifest rejected docker_container criterion receipt")
-    if (
+    elif (
         manifest.execution_assurance_class is not None
         and retained_rec.execution_assurance_class != manifest.execution_assurance_class
     ):

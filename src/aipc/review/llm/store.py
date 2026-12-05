@@ -33,6 +33,7 @@ class AuditRecord(CanonicalRecord):
     calls: StrictInt = Field(default=0, ge=0, le=3)
     raw_ref: str | None = None
     raw_digest: Digest | None = None
+    launch_confirmed: bool | None = None
     review: ReviewResult | None = None
     review_digest: Digest | None = None
 
@@ -201,11 +202,17 @@ class ReviewStore:
         self.save(
             request,
             previous.model_copy(
-                update=dict(stage="CALL_INTENT", calls=calls, raw_ref=None, raw_digest=None)
+                update=dict(
+                    stage="CALL_INTENT",
+                    calls=calls,
+                    raw_ref=None,
+                    raw_digest=None,
+                    launch_confirmed=None,
+                )
             ),
         )
 
-    def received(self, request, raw, calls):
+    def received(self, request, raw, calls, *, launch_confirmed=None):
         self.assert_owned(request)
         previous = self.load(request)
         if previous is None or previous.stage != "CALL_INTENT" or previous.calls != calls:
@@ -219,7 +226,12 @@ class ReviewStore:
         self.save(
             request,
             previous.model_copy(
-                update=dict(stage="RECEIVED", raw_ref=path.name, raw_digest=digest(raw))
+                update=dict(
+                    stage="RECEIVED",
+                    raw_ref=path.name,
+                    raw_digest=digest(raw),
+                    launch_confirmed=launch_confirmed,
+                )
             ),
         )
         return raw

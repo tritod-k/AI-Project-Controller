@@ -449,6 +449,13 @@ def test_ptm1_assurance_class_tamper_and_host_compat(tmp_path):
         command_executed=_canonical_container_criterion_command(node),
     )
     assert rcpt_ok.execution_assurance_class == "deterministic_isolated_execution_evidence"
+    for artifact in (m_docker, rcpt_ok):
+        unclassified = artifact.model_dump(mode="json")
+        del unclassified["execution_assurance_class"]
+        if artifact is m_docker:
+            unclassified["manifest_digest"] = None
+        with pytest.raises(ValueError, match="execution_assurance_class"):
+            type(artifact).model_validate(unclassified)
     keyring = TrustedExecutionKeyring.load_existing(_default_keyring_path(m_docker))
     assert keyring is not None
     raw = json.loads(rec_path.read_text(encoding="utf-8"))
@@ -458,7 +465,7 @@ def test_ptm1_assurance_class_tamper_and_host_compat(tmp_path):
     raw["key_id"] = kid
     raw["controller_mac"] = mac
     rec_path.write_text(json.dumps(raw), encoding="utf-8")
-    with pytest.raises(ValueError, match="execution_assurance_class mismatch"):
+    with pytest.raises(ValueError, match="execution_assurance_class"):
         verify_authenticated_criterion_execution(
             manifest=m_docker,
             workspace_root=repo,

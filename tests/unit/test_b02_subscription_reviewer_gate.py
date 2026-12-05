@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -31,6 +33,7 @@ from aipc.review.llm import (
     LLMReviewRequest,
     SubscriptionReviewerConfig,
 )
+from aipc.review.subscription_reviewer_gate import build_cli_subscription_reviewer_transport_factory
 
 pytest_plugins = ("tests.review.conftest",)
 
@@ -361,6 +364,66 @@ def test_b02_rejects_shared_session_self_review_mutable_and_workspace_mutation(
     assert mut_dec.gate_outcome == "BLOCKED"
     assert mut_dec.session_audit.workspace_mutated is True
     assert mut_dec.session_audit.rejection_code == "REVIEWER_MUTATED_CANDIDATE_WORKSPACE"
+
+
+@pytest.mark.parametrize(
+    "conversation",
+    [None, "agy-rev-local", "worker-sess-agy-001", "excluded-session", "provider-session"],
+)
+def test_external_agy_requires_observed_conversation(b02_ctx, tmp_path, conversation):
+    async def simulated_exec(argv, cwd, env, stdin_text, timeout, *, on_launch=None):
+        on_launch()
+        prompt = argv[argv.index("-p") + 1]
+        request_id = re.search(r'"review_request_id"\s*:\s*"([0-9a-f]{64})"', prompt).group(1)
+        result = {
+            "request_id": request_id,
+            "verdict": "BLOCKED",
+            "criteria": [
+                {
+                    "criterion_id": c.id,
+                    "status": "FAIL",
+                    "reason": "Blocked",
+                    "evidence_ids": ["git_diff", "test_log"],
+                    "required_fix": "Verify",
+                }
+                for c in b02_ctx.project.phases[0].acceptance_criteria
+            ],
+            "risks": [],
+            "blocker": "Blocked",
+        }
+        return (
+            0,
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {"conversation_id": conversation, "response": json.dumps(result)},
+                }
+            ),
+            "",
+        )
+
+    gate = IndependentSubscriptionReviewerGate(
+        config=SubscriptionReviewerGateConfig(
+            candidate_worktree=b02_ctx.task.workspace,
+            evidence_output_dir=str(tmp_path / "evidence"),
+            independence_policy="prefer_cross_provider",
+        ),
+        role_registry=_registry(codex_qualified=False),
+        transport_factory=build_cli_subscription_reviewer_transport_factory(
+            subprocess_exec=simulated_exec,
+            agy_executable=tmp_path / "fake-agy",
+        ),
+    )
+    decision = gate.evaluate(
+        b02_ctx.model_copy(update={"required_review_evidence": ("git_diff", "test_log")}),
+        expected_candidate_sha=b02_ctx.checkpoint.git_commit,
+        additional_excluded_sessions=("excluded-session",),
+    )
+    assert decision.gate_outcome == "BLOCKED"
+    if conversation == "provider-session":
+        assert decision.session_audit.reviewer_session_id == conversation
+    else:
+        assert decision.session_audit.rejection_code == "SHARED_SESSION_REJECTED"
 
 
 def test_b02_same_provider_fallback_labels_reduced_independence_and_escalates_high_risk(

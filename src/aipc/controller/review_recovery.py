@@ -682,6 +682,47 @@ def _recovery_result(
     return result
 
 
+def _received_recovery_session(output, approval, workspace_claim, controller_claim):
+    from aipc.review.context import digest
+    from aipc.review.llm.models import LLMReviewRawResult
+    from aipc.review.llm.store import AuditRecord
+
+    if not workspace_claim.is_file() or not controller_claim.is_file():
+        return None
+    claim_bytes = _read(workspace_claim)
+    if claim_bytes != _read(controller_claim):
+        return None
+    claim = json.loads(claim_bytes)
+    request_id = claim.get("request_id")
+    if (
+        claim.get("approval_id") != approval.approval_id
+        or not isinstance(request_id, str)
+        or len(request_id) != 64
+        or any(character not in "0123456789abcdef" for character in request_id)
+    ):
+        return None
+    records = tuple((output / "llm_reviews").glob(f"*/{request_id}/record.json"))
+    if len(records) != 1:
+        return None
+    path = records[0]
+    record = AuditRecord.model_validate_json(_read(path))
+    if (
+        record.stage not in ("RECEIVED", "INVALID", "COMPLETED")
+        or record.request_id != request_id
+        or record.calls != 1
+        or record.raw_ref != "raw-01.json"
+    ):
+        return None
+    raw = LLMReviewRawResult.model_validate_json(_read(path.with_name("raw-01.json")))
+    if (
+        raw.request_id != request_id
+        or raw.status != "completed"
+        or digest(raw) != record.raw_digest
+    ):
+        return None
+    return path.parent.parent.name
+
+
 def run_review_recovery(
     trust_path: Path, expected_trust_sha256: str, *, transport_factory: Callable | None = None
 ) -> dict:
@@ -764,7 +805,18 @@ def run_review_recovery(
             raise ControllerError(
                 "review context or Docker artifact differs from authenticated evidence"
             )
-        if output.exists() and any(output.iterdir()):
+        existing_output = output.exists() and any(output.iterdir())
+        gate_receipt = output / (
+            f"b02_reviewer_gate_{approval.task_id}_att_{approval.attempt:02d}.json"
+        )
+        resume_session = None
+        if (
+            existing_output
+            and not os.path.lexists(gate_receipt)
+            and not os.path.lexists(settlement_path)
+        ):
+            resume_session = _received_recovery_session(output, approval, claim, controller_claim)
+        if existing_output and resume_session is None:
             return _recovery_result(
                 output,
                 approval,
@@ -775,7 +827,9 @@ def run_review_recovery(
                 trust.authority_sha256,
                 controller_claim,
             )
-        if os.path.lexists(settlement_path) or os.path.lexists(controller_claim):
+        if resume_session is None and (
+            os.path.lexists(settlement_path) or os.path.lexists(controller_claim)
+        ):
             raise ControllerError("claimed recovery has missing runtime evidence; replay denied")
         report = qualify_codex_subscription_runtime()
         if not report.available or report.role_eligibility["reviewer"] != "QUALIFIED":
@@ -813,6 +867,7 @@ def run_review_recovery(
                 worker_session_id=worker.session_id,
                 planner_session_id=prior.session_audit.planner_session_id,
                 additional_excluded_sessions=(prior.session_audit.reviewer_session_id,),
+                proposed_reviewer_session_id=resume_session,
                 read_only_sandbox=True,
                 explicit_binding_id=approval.reviewer_binding_id,
             )

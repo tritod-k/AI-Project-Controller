@@ -24,6 +24,7 @@ from aipc.controller.review_recovery import (
     ReviewRecoveryApproval,
     ReviewRecoveryTrust,
     _active,
+    _received_recovery_session,
     _recovery_result,
     read_recovery_approval,
     sign_review_recovery,
@@ -243,7 +244,16 @@ def test_r4_01_antigravity_and_non_hook_transport_semantics(b02_ctx, tmp_path): 
     assert res_http.metadata["launch_confirmed"] is False
 
 
-def test_r4_02_blocked_recovery_settlement_and_identity_rejections(b02_ctx, tmp_path):  # noqa: F811
+@pytest.mark.parametrize(
+    ("malformed", "replay_received"), [(False, False), (True, False), (True, True)]
+)
+def test_r4_02_blocked_recovery_settlement_and_identity_rejections(
+    b02_ctx,
+    tmp_path,
+    malformed,
+    replay_received,
+    monkeypatch,  # noqa: F811
+):
     sha = b02_ctx.checkpoint.git_commit
     ws = Path(b02_ctx.task.workspace)
     cids = tuple(c.id for c in b02_ctx.project.phases[0].acceptance_criteria)
@@ -271,7 +281,7 @@ def test_r4_02_blocked_recovery_settlement_and_identity_rejections(b02_ctx, tmp_
         if on_launch is not None:
             on_launch()
         req_id = re.search(r'"review_request_id"\s*:\s*"([0-9a-f]{64})"', stdin_text).group(1)
-        return 0, _codex_jsonl(provider_uuid, req_id, "BLOCKED", cids), ""
+        return 0, _codex_jsonl(provider_uuid, req_id, "BLOCKED", () if malformed else cids), ""
 
     gate = IndependentSubscriptionReviewerGate(
         config=SubscriptionReviewerGateConfig(
@@ -311,29 +321,56 @@ def test_r4_02_blocked_recovery_settlement_and_identity_rejections(b02_ctx, tmp_
         review_result=SimpleNamespace(verdict="REVISE"),
     )
     tok = _active.set((approval, claim_path, ctrl_claim))
-    try:
-        dec = gate.evaluate(
+
+    def evaluate():
+        return gate.evaluate(
             ctx,
             expected_candidate_sha=sha,
             worker_agent_id=ctx.agent_result.agent_id,
             worker_provider_family="google_antigravity",
             worker_session_id="worker-sess-01",
             additional_excluded_sessions=("prior-rev-sess",),
+            proposed_reviewer_session_id="r5-recovery-correlation",
             read_only_sandbox=True,
             explicit_binding_id="reviewer-codex-strict",
         )
+
+    class InterruptedAfterReceipt(BaseException):
+        pass
+
+    try:
+        if replay_received:
+            from aipc.review.llm.store import ReviewStore
+
+            received = ReviewStore.received
+
+            def persist_and_interrupt(self, *args, **kwargs):
+                received(self, *args, **kwargs)
+                raise InterruptedAfterReceipt
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ReviewStore, "received", persist_and_interrupt)
+                with pytest.raises(InterruptedAfterReceipt):
+                    evaluate()
+            assert (
+                _received_recovery_session(output, approval, claim_path, ctrl_claim)
+                == "r5-recovery-correlation"
+            )
+        dec = evaluate()
     finally:
         _active.reset(tok)
 
     assert calls == 1 and dec.gate_outcome == "BLOCKED"
     assert dec.session_audit.reviewer_session_id == provider_uuid
-    assert (
+    assert malformed or (
         dec.phase_gate_decision is not None and dec.phase_gate_decision.next_phase_allowed is False
     )
+    assert not dec.review_result.next_phase_allowed
     settled = _recovery_result(
         output, approval, prior, ctx, settlement_path, key, "a" * 64, ctrl_claim, live_decision=dec
     )
     assert settled["gate_outcome"] == "BLOCKED"
+    assert settled["durable_call_claims"] == settled["received_provider_responses"] == 1
     assert settled["completed_provider_responses"] == 1
     assert settled["confirmed_process_launches"] == 1
     assert settled["ambiguous_or_interrupted_outcomes"] == 0
@@ -351,6 +388,7 @@ def test_r4_02_blocked_recovery_settlement_and_identity_rejections(b02_ctx, tmp_
         )
         == settled
     )
+    assert calls == 1
 
     # Excluded provider session on BLOCKED must be rejected
     out_ex = tmp_path / "rec_ex"
