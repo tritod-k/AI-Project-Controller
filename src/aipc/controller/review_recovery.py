@@ -145,16 +145,22 @@ def read_recovery_approval(trust: ReviewRecoveryTrust, engine_root: Path) -> Rev
     )
     approval = signed.approval
     now = datetime.now(UTC)
+    from aipc.evidence.native_verification import verify_clean_git_checkout
+
     if (
         approval.commander_id != trust.commander_id
         or not approval.issued_at <= now < approval.expires_at
         or approval.expires_at - approval.issued_at > timedelta(days=1)
-        or approval.engine_sha != git_read(engine_root, "rev-parse", "HEAD").decode().strip()
-        or git_read(engine_root, "status", "--porcelain")
     ):
         raise ControllerError(
             "review recovery authority expired or does not bind this clean Engine"
         )
+    try:
+        verify_clean_git_checkout(engine_root, expected_sha=approval.engine_sha)
+    except ValueError as exc:
+        raise ControllerError(
+            "review recovery authority expired or does not bind this clean Engine"
+        ) from exc
     key = load_operator_hmac_key(
         trust.private_signer_file,
         forbidden_roots=(
@@ -304,13 +310,18 @@ def _terminal_inputs(trust: ReviewRecoveryTrust, approval: ReviewRecoveryApprova
         or reservation.status != "CONSUMED"
         or reservation.consumed_attempt_id != attempt.attempt_id
         or reservation.operation_id != attempt.operation_id
-        or git_read(trust.candidate_root, "rev-parse", "HEAD").decode().strip()
-        != approval.candidate_sha
-        or git_read(trust.candidate_root, "status", "--porcelain")
     ):
         raise ControllerError(
             "review recovery requires the exact terminal, accounted Worker attempt"
         )
+    from aipc.evidence.native_verification import verify_clean_git_checkout
+
+    try:
+        verify_clean_git_checkout(trust.candidate_root, expected_sha=approval.candidate_sha)
+    except ValueError as exc:
+        raise ControllerError(
+            "review recovery requires the exact terminal, accounted Worker attempt"
+        ) from exc
     worker_dir = (
         receipts / f"{approval.task_id}-worker-att-{approval.attempt:02d}" / approval.task_id
     )
@@ -594,6 +605,19 @@ def _recovery_result(
         )
     ):
         raise ControllerError("settled native review receipt disagrees with authenticated recovery")
+    observed_response = _observed_recovery_response(output, decision, claim, excluded_sessions)
+    if (
+        decision.gate_outcome == "BLOCKED"
+        and observed_response
+        and (
+            decision.review_result.next_phase_allowed
+            or (
+                decision.phase_gate_decision is not None
+                and decision.phase_gate_decision.next_phase_allowed
+            )
+        )
+    ):
+        raise ControllerError("settled BLOCKED recovery must not authorize next phase")
     settlement = {
         "authority_sha256": authority_sha256,
         "approval_id": approval.approval_id,
@@ -601,7 +625,7 @@ def _recovery_result(
         "context_sha256": digest(context),
         "gate_sha256": sha256(raw),
         "claim_sha256": sha256(claim_raw) if claim_raw is not None else None,
-        **_observed_recovery_response(output, decision, claim, excluded_sessions),
+        **observed_response,
     }
     if live_decision is None:
         _verify_settlement(settlement_path, settlement_key, settlement)
@@ -613,20 +637,21 @@ def _recovery_result(
     durable_claims = int(claim is not None)
     pre_launch_failures = int(bool(meta.get("pre_launch_failure")))
     received_responses = int(bool(meta.get("response_id")))
-    completed_responses = int(
-        bool(meta.get("response_id")) and decision.gate_outcome in ("PASS", "REVISE")
-    )
+    completed_responses = int(bool(observed_response))
     if pre_launch_failures:
         confirmed_launches = 0
-    elif (
-        bool(meta.get("launch_confirmed"))
-        or received_responses
-        or decision.gate_outcome in ("PASS", "REVISE")
-    ):
-        confirmed_launches = durable_claims
+    elif bool(meta.get("launch_confirmed")) or received_responses:
+        confirmed_launches = durable_claims or 1
     else:
-        confirmed_launches = durable_claims if meta.get("error_code") not in ("sdk_missing",) else 0
-    ambiguous_outcomes = max(0, confirmed_launches - received_responses)
+        confirmed_launches = 0
+    if pre_launch_failures:
+        ambiguous_outcomes = 0
+    elif confirmed_launches > received_responses:
+        ambiguous_outcomes = confirmed_launches - received_responses
+    elif durable_claims > received_responses:
+        ambiguous_outcomes = durable_claims - received_responses
+    else:
+        ambiguous_outcomes = 0
     result = dict(
         approval_id=approval.approval_id,
         gate_outcome=decision.gate_outcome,

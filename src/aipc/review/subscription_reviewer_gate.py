@@ -79,6 +79,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -587,6 +588,8 @@ async def _run_sanitized_subprocess_exec(
     env: Mapping[str, str],
     stdin_text: str | None,
     timeout_seconds: float,
+    *,
+    on_launch: Callable[[], None] | None = None,
 ) -> tuple[int, str, str]:
     """Execute a sanitized subprocess without shell interpolation or inherited stdin."""
     assert_child_env_isolated(env)
@@ -599,6 +602,8 @@ async def _run_sanitized_subprocess_exec(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    if on_launch is not None:
+        on_launch()
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
@@ -614,6 +619,46 @@ async def _run_sanitized_subprocess_exec(
         (stdout_b or b"").decode("utf-8", errors="replace"),
         (stderr_b or b"").decode("utf-8", errors="replace"),
     )
+
+
+async def _exec_with_launch_observer(
+    subprocess_exec: SubprocessExecCallable,
+    argv: list[str],
+    cwd: Path,
+    env: Mapping[str, str],
+    stdin_text: str | None,
+    timeout_seconds: float,
+    on_launch: Callable[[], None] | None,
+) -> tuple[int, str, str]:
+    """Propagate launch observation into subprocess execution without pre-spawn inflation."""
+    notified = False
+
+    def _notify_once() -> None:
+        nonlocal notified
+        if not notified and on_launch is not None:
+            notified = True
+            on_launch()
+
+    try:
+        params = inspect.signature(subprocess_exec).parameters
+        accepts_on_launch = "on_launch" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_on_launch = False
+
+    if accepts_on_launch:
+        return await subprocess_exec(  # type: ignore[call-arg]
+            argv,
+            cwd,
+            env,
+            stdin_text,
+            timeout_seconds,
+            on_launch=_notify_once if on_launch is not None else None,
+        )
+    result = await subprocess_exec(argv, cwd, env, stdin_text, timeout_seconds)
+    _notify_once()
+    return result
 
 
 def _strip_code_fences(text: str) -> str:
@@ -737,14 +782,14 @@ def _build_codex_cli_runner(
             argv.extend(["--output-schema", str(schema_path), "-"])
             assert_argv_no_credentials(argv)
 
-            if on_launch is not None:
-                on_launch()
-            returncode, stdout_text, stderr_text = await subprocess_exec(
+            returncode, stdout_text, stderr_text = await _exec_with_launch_observer(
+                subprocess_exec,
                 argv,
                 workspace,
                 sanitized_env,
                 prompt,
                 float(reviewer_config.llm_config.timeout_seconds),
+                on_launch,
             )
         finally:
             if schema_path is not None:
@@ -777,6 +822,7 @@ def _build_agy_cli_runner(
     *,
     subprocess_exec: SubprocessExecCallable,
     agy_executable: Path | str | None = None,
+    on_launch: Callable[[], None] | None = None,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
     """Build a fresh isolated read-only `--mode plan --sandbox` AGY CLI runner."""
 
@@ -832,12 +878,14 @@ def _build_agy_cli_runner(
         ]
         assert_argv_no_credentials(argv)
 
-        returncode, stdout_text, stderr_text = await subprocess_exec(
+        returncode, stdout_text, stderr_text = await _exec_with_launch_observer(
+            subprocess_exec,
             argv,
             workspace,
             sanitized_env,
             None,
             float(reviewer_config.llm_config.timeout_seconds),
+            on_launch,
         )
         if returncode != 0:
             raise LLMReviewError(_classify_cli_error(stderr_text))
@@ -872,6 +920,7 @@ def _build_agy_cli_runner(
             payload=payload_text or None,
         )
 
+    _run_agy_cli._handles_launch_observer = True  # type: ignore[attr-defined]
     return _run_agy_cli
 
 
@@ -912,14 +961,23 @@ def build_cli_subscription_reviewer_transport_factory(
             transport_ref.append(transport)
             return transport
         if family == "google_antigravity":
-            return AntigravitySubscriptionReviewerTransport(
+            agy_ref: list[AntigravitySubscriptionReviewerTransport] = []
+
+            def _notify_agy_launch() -> None:
+                if agy_ref and agy_ref[0]._launch_observer is not None:
+                    agy_ref[0]._launch_observer()
+
+            agy_transport = AntigravitySubscriptionReviewerTransport(
                 reviewer_config,
                 runner=_build_agy_cli_runner(
                     reviewer_config,
                     subprocess_exec=exec_fn,
                     agy_executable=agy_executable,
+                    on_launch=_notify_agy_launch,
                 ),
             )
+            agy_ref.append(agy_transport)
+            return agy_transport
         raise ValueError(
             f"Unsupported subscription reviewer provider family: '{binding.provider_family}'"
         )
@@ -1390,7 +1448,16 @@ class IndependentSubscriptionReviewerGate:
             or getattr(checked_ctx, "recovery_approval_id", None) is not None
             or (reviewer_family == "openai_codex" and bool(checked_ctx.required_review_evidence))
         )
-        if require_native_codex_session and semantic_review.verdict in ("PASS", "REVISE"):
+        has_completed_provider_response = semantic_review.verdict in ("PASS", "REVISE") or (
+            semantic_review.verdict == "BLOCKED"
+            and str(semantic_review.metadata.get("live_review_status") or "VERIFIED") == "VERIFIED"
+            and not semantic_review.metadata.get("error_code")
+            and (
+                "response_id" in semantic_review.metadata
+                or "actual_model" in semantic_review.metadata
+            )
+        )
+        if require_native_codex_session and has_completed_provider_response:
             actual_session = semantic_review.metadata.get("response_id")
             excluded_lower = {
                 session.casefold()

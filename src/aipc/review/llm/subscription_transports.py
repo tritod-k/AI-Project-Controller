@@ -232,14 +232,12 @@ class CodexSubscriptionReviewerTransport:
 
         try:
             if self._runner is not None:
+                raw_out = await self._runner(request, sanitized_env, session_id)
                 if self._launch_observer is not None and not getattr(
                     self._runner, "_handles_launch_observer", False
                 ):
                     self._launch_observer()
-                raw_out = await self._runner(request, sanitized_env, session_id)
             else:
-                if self._launch_observer is not None:
-                    self._launch_observer()
                 raw_out = await self._run_live_codex_sdk(
                     request=request,
                     workspace=workspace or Path.cwd().resolve(),
@@ -255,7 +253,7 @@ class CodexSubscriptionReviewerTransport:
                 ProviderCondition.RATE_LIMITED,
             ):
                 raise LLMReviewError("rate_limit") from exc
-            if cond == ProviderCondition.AUTH_REQUIRED:
+            if cond == getattr(ProviderCondition, "AUTH_REQUIRED", "AUTH_REQUIRED"):
                 raise LLMReviewError("auth") from exc
             if cond == ProviderCondition.UNAVAILABLE:
                 err_name = type(exc).__name__
@@ -326,6 +324,8 @@ class CodexSubscriptionReviewerTransport:
             if thread_id in self.subscription_config.worker_session_ids:
                 raise LLMConfigurationError("Codex thread ID collided with worker session")
             turn_id = await sdk_transport.start_turn(thread_id, prompt, workspace)
+            if self._launch_observer is not None:
+                self._launch_observer()
             messages: list[str] = []
             usage: dict[str, int] = {}
             async for event in sdk_transport.events(thread_id, turn_id):
@@ -451,6 +451,10 @@ class AntigravitySubscriptionReviewerTransport:
         try:
             if self._runner is not None:
                 raw_out = await self._runner(request, sanitized_env, session_id)
+                if self._launch_observer is not None and not getattr(
+                    self._runner, "_handles_launch_observer", False
+                ):
+                    self._launch_observer()
             else:
                 raw_out = await self._run_live_agy_plan(
                     request=request,
@@ -555,7 +559,14 @@ class AntigravitySubscriptionReviewerTransport:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await proc.communicate()
+        if self._launch_observer is not None:
+            self._launch_observer()
+        try:
+            stdout_b, stderr_b = await proc.communicate()
+        except (TimeoutError, asyncio.CancelledError):
+            proc.kill()
+            await proc.communicate()
+            raise
         stderr_text = (stderr_b or b"").decode("utf-8", errors="replace").lower()
         if any(k in stderr_text for k in ("quota", "resource_exhausted", "rate_limit", "429")):
             raise LLMReviewError("rate_limit")

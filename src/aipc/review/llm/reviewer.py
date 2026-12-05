@@ -123,8 +123,6 @@ class IndependentLLMReviewer:
                                 self.transport.review(request), timeout=self.config.timeout_seconds
                             )
                             if not has_hook and not launch_observed[0]:
-                                launch_observed[0] = True
-                                self._count("confirmed_process_launches")
                                 self._count("transport_invocations")
                         except (LLMReviewError, TimeoutError) as exc:
                             code = (
@@ -139,16 +137,12 @@ class IndependentLLMReviewer:
                             )
                             if pre_launch:
                                 self._count("pre_launch_failures")
-                            elif not launch_observed[0]:
-                                launch_observed[0] = True
-                                self._count("confirmed_process_launches")
-                                self._count("transport_invocations")
                             result = infrastructure_result(context, request, code)
                             result = result.model_copy(
                                 update=dict(
                                     metadata=result.metadata
                                     | dict(
-                                        launch_confirmed=not pre_launch,
+                                        launch_confirmed=bool(launch_observed[0]),
                                         pre_launch_failure=pre_launch,
                                     )
                                 )
@@ -168,6 +162,16 @@ class IndependentLLMReviewer:
                     try:
                         current = self._current(caller_context, request)
                         result = normalize(current, request, raw)
+                        if has_hook:
+                            result = result.model_copy(
+                                update=dict(
+                                    metadata=result.metadata
+                                    | dict(
+                                        launch_confirmed=bool(launch_observed[0]),
+                                        pre_launch_failure=False,
+                                    )
+                                )
+                            )
                         self._current(caller_context, request)
                         self.store.complete(request, result)
                         return result

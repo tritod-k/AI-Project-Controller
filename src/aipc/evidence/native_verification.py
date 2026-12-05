@@ -47,6 +47,40 @@ def git_read(root: Path, *args: str, data: bytes = b"") -> bytes:
         raise ValueError("could not read pinned Git objects") from error
 
 
+def verify_clean_git_checkout(
+    root: Path,
+    *,
+    expected_sha: str | None = None,
+    expected_branch: str | None = None,
+) -> str:
+    """Verify exact clean Git checkout including masked index entries without mutating it."""
+    resolved_root = Path(root).resolve()
+    toplevel = git_read(resolved_root, "rev-parse", "--show-toplevel").decode().rstrip("\r\n")
+    if Path(toplevel).resolve() != resolved_root:
+        raise ValueError("checkout root does not match Git toplevel")
+    if expected_branch is not None:
+        branch = git_read(resolved_root, "symbolic-ref", "--short", "HEAD").decode().strip()
+        if branch != expected_branch:
+            raise ValueError("checkout branch differs from authorized branch")
+    head = git_read(resolved_root, "rev-parse", "--verify", "HEAD").decode().strip()
+    if expected_sha is not None and head != expected_sha:
+        raise ValueError("checkout HEAD differs from expected SHA")
+    status = git_read(
+        resolved_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--ignore-submodules=none",
+    )
+    index_files = git_read(resolved_root, "ls-files", "-v", "-z")
+    if status or any(
+        entry[:1] == b"S" or entry[:1].islower() for entry in index_files.split(b"\0") if entry
+    ):
+        raise ValueError("checkout is dirty or contains masked index entries")
+    return head
+
+
 def git_blob_inventory(root: Path, commit: str) -> dict[str, str]:
     if not _SHA.fullmatch(commit):
         raise ValueError("exact commit SHA required")

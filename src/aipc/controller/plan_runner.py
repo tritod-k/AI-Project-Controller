@@ -109,15 +109,19 @@ def _git_clean_run(repo: Path, *args: str) -> str:
 
 
 def verify_external_checkout(plan: ExternalProjectPlan, expected_sha: str) -> None:
+    from aipc.evidence.native_verification import verify_clean_git_checkout
+
     binding = plan.external_project
-    checkout = binding.candidate_root
-    if (
-        Path(_git_clean_run(checkout, "rev-parse", "--show-toplevel")) != checkout
-        or _git_clean_run(checkout, "symbolic-ref", "--short", "HEAD") != binding.source_branch
-        or _git_clean_run(checkout, "rev-parse", "HEAD") != expected_sha
-        or _git_clean_run(checkout, "status", "--porcelain")
-    ):
-        raise ControllerError("External checkout differs from the clean authorized Candidate")
+    try:
+        verify_clean_git_checkout(
+            binding.candidate_root,
+            expected_sha=expected_sha,
+            expected_branch=binding.source_branch,
+        )
+    except ValueError as exc:
+        raise ControllerError(
+            "External checkout differs from the clean authorized Candidate"
+        ) from exc
 
 
 def _parse_pytest_summary(log_text: str) -> TestSummary | None:
@@ -719,20 +723,21 @@ def _run_approved_plan(
                 )
             except (OSError, ValueError, IndexError):
                 invalid_docker_proof = True
-        if (
-            invalid_docker_proof
-            or not real_log_text.strip()
-            or (
-                external_plan is not None
-                and (
-                    receipt.inner_halt_reason != "INNER_VERIFICATION_PASSED"
-                    or receipt.base_commit_sha != attempt_base_sha
-                    or not candidate_sha
-                    or _git_clean_run(repo_path, "rev-parse", "HEAD") != candidate_sha
-                    or _git_clean_run(repo_path, "status", "--porcelain")
-                )
-            )
-        ):
+        if external_plan is not None and not invalid_docker_proof:
+            from aipc.evidence.native_verification import verify_clean_git_checkout
+
+            if (
+                receipt.inner_halt_reason != "INNER_VERIFICATION_PASSED"
+                or receipt.base_commit_sha != attempt_base_sha
+                or not candidate_sha
+            ):
+                invalid_docker_proof = True
+            else:
+                try:
+                    verify_clean_git_checkout(repo_path, expected_sha=candidate_sha)
+                except ValueError:
+                    invalid_docker_proof = True
+        if invalid_docker_proof or not real_log_text.strip():
             blocker = (
                 "MISSING_VERIFICATION_LOG" if not real_log_text.strip() else "INVALID_CISL_EVIDENCE"
             )
