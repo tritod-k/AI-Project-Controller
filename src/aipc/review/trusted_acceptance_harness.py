@@ -1446,11 +1446,6 @@ def verify_authenticated_criterion_execution(
 
     if manifest.execution_backend == "docker_container":
         if (
-            manifest.execution_assurance_class != "deterministic_isolated_execution_evidence"
-            or retained_rec.execution_assurance_class != manifest.execution_assurance_class
-        ):
-            raise ValueError("criterion execution_assurance_class mismatch")
-        if (
             retained_rec.execution_backend != "docker_container"
             or retained_rec.container_image_digest != manifest.approved_container_image
             or retained_rec.command_executed != _canonical_container_criterion_command(exp_node)
@@ -1458,6 +1453,11 @@ def verify_authenticated_criterion_execution(
             raise ValueError(
                 "criterion execution backend, container image digest, or command mismatch"
             )
+        if (
+            manifest.execution_assurance_class != "deterministic_isolated_execution_evidence"
+            or retained_rec.execution_assurance_class != manifest.execution_assurance_class
+        ):
+            raise ValueError("criterion execution_assurance_class mismatch")
     elif (
         retained_rec.execution_backend == "docker_container"
         or retained_rec.container_image_digest is not None
