@@ -133,13 +133,17 @@ class ProposedCriterion(CanonicalRecord):
     )
 
 
+class ReviewCoverageReference(CanonicalRecord):
+    evidence_id: Identity
+    sha256: Digest
+
+
 class ReviewCoverage(CanonicalRecord):
-    evidence: Annotated[dict[Identity, Digest], Field(max_length=256)]
+    evidence: Annotated[list[ReviewCoverageReference], Field(max_length=256)]
     limitations: Annotated[list[NonBlank], Field(max_length=32)]
 
 
 class ReviewProposal(CanonicalRecord):
-    coverage: ReviewCoverage | None = None
     request_id: Digest
     verdict: Literal["PASS", "REVISE", "BLOCKED"]
     criteria: Annotated[list[ProposedCriterion], Field(min_length=1, max_length=128)]
@@ -147,3 +151,7 @@ class ReviewProposal(CanonicalRecord):
         list[Annotated[str, StringConstraints(strict=True, max_length=4096)]], Field(max_length=32)
     ]
     blocker: Annotated[str, StringConstraints(strict=True, min_length=1, max_length=4096)] | None
+
+
+class BootstrapReviewProposal(ReviewProposal):
+    coverage: ReviewCoverage | None

@@ -229,8 +229,8 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
             "Read every required criterion artifact in full from the retained evidence directory "
             "and verify its SHA-256 before evaluating the criterion. "
             "Use only indexed criterion receipt citations to record behavioral checks. "
-            "Return coverage.evidence as an object mapping each required_review_coverage "
-            "evidence ID actually reviewed in full to its verified SHA-256. "
+            "Return coverage.evidence as a list of evidence_id and sha256 records for "
+            "each required item actually reviewed in full and verified. "
             "Include any missing or incomplete inspection in coverage.limitations. "
             "An empty limitations list declares complete inspection, with no claim of attestation.",
         )

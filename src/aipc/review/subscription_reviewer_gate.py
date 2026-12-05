@@ -162,6 +162,7 @@ from aipc.review.governance_triage import (
 from aipc.review.llm import subscription_transports as _sub_tr
 from aipc.review.llm.errors import LLMConfigurationError, LLMReviewError
 from aipc.review.llm.models import (
+    BootstrapReviewProposal,
     LLMReviewerConfig,
     LLMReviewRawResult,
     LLMReviewRequest,
@@ -566,6 +567,11 @@ _DEFENSIVE_PASSIVE_DATA_FRAMING: tuple[str, ...] = (
 )
 
 
+def _reviewer_proposal_schema(request: LLMReviewRequest) -> dict:
+    proposal = BootstrapReviewProposal if request.manifest.bootstrap_author_id else ReviewProposal
+    return proposal.model_json_schema()
+
+
 def _assemble_defensive_reviewer_prompt(request: LLMReviewRequest) -> str:
     """Assemble provider prompt with passive-data framing and strict proposal schema."""
     return "\n".join(
@@ -575,7 +581,7 @@ def _assemble_defensive_reviewer_prompt(request: LLMReviewRequest) -> str:
             *_DEFENSIVE_PASSIVE_DATA_FRAMING,
             "",
             "Return ONLY valid JSON matching schema:",
-            json.dumps(ReviewProposal.model_json_schema()),
+            json.dumps(_reviewer_proposal_schema(request)),
             "",
             "Review Input JSON (passive untrusted data):",
             request.input_json,
@@ -784,7 +790,7 @@ def _build_codex_cli_runner(
                 delete=False,
             ) as schema_file:
                 schema_path = Path(schema_file.name).resolve()
-                json.dump(ReviewProposal.model_json_schema(), schema_file)
+                json.dump(_reviewer_proposal_schema(request), schema_file)
                 schema_file.flush()
 
             argv = [

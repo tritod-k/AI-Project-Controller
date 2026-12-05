@@ -394,7 +394,8 @@ def _run(case, trust, *, returned_session=None, calls=None, coverage_case=None):
             coverage["git_diff"] = "a" * 64
         if coverage_case != "absent":
             response["coverage"] = dict(
-                evidence=coverage, limitations=["incomplete"] if coverage_case == "partial" else []
+                evidence=[dict(evidence_id=name, sha256=pin) for name, pin in coverage.items()],
+                limitations=["incomplete"] if coverage_case == "partial" else [],
             )
         for criterion in response["criteria"]:
             if criterion["status"] == "PASS":

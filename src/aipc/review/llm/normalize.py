@@ -7,7 +7,7 @@ from aipc.review.bootstrap import bootstrap_coverage_digests
 from aipc.review.context import checked_context
 from aipc.review.evaluators import evaluate_criterion, test_outcome
 from aipc.review.llm.errors import LLMProposalError, LLMReviewError
-from aipc.review.llm.models import LLMReviewRawResult, ReviewProposal
+from aipc.review.llm.models import BootstrapReviewProposal, LLMReviewRawResult, ReviewProposal
 from aipc.review.llm.security import redact
 from aipc.review.models import BootstrapReviewContext, ReviewContext
 from aipc.review.reviewer import blockers
@@ -92,7 +92,9 @@ def normalize(context, request, raw):
     try:
         if raw.payload is None:
             raise ValueError("missing payload")
-        proposal = ReviewProposal.model_validate(
+        is_bootstrap = isinstance(context, BootstrapReviewContext)
+        proposal_type = BootstrapReviewProposal if is_bootstrap else ReviewProposal
+        proposal = proposal_type.model_validate(
             json.loads(raw.payload, object_pairs_hook=unique, parse_constant=invalid_constant)
         )
         context, evidence = checked_context(context)
@@ -123,16 +125,23 @@ def normalize(context, request, raw):
                     for name in rule.evidence_ids
                 ),
             )
+            declaration = proposal.coverage
+            declared = (
+                {}
+                if declaration is None
+                else {item.evidence_id: item.sha256 for item in declaration.evidence}
+            )
             if (
-                proposal.coverage is None
-                or proposal.coverage.limitations
-                or proposal.coverage.evidence != expected
+                declaration is None
+                or declaration.limitations
+                or len(declared) != len(declaration.evidence)
+                or declared != expected
             ):
                 fixes.append(
                     "Declare complete bootstrap review coverage with exact evidence digests."
                 )
             else:
-                coverage = {"bootstrap_coverage": proposal.coverage.evidence}
+                coverage = {"bootstrap_coverage": declared}
         for definition in phase.acceptance_criteria:
             assessment = assessments[definition.id]
             if (
