@@ -205,11 +205,28 @@ def test_container_execution_isolation_flags_and_fail_closed_docker_unavailable(
     assert len(mounts) == 1 and mounts[0].endswith(":/snapshot:ro")
     assert str(repo.resolve()) not in mounts[0]
     assert str(priv.resolve()) not in mounts[0]
+    for env_pair in (
+        "HOME=/tmp/scratch",
+        "TMPDIR=/tmp/scratch",
+        "TEMP=/tmp/scratch",
+        "TMP=/tmp/scratch",
+        "AIPC_SCRATCH_DIR=/tmp/scratch",
+        "PYTHONPATH=/snapshot/src",
+    ):
+        assert env_pair in cmd
+    assert cmd[cmd.index("-w") + 1] == "/snapshot"
+    bootstrap_src = cmd[-1]
+    assert "copytree" not in bootstrap_src
+    assert "/tmp/work" not in bootstrap_src
+    assert "pathlib.Path('/snapshot')" in bootstrap_src
+    assert "cwd='/snapshot'" in bootstrap_src
 
+    assert manifest.execution_assurance_class == "deterministic_isolated_execution_evidence"
     (rcpt,) = receipts
     assert rcpt.passed is True
     assert rcpt.execution_backend == "docker_container"
     assert rcpt.container_image_digest == IMG_A
+    assert rcpt.execution_assurance_class == "deterministic_isolated_execution_evidence"
     assert rcpt.command_executed == _canonical_container_criterion_command(node)
 
     verified, _ = verify_authenticated_criterion_execution(
@@ -360,6 +377,88 @@ def test_container_receipt_tamper_and_backend_confusion_rejected(tmp_path):
     raw["controller_mac"] = mac
     rec_path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="backend, container image digest, or command mismatch"):
+        verify_authenticated_criterion_execution(
+            manifest=m_docker,
+            workspace_root=repo,
+            candidate_sha=sha,
+            criterion_id="AC-1",
+            task_id="t1",
+            phase_id="p1",
+            attempt=1,
+            expected_node=node,
+            observed_source_tree_sha256=tree_sha,
+        )
+
+
+def test_ptm1_assurance_class_tamper_and_host_compat(tmp_path):
+    repo = tmp_path / "repo"
+    sha = _init_repo(repo)
+    priv = tmp_path / "priv"
+    priv.mkdir()
+    node = "tests/acceptance/test_ok.py::test_ok"
+    m_host = build_trusted_harness_manifest(
+        project_id="p-cont",
+        milestone_id="milestone-c",
+        workspace=repo,
+        protected_rel_paths=("tests/acceptance/test_ok.py",),
+        required_criterion_ids=("AC-1",),
+        criterion_test_nodes={"AC-1": (node,)},
+        trusted_manifest_file=priv / "m_host.json",
+    )
+    assert m_host.execution_assurance_class is None
+    assert "execution_assurance_class" not in m_host.model_dump(mode="json")
+    with pytest.raises(ValueError, match="docker assurance class is only valid"):
+        build_trusted_harness_manifest(
+            project_id="p-cont",
+            milestone_id="milestone-c",
+            workspace=repo,
+            protected_rel_paths=("tests/acceptance/test_ok.py",),
+            required_criterion_ids=("AC-1",),
+            criterion_test_nodes={"AC-1": (node,)},
+            trusted_manifest_file=priv / "m_bad_host.json",
+            execution_assurance_class="deterministic_isolated_execution_evidence",
+        )
+    m_docker = build_trusted_harness_manifest(
+        project_id="p-cont",
+        milestone_id="milestone-c",
+        workspace=repo,
+        protected_rel_paths=("tests/acceptance/test_ok.py",),
+        required_criterion_ids=("AC-1",),
+        criterion_test_nodes={"AC-1": (node,)},
+        trusted_manifest_file=priv / "m_docker.json",
+        execution_backend="docker_container",
+        approved_container_image=IMG_A,
+    )
+    log = f"{node} PASSED [100%]\n1 passed in 0.01s\n"
+    tree_sha = "d" * 64
+    rcpt_ok, rec_path = record_trusted_criterion_execution(
+        m_docker,
+        criterion_id="AC-1",
+        candidate_sha=sha,
+        test_node_id=node,
+        passed=True,
+        exit_code=0,
+        execution_log=log,
+        phase_id="p1",
+        task_id="t1",
+        attempt=1,
+        source_tree_sha256=tree_sha,
+        test_file_sha256=m_docker.pinned_file_sha256["tests/acceptance/test_ok.py"],
+        execution_backend="docker_container",
+        container_image_digest=IMG_A,
+        command_executed=_canonical_container_criterion_command(node),
+    )
+    assert rcpt_ok.execution_assurance_class == "deterministic_isolated_execution_evidence"
+    keyring = TrustedExecutionKeyring.load_existing(_default_keyring_path(m_docker))
+    assert keyring is not None
+    raw = json.loads(rec_path.read_text(encoding="utf-8"))
+    stripped = rcpt_ok.model_copy(update={"execution_assurance_class": None})
+    kid, mac = keyring.sign(m_docker, stripped)
+    raw["receipt"] = stripped.model_dump(mode="json")
+    raw["key_id"] = kid
+    raw["controller_mac"] = mac
+    rec_path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="execution_assurance_class mismatch"):
         verify_authenticated_criterion_execution(
             manifest=m_docker,
             workspace_root=repo,

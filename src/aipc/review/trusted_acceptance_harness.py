@@ -436,6 +436,10 @@ def assert_milestone_c_scope_authorized(
 
 _CONTROLLER_TEST_ROOT = "tests/_aipc_controller"
 ExecutionBackend = Literal["host_sandbox", "docker_container"]
+ExecutionAssuranceClass = Literal[
+    "host_sandbox_restricted",
+    "deterministic_isolated_execution_evidence",
+]
 ContainerImageDigest = Annotated[str, Field(strict=True, pattern=r"^sha256:[0-9a-f]{64}$")]
 
 
@@ -464,6 +468,7 @@ def _compute_manifest_digest(
     controller_tests: Mapping[str, tuple[str, str]] | None = None,
     execution_backend: ExecutionBackend = "host_sandbox",
     approved_container_image: str | None = None,
+    execution_assurance_class: ExecutionAssuranceClass | None = None,
 ) -> str:
     """Compute canonical SHA-256 digest over TrustedHarnessManifest policy fields."""
     norm_nodes = _normalize_criterion_test_nodes(criterion_test_nodes)
@@ -489,6 +494,8 @@ def _compute_manifest_digest(
         payload = (*payload, dict(controller_tests))
     if execution_backend != "host_sandbox" or approved_container_image is not None:
         payload = (*payload, execution_backend, approved_container_image)
+    if execution_assurance_class is not None:
+        payload = (*payload, execution_assurance_class)
     encoded = json.dumps(
         payload,
         sort_keys=True,
@@ -520,6 +527,7 @@ class TrustedHarnessManifest(CanonicalRecord):
     controller_tests: dict[str, tuple[NonBlank, NonBlank]] = Field(default_factory=dict)
     execution_backend: ExecutionBackend = "host_sandbox"
     approved_container_image: ContainerImageDigest | None = None
+    execution_assurance_class: ExecutionAssuranceClass | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_controller_inventory(self, handler):
@@ -529,6 +537,8 @@ class TrustedHarnessManifest(CanonicalRecord):
         if self.execution_backend == "host_sandbox" and self.approved_container_image is None:
             data.pop("execution_backend", None)
             data.pop("approved_container_image", None)
+        if self.execution_assurance_class is None:
+            data.pop("execution_assurance_class", None)
         return data
 
     @field_validator("criterion_test_nodes", mode="before")
@@ -594,11 +604,25 @@ class TrustedHarnessManifest(CanonicalRecord):
                     f"{TRUSTED_HARNESS_TAMPER_DETECTED}: docker_container backend requires "
                     "an immutable sha256 approved_container_image"
                 )
-        elif self.approved_container_image is not None:
-            raise ValueError(
-                f"{TRUSTED_HARNESS_TAMPER_DETECTED}: approved_container_image is only "
-                "valid for docker_container execution_backend"
-            )
+            if self.execution_assurance_class not in (
+                None,
+                "deterministic_isolated_execution_evidence",
+            ):
+                raise ValueError(
+                    f"{TRUSTED_HARNESS_TAMPER_DETECTED}: invalid execution_assurance_class "
+                    "for docker_container"
+                )
+        else:
+            if self.approved_container_image is not None:
+                raise ValueError(
+                    f"{TRUSTED_HARNESS_TAMPER_DETECTED}: approved_container_image is only "
+                    "valid for docker_container execution_backend"
+                )
+            if self.execution_assurance_class == "deterministic_isolated_execution_evidence":
+                raise ValueError(
+                    f"{TRUSTED_HARNESS_TAMPER_DETECTED}: docker assurance class is only "
+                    "valid for docker_container execution_backend"
+                )
         if self.manifest_digest is not None:
             expected_digest = _compute_manifest_digest(
                 self.manifest_id,
@@ -616,6 +640,7 @@ class TrustedHarnessManifest(CanonicalRecord):
                 self.controller_tests,
                 self.execution_backend,
                 self.approved_container_image,
+                self.execution_assurance_class,
             )
             if self.manifest_digest != expected_digest:
                 raise ValueError(f"{TRUSTED_HARNESS_TAMPER_DETECTED}: manifest_digest mismatch")
@@ -799,9 +824,10 @@ def _run_container_criterion_node(
     canonical_cmd = _canonical_container_criterion_command(norm_node)
     bootstrap = "\n".join(
         [
-            "import hashlib, pathlib, shutil, subprocess, sys",
-            "shutil.copytree('/snapshot', '/tmp/work', symlinks=False)",
-            f"test_path = pathlib.Path('/tmp/work') / {norm_test_file!r}",
+            "import hashlib, pathlib, subprocess, sys",
+            "pathlib.Path('/tmp/scratch').mkdir(parents=True, exist_ok=True)",
+            "pathlib.Path('/tmp/pytest').mkdir(parents=True, exist_ok=True)",
+            f"test_path = pathlib.Path('/snapshot') / {norm_test_file!r}",
             f"if hashlib.sha256(test_path.read_bytes()).hexdigest() != {test_file_sha256!r}:",
             "    sys.stderr.write('TRUSTED_HARNESS_TAMPER_DETECTED: test digest mismatch\\n')",
             "    raise SystemExit(97)",
@@ -809,7 +835,7 @@ def _run_container_criterion_node(
             "    'python3', '-B', '-P', '-m', 'pytest', '--noconftest',",
             "    '-p', 'no:cacheprovider', '-o', 'addopts=', '-o', 'filterwarnings=default',",
             f"    '-vv', '--basetemp=/tmp/pytest', {norm_node!r},",
-            "], cwd='/tmp/work', check=False)",
+            "], cwd='/snapshot', check=False)",
             "raise SystemExit(proc.returncode)",
         ]
     )
@@ -838,13 +864,15 @@ def _run_container_criterion_node(
         "--memory",
         "512m",
         "-e",
-        "HOME=/tmp",
+        "HOME=/tmp/scratch",
         "-e",
-        "TMPDIR=/tmp",
+        "TMPDIR=/tmp/scratch",
         "-e",
-        "TEMP=/tmp",
+        "TEMP=/tmp/scratch",
         "-e",
-        "TMP=/tmp",
+        "TMP=/tmp/scratch",
+        "-e",
+        "AIPC_SCRATCH_DIR=/tmp/scratch",
         "-e",
         "PYTHONDONTWRITEBYTECODE=1",
         "-e",
@@ -856,11 +884,11 @@ def _run_container_criterion_node(
         "-e",
         "PATH=/opt/aipc-venv/bin:/usr/local/bin:/usr/bin:/bin",
         "-e",
-        "PYTHONPATH=/tmp/work/src",
+        "PYTHONPATH=/snapshot/src",
         "-v",
         f"{execution_root.resolve()}:/snapshot:ro",
         "-w",
-        "/tmp",
+        "/snapshot",
         observed_image,
         "python3",
         "-B",
@@ -932,6 +960,7 @@ def build_trusted_harness_manifest(
     controller_test_sources: Mapping[str, tuple[Path, str, str]] | None = None,
     execution_backend: ExecutionBackend = "host_sandbox",
     approved_container_image: str | None = None,
+    execution_assurance_class: ExecutionAssuranceClass | None = None,
 ) -> TrustedHarnessManifest:
     """Build a TrustedHarnessManifest with SHA-256 digests of protected files in workspace."""
     workspace_root = Path(workspace).resolve()
@@ -1012,6 +1041,9 @@ def build_trusted_harness_manifest(
         trusted_path_str = str(resolved_manifest)
 
     norm_criterion_nodes = _normalize_criterion_test_nodes(criterion_test_nodes)
+    resolved_assurance_class: ExecutionAssuranceClass | None = execution_assurance_class
+    if execution_backend == "docker_container" and resolved_assurance_class is None:
+        resolved_assurance_class = "deterministic_isolated_execution_evidence"
     manifest_digest_val = _compute_manifest_digest(
         resolved_manifest_id,
         project_id,
@@ -1028,6 +1060,7 @@ def build_trusted_harness_manifest(
         controller_tests,
         execution_backend,
         approved_container_image,
+        resolved_assurance_class,
     )
     manifest = TrustedHarnessManifest(
         manifest_id=resolved_manifest_id,
@@ -1047,6 +1080,7 @@ def build_trusted_harness_manifest(
         controller_tests=controller_tests,
         execution_backend=execution_backend,
         approved_container_image=approved_container_image,
+        execution_assurance_class=resolved_assurance_class,
         require_behavioral_assertions=require_behavioral_assertions,
         forbid_test_deletion=forbid_test_deletion,
     )
@@ -1111,6 +1145,7 @@ def _verify_manifest_integrity(
         manifest.controller_tests,
         manifest.execution_backend,
         manifest.approved_container_image,
+        manifest.execution_assurance_class,
     )
     if manifest.manifest_digest is None or manifest.manifest_digest != expected_digest:
         findings.append(
@@ -1216,11 +1251,17 @@ class CriterionExecutionReceipt(CanonicalRecord):
     execution_backend: ExecutionBackend | None = None
     container_image_digest: ContainerImageDigest | None = None
     command_executed: NonBlank | None = None
+    execution_assurance_class: ExecutionAssuranceClass | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_backend_fields(self, handler):
         data = handler(self)
-        for key in ("execution_backend", "container_image_digest", "command_executed"):
+        for key in (
+            "execution_backend",
+            "container_image_digest",
+            "command_executed",
+            "execution_assurance_class",
+        ):
             if getattr(self, key) is None:
                 data.pop(key, None)
         return data
@@ -1234,8 +1275,20 @@ class CriterionExecutionReceipt(CanonicalRecord):
                 raise ValueError(
                     "docker_container receipt requires container_image_digest and command_executed"
                 )
-        elif self.container_image_digest is not None:
-            raise ValueError("container_image_digest is only valid for docker_container backend")
+            if self.execution_assurance_class not in (
+                None,
+                "deterministic_isolated_execution_evidence",
+            ):
+                raise ValueError("invalid execution_assurance_class for docker_container receipt")
+        else:
+            if self.container_image_digest is not None:
+                raise ValueError(
+                    "container_image_digest is only valid for docker_container backend"
+                )
+            if self.execution_assurance_class == "deterministic_isolated_execution_evidence":
+                raise ValueError(
+                    "docker assurance class is only valid for docker_container receipt"
+                )
         return self
 
 
@@ -1400,6 +1453,11 @@ def verify_authenticated_criterion_execution(
         or retained_rec.container_image_digest is not None
     ):
         raise ValueError("host_sandbox manifest rejected docker_container criterion receipt")
+    if (
+        manifest.execution_assurance_class is not None
+        and retained_rec.execution_assurance_class != manifest.execution_assurance_class
+    ):
+        raise ValueError("criterion execution_assurance_class mismatch")
 
     if not criterion_transcript_corroborates_pass(retained_log, exp_node):
         raise ValueError("criterion execution transcript does not corroborate named test PASS")
@@ -1603,6 +1661,8 @@ class TrustedExecutionKeyring:
                 receipt.container_image_digest,
                 receipt.command_executed,
             )
+        if receipt.execution_assurance_class is not None:
+            payload = (*payload, receipt.execution_assurance_class)
         encoded = json.dumps(
             payload,
             sort_keys=True,
@@ -1663,6 +1723,7 @@ def record_trusted_criterion_execution(
     execution_backend: ExecutionBackend | None = None,
     container_image_digest: str | None = None,
     command_executed: str | None = None,
+    execution_assurance_class: ExecutionAssuranceClass | None = None,
 ) -> tuple[CriterionExecutionReceipt, Path]:
     """Persist a trusted criterion execution record and log outside candidate worktree."""
     if manifest.trusted_manifest_path is None or manifest.manifest_digest is None:
@@ -1680,6 +1741,11 @@ def record_trusted_criterion_execution(
     ):
         raise ValueError(f"{TRUSTED_HARNESS_TAMPER_DETECTED}: execution test digest mismatch")
     log_sha256 = hashlib.sha256(execution_log.encode("utf-8")).hexdigest()
+    resolved_assurance = execution_assurance_class
+    if execution_backend == "docker_container" and resolved_assurance is None:
+        resolved_assurance = (
+            manifest.execution_assurance_class or "deterministic_isolated_execution_evidence"
+        )
     receipt = CriterionExecutionReceipt(
         criterion_id=criterion_id,
         candidate_sha=candidate_sha,
@@ -1696,6 +1762,7 @@ def record_trusted_criterion_execution(
         execution_backend=execution_backend,
         container_image_digest=container_image_digest,
         command_executed=command_executed,
+        execution_assurance_class=resolved_assurance,
     )
     active_keyring = keyring or TrustedExecutionKeyring.load_or_create(
         _default_keyring_path(manifest)
@@ -2650,6 +2717,10 @@ class TrustedAcceptanceHarnessValidator:
                             execution_backend="docker_container",
                             container_image_digest=obs_img,
                             command_executed=cmd_exec,
+                            execution_assurance_class=(
+                                manifest.execution_assurance_class
+                                or "deterministic_isolated_execution_evidence"
+                            ),
                         )
                         receipts.append(receipt)
                         continue
