@@ -1,7 +1,7 @@
 """Read-only gate evaluation; application, Git and dispatch remain caller operations."""
 
 from aipc.domain.models import ReviewResult
-from aipc.review.bootstrap import verify_bootstrap_review_submission
+from aipc.review.bootstrap import bootstrap_coverage_digests, verify_bootstrap_review_submission
 from aipc.review.context import checked_context, context_fingerprint, digest, review_provenance
 from aipc.review.errors import PhaseGateError, ReviewContextError
 from aipc.review.evaluators import evaluate_criterion, test_outcome
@@ -99,6 +99,19 @@ class PhaseGate:
                 except (OSError, ValueError) as exc:
                     raise PhaseGateError(
                         "independent native bootstrap review is missing or inconsistent"
+                    ) from exc
+                coverage = review.metadata.get("bootstrap_coverage")
+                try:
+                    if (
+                        not isinstance(coverage, dict)
+                        or review.review_id
+                        != "llm-" + str(review.metadata.get("review_request_id"))
+                        or coverage != bootstrap_coverage_digests(context, evidence_bytes, coverage)
+                    ):
+                        raise ValueError("coverage declaration does not match evidence")
+                except ValueError as exc:
+                    raise PhaseGateError(
+                        "bootstrap review coverage is missing or inconsistent"
                     ) from exc
                 for criterion in review.criteria:
                     if (

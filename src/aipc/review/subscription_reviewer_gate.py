@@ -217,6 +217,7 @@ ReviewerRejectionCode = Literal[
     "REVIEWER_QUOTA_OR_UNAVAILABLE",
     "REVIEWER_TIMEOUT",
     "REVIEWER_MALFORMED_OUTPUT",
+    "REVIEWER_CLEANUP_UNCONFIRMED",
     "PHASE_GATE_REJECTED",
 ]
 
@@ -594,26 +595,48 @@ async def _run_sanitized_subprocess_exec(
     """Execute a sanitized subprocess without shell interpolation or inherited stdin."""
     assert_child_env_isolated(env)
     assert_argv_no_credentials(argv)
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd),
-        env=dict(env),
-        stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    if on_launch is not None:
-        on_launch()
+
+    async def spawn():
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env=dict(env),
+            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        if on_launch is not None:
+            on_launch()
+        return proc
+
+    async def cleanup():
+        try:
+            proc = await launch
+        except OSError:
+            return
+        try:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(proc.communicate(), timeout=5)
+        except (OSError, TimeoutError) as exc:
+            raise LLMReviewError("cleanup_unconfirmed") from exc
+
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    launch = asyncio.create_task(spawn())
     try:
+        proc = await asyncio.shield(launch)
         stdout_b, stderr_b = await asyncio.wait_for(
             proc.communicate(input=stdin_bytes),
             timeout=timeout_seconds,
         )
-    except TimeoutError as exc:
-        proc.kill()
-        await proc.communicate()
-        raise LLMReviewError("timeout") from exc
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        await cleanup()
+        if isinstance(exc, TimeoutError):
+            raise LLMReviewError("timeout") from exc
+        raise
     return (
         int(proc.returncode or 0),
         (stdout_b or b"").decode("utf-8", errors="replace"),
@@ -1564,9 +1587,12 @@ class IndependentSubscriptionReviewerGate:
         error_code_str = str(semantic_review.metadata.get("error_code") or "")
         live_status = str(semantic_review.metadata.get("live_review_status") or "VERIFIED")
         if semantic_review.verdict == "ERROR" or live_status == LIVE_REVIEW_UNVERIFIED:
-            if error_code_str in ("timeout", "REVIEWER_TIMEOUT"):
-                mapped_code: ReviewerRejectionCode = "REVIEWER_TIMEOUT"
-                mapped_outcome: ReviewerGateOutcome = "WAITING_PROVIDER"
+            if error_code_str == "cleanup_unconfirmed":
+                mapped_code: ReviewerRejectionCode = "REVIEWER_CLEANUP_UNCONFIRMED"
+                mapped_outcome: ReviewerGateOutcome = "BLOCKED"
+            elif error_code_str in ("timeout", "REVIEWER_TIMEOUT"):
+                mapped_code = "REVIEWER_TIMEOUT"
+                mapped_outcome = "WAITING_PROVIDER"
             elif error_code_str in (
                 "rate_limit",
                 "auth",

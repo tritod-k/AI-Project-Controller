@@ -341,6 +341,25 @@ def load_retained_bootstrap_decision(context: BootstrapReviewContext):
     return decision
 
 
+def bootstrap_coverage_digests(
+    context: BootstrapReviewContext, evidence: Mapping[str, bytes], extra=()
+) -> dict[str, str]:
+    required = {
+        "git_diff",
+        "verification_receipt",
+        *context.required_review_evidence,
+        *extra,
+    }
+    required.update(
+        item.evidence_id
+        for item in context.evidence.items
+        if item.evidence_id.startswith("criterion-")
+    )
+    if not required <= evidence.keys():
+        raise ValueError("required bootstrap coverage evidence is missing")
+    return {name: hashlib.sha256(evidence[name]).hexdigest() for name in sorted(required)}
+
+
 def verify_bootstrap_review_submission(
     context: BootstrapReviewContext, submission: BoundReview
 ) -> None:

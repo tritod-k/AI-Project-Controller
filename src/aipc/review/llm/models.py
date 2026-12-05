@@ -133,7 +133,13 @@ class ProposedCriterion(CanonicalRecord):
     )
 
 
+class ReviewCoverage(CanonicalRecord):
+    evidence: Annotated[dict[Identity, Digest], Field(max_length=256)]
+    limitations: Annotated[list[NonBlank], Field(max_length=32)]
+
+
 class ReviewProposal(CanonicalRecord):
+    coverage: ReviewCoverage | None = None
     request_id: Digest
     verdict: Literal["PASS", "REVISE", "BLOCKED"]
     criteria: Annotated[list[ProposedCriterion], Field(min_length=1, max_length=128)]

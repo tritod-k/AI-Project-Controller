@@ -3,12 +3,13 @@
 import json
 
 from aipc.domain.models import CriterionResult, ReviewResult
+from aipc.review.bootstrap import bootstrap_coverage_digests
 from aipc.review.context import checked_context
 from aipc.review.evaluators import evaluate_criterion, test_outcome
 from aipc.review.llm.errors import LLMProposalError, LLMReviewError
 from aipc.review.llm.models import LLMReviewRawResult, ReviewProposal
 from aipc.review.llm.security import redact
-from aipc.review.models import ReviewContext
+from aipc.review.models import BootstrapReviewContext, ReviewContext
 from aipc.review.reviewer import blockers
 
 
@@ -111,6 +112,27 @@ def normalize(context, request, raw):
         }
         assessments = {c.criterion_id: c for c in proposal.criteria}
         criteria, fixes = [], []
+        coverage = {}
+        if isinstance(context, BootstrapReviewContext):
+            expected = bootstrap_coverage_digests(
+                context,
+                evidence,
+                (
+                    name
+                    for rule in request.config.semantic_requirements
+                    for name in rule.evidence_ids
+                ),
+            )
+            if (
+                proposal.coverage is None
+                or proposal.coverage.limitations
+                or proposal.coverage.evidence != expected
+            ):
+                fixes.append(
+                    "Declare complete bootstrap review coverage with exact evidence digests."
+                )
+            else:
+                coverage = {"bootstrap_coverage": proposal.coverage.evidence}
         for definition in phase.acceptance_criteria:
             assessment = assessments[definition.id]
             if (
@@ -246,5 +268,5 @@ def normalize(context, request, raw):
         + [redact(r) for r in proposal.risks]
         + [redact(w) for w in context.evidence.warnings],
         next_phase_allowed=verdict == "PASS",
-        metadata=metadata(request, raw),
+        metadata=metadata(request, raw) | coverage,
     )

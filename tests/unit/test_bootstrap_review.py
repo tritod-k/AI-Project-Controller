@@ -360,7 +360,7 @@ def bootstrap_case(tmp_path, review_case, request):
     )
 
 
-def _run(case, trust, *, returned_session=None, calls=None):
+def _run(case, trust, *, returned_session=None, calls=None, coverage_case=None):
     async def runner(request, _environment, _session):
         if calls is not None:
             calls.append(request)
@@ -381,6 +381,21 @@ def _run(case, trust, *, returned_session=None, calls=None):
                 == item["sha256"]
             )
         response = proposal(request)
+        coverage = {
+            item["evidence_id"]: item["sha256"] for item in body.get("required_review_coverage", [])
+        }
+        if coverage_case == "missing-diff":
+            coverage.pop("git_diff")
+        if coverage_case == "missing-artifact":
+            coverage.pop("verification_receipt")
+        if coverage_case == "wrong-request":
+            response["request_id"] = "b" * 64
+        if coverage_case == "wrong-digest":
+            coverage["git_diff"] = "a" * 64
+        if coverage_case != "absent":
+            response["coverage"] = dict(
+                evidence=coverage, limitations=["incomplete"] if coverage_case == "partial" else []
+            )
         for criterion in response["criteria"]:
             if criterion["status"] == "PASS":
                 criterion["evidence_ids"] = [f"criterion-{criterion['criterion_id']}"]
@@ -415,6 +430,16 @@ def test_bootstrap_indexes_exact_criterion_logs(bootstrap_case):
             check_bootstrap_observations(context, {**evidence, artifact_id: b"truncated"})
 
 
+@pytest.mark.parametrize(
+    "coverage_case",
+    ["absent", "missing-diff", "missing-artifact", "wrong-request", "wrong-digest", "partial"],
+)
+def test_bootstrap_review_rejects_incomplete_declared_coverage(bootstrap_case, coverage_case):
+    code, result = _run(bootstrap_case, bootstrap_case.establish(), coverage_case=coverage_case)
+    assert code != EXIT_PASS
+    assert result is not None and result.gate_outcome != "PASS"
+
+
 def test_valid_bootstrap_review_uses_native_gate_and_consumes_one_claim(bootstrap_case):
     case = bootstrap_case
     trust = case.establish()
@@ -435,6 +460,26 @@ def test_valid_bootstrap_review_uses_native_gate_and_consumes_one_claim(bootstra
     with bootstrap_review_trust(*trust):
         gate = load_retained_bootstrap_decision(case.context)
         assert PhaseGate().evaluate(gate.bound_review, case.context) == gate.phase_gate_decision
+        from aipc.review.bootstrap import native_bootstrap_submission
+
+        review = gate.bound_review.review
+        altered = review.model_copy(
+            update={
+                "metadata": {
+                    key: value
+                    for key, value in review.metadata.items()
+                    if key != "bootstrap_coverage"
+                }
+            }
+        )
+        bound = bind_review(
+            case.context,
+            altered,
+            authority=gate.bound_review.authority,
+            reviewed=gate.bound_review.provenance,
+        )
+        with native_bootstrap_submission(bound), pytest.raises(PhaseGateError, match="coverage"):
+            PhaseGate().evaluate(bound, case.context)
     rerun, _ = _run(case, trust, calls=calls)
     assert rerun != EXIT_PASS
     assert len(calls) == 1

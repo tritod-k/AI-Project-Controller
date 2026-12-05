@@ -25,6 +25,7 @@ _CODES = {
     "auth",
     "rate_limit",
     "timeout",
+    "cleanup_unconfirmed",
     "service",
     "connection",
     "sdk_missing",

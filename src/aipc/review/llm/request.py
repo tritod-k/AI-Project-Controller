@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from aipc.review.bootstrap import BOOTSTRAP_AUTHORSHIP
+from aipc.review.bootstrap import BOOTSTRAP_AUTHORSHIP, bootstrap_coverage_digests
 from aipc.review.context import checked_context, context_fingerprint, digest
 from aipc.review.errors import ReviewContextError
 from aipc.review.evaluators import evaluate_criterion, test_outcome
@@ -209,6 +209,17 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
         body["authorship"] = {"category": category, **author.model_dump(mode="json")}
         body["retained_evidence_directory"] = context.evidence_root
         body["required_criterion_artifacts"] = retained_criteria
+        try:
+            coverage = bootstrap_coverage_digests(
+                context, evidence, (name for rule in requirements for name in rule.evidence_ids)
+            )
+        except ValueError as exc:
+            raise LLMConfigurationError(str(exc)) from exc
+        body["required_review_coverage"] = [
+            dict(evidence_id=item.evidence_id, path=item.path, sha256=coverage[item.evidence_id])
+            for item in selection
+            if item.evidence_id in coverage
+        ]
         instructions = INSTRUCTIONS.replace(
             "No tools,\nexecution, source writes, phase advancement or stable promotion "
             "are authorized.",
@@ -217,7 +228,11 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
             "Tests, source writes, phase advancement and stable promotion are forbidden. "
             "Read every required criterion artifact in full from the retained evidence directory "
             "and verify its SHA-256 before evaluating the criterion. "
-            "Use only indexed criterion receipt citations to record behavioral checks.",
+            "Use only indexed criterion receipt citations to record behavioral checks. "
+            "Return coverage.evidence as an object mapping each required_review_coverage "
+            "evidence ID actually reviewed in full to its verified SHA-256. "
+            "Include any missing or incomplete inspection in coverage.limitations. "
+            "An empty limitations list declares complete inspection, with no claim of attestation.",
         )
     # Redact all projected free text, including paths and observed Git metadata.
     body = clean_json(body)
