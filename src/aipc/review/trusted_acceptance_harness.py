@@ -10,13 +10,14 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from functools import cache
 from pathlib import Path, PurePosixPath
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
 from pydantic import (
@@ -56,7 +57,11 @@ from aipc.domain.models import (
     TestSummary,
 )
 from aipc.evidence.paths import authorized_root, source_file
-from aipc.hardening.env_isolation import assert_child_env_isolated, build_sanitized_child_env
+from aipc.hardening.env_isolation import (
+    assert_argv_no_credentials,
+    assert_child_env_isolated,
+    build_sanitized_child_env,
+)
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.review.bootstrap import (
     BOOTSTRAP_MILESTONE,
@@ -430,6 +435,17 @@ def assert_milestone_c_scope_authorized(
 
 
 _CONTROLLER_TEST_ROOT = "tests/_aipc_controller"
+ExecutionBackend = Literal["host_sandbox", "docker_container"]
+ContainerImageDigest = Annotated[str, Field(strict=True, pattern=r"^sha256:[0-9a-f]{64}$")]
+
+
+def _canonical_container_criterion_command(test_node_id: str) -> str:
+    norm_node = _normalize_test_node_id(test_node_id)
+    return (
+        "python3 -B -P -m pytest --noconftest -p no:cacheprovider "
+        "-o addopts= -o filterwarnings=default -vv --basetemp=/tmp/pytest "
+        f"{norm_node}"
+    )
 
 
 def _compute_manifest_digest(
@@ -446,6 +462,8 @@ def _compute_manifest_digest(
     approval_id: str | None = None,
     approval_evidence_path: str | None = None,
     controller_tests: Mapping[str, tuple[str, str]] | None = None,
+    execution_backend: ExecutionBackend = "host_sandbox",
+    approved_container_image: str | None = None,
 ) -> str:
     """Compute canonical SHA-256 digest over TrustedHarnessManifest policy fields."""
     norm_nodes = _normalize_criterion_test_nodes(criterion_test_nodes)
@@ -469,6 +487,8 @@ def _compute_manifest_digest(
         payload = (*payload, approval_id, approval_evidence_path)
     if controller_tests:
         payload = (*payload, dict(controller_tests))
+    if execution_backend != "host_sandbox" or approved_container_image is not None:
+        payload = (*payload, execution_backend, approved_container_image)
     encoded = json.dumps(
         payload,
         sort_keys=True,
@@ -498,12 +518,17 @@ class TrustedHarnessManifest(CanonicalRecord):
     require_behavioral_assertions: StrictBool = True
     forbid_test_deletion: StrictBool = True
     controller_tests: dict[str, tuple[NonBlank, NonBlank]] = Field(default_factory=dict)
+    execution_backend: ExecutionBackend = "host_sandbox"
+    approved_container_image: ContainerImageDigest | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_controller_inventory(self, handler):
         data = handler(self)
         if not self.controller_tests:
             data.pop("controller_tests", None)
+        if self.execution_backend == "host_sandbox" and self.approved_container_image is None:
+            data.pop("execution_backend", None)
+            data.pop("approved_container_image", None)
         return data
 
     @field_validator("criterion_test_nodes", mode="before")
@@ -563,6 +588,17 @@ class TrustedHarnessManifest(CanonicalRecord):
                 raise ValueError(
                     f"{TRUSTED_HARNESS_TAMPER_DETECTED}: invalid Controller criterion inventory"
                 )
+        if self.execution_backend == "docker_container":
+            if self.approved_container_image is None:
+                raise ValueError(
+                    f"{TRUSTED_HARNESS_TAMPER_DETECTED}: docker_container backend requires "
+                    "an immutable sha256 approved_container_image"
+                )
+        elif self.approved_container_image is not None:
+            raise ValueError(
+                f"{TRUSTED_HARNESS_TAMPER_DETECTED}: approved_container_image is only "
+                "valid for docker_container execution_backend"
+            )
         if self.manifest_digest is not None:
             expected_digest = _compute_manifest_digest(
                 self.manifest_id,
@@ -578,6 +614,8 @@ class TrustedHarnessManifest(CanonicalRecord):
                 self.approval_id,
                 self.approval_evidence_path,
                 self.controller_tests,
+                self.execution_backend,
+                self.approved_container_image,
             )
             if self.manifest_digest != expected_digest:
                 raise ValueError(f"{TRUSTED_HARNESS_TAMPER_DETECTED}: manifest_digest mismatch")
@@ -728,6 +766,137 @@ def _read_candidate_snapshot(workspace: Path, tree: bytes) -> dict[str, tuple[by
     return snapshot
 
 
+def _run_container_criterion_node(
+    *,
+    execution_root: Path,
+    norm_test_file: str,
+    test_node_id: str,
+    test_file_sha256: str,
+    approved_container_image: str,
+    sanitized_env: Mapping[str, str],
+    timeout_seconds: int,
+) -> tuple[int, str, str, str]:
+    """Run one pinned criterion test node inside a hardened, network-disabled Docker container."""
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise ValueError("CONTAINER_BACKEND_UNAVAILABLE: docker executable not found")
+    inspect_proc = subprocess.run(
+        [docker_bin, "image", "inspect", "--format", "{{.Id}}", approved_container_image],
+        env=dict(sanitized_env),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    observed_image = (inspect_proc.stdout or "").strip()
+    if inspect_proc.returncode != 0 or observed_image != approved_container_image:
+        raise ValueError(
+            "CONTAINER_BACKEND_UNAVAILABLE: approved immutable container image is missing or "
+            "digest mismatch"
+        )
+    norm_node = _normalize_test_node_id(test_node_id)
+    canonical_cmd = _canonical_container_criterion_command(norm_node)
+    bootstrap = "\n".join(
+        [
+            "import hashlib, pathlib, shutil, subprocess, sys",
+            "shutil.copytree('/snapshot', '/tmp/work', symlinks=False)",
+            f"test_path = pathlib.Path('/tmp/work') / {norm_test_file!r}",
+            f"if hashlib.sha256(test_path.read_bytes()).hexdigest() != {test_file_sha256!r}:",
+            "    sys.stderr.write('TRUSTED_HARNESS_TAMPER_DETECTED: test digest mismatch\\n')",
+            "    raise SystemExit(97)",
+            "proc = subprocess.run([",
+            "    'python3', '-B', '-P', '-m', 'pytest', '--noconftest',",
+            "    '-p', 'no:cacheprovider', '-o', 'addopts=', '-o', 'filterwarnings=default',",
+            f"    '-vv', '--basetemp=/tmp/pytest', {norm_node!r},",
+            "], cwd='/tmp/work', check=False)",
+            "raise SystemExit(proc.returncode)",
+        ]
+    )
+    container_name = f"aipc-crit-{uuid4().hex[:12]}"
+    container_cmd = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--network",
+        "none",
+        "--pull",
+        "never",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,exec,nosuid,size=256m",
+        "--user",
+        "65534:65534",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "64",
+        "--memory",
+        "512m",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "TMPDIR=/tmp",
+        "-e",
+        "TEMP=/tmp",
+        "-e",
+        "TMP=/tmp",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "-e",
+        "PYTHONSAFEPATH=1",
+        "-e",
+        "PYTHONNOUSERSITE=1",
+        "-e",
+        "VIRTUAL_ENV=/opt/aipc-venv",
+        "-e",
+        "PATH=/opt/aipc-venv/bin:/usr/local/bin:/usr/bin:/bin",
+        "-e",
+        "PYTHONPATH=/tmp/work/src",
+        "-v",
+        f"{execution_root.resolve()}:/snapshot:ro",
+        "-w",
+        "/tmp",
+        observed_image,
+        "python3",
+        "-B",
+        "-P",
+        "-c",
+        bootstrap,
+    ]
+    assert_argv_no_credentials(container_cmd)
+    try:
+        proc = subprocess.run(
+            container_cmd,
+            env=dict(sanitized_env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            env=dict(sanitized_env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        return 124, "CONTAINER_CRITERION_TIMEOUT\n", observed_image, canonical_cmd
+    return (
+        int(proc.returncode),
+        (proc.stdout or "") + (proc.stderr or ""),
+        observed_image,
+        canonical_cmd,
+    )
+
+
 def _write_execution_snapshot(
     root: Path, files: dict[str, tuple[bytes, bool]], test_file: str, test_bytes: bytes
 ) -> dict[str, str]:
@@ -761,6 +930,8 @@ def build_trusted_harness_manifest(
     approval_evidence_path: Path | str | None = None,
     milestone_trust_context: MilestoneAuthorizationTrustContext | None = None,
     controller_test_sources: Mapping[str, tuple[Path, str, str]] | None = None,
+    execution_backend: ExecutionBackend = "host_sandbox",
+    approved_container_image: str | None = None,
 ) -> TrustedHarnessManifest:
     """Build a TrustedHarnessManifest with SHA-256 digests of protected files in workspace."""
     workspace_root = Path(workspace).resolve()
@@ -855,6 +1026,8 @@ def build_trusted_harness_manifest(
         approval_id,
         approval_path_str,
         controller_tests,
+        execution_backend,
+        approved_container_image,
     )
     manifest = TrustedHarnessManifest(
         manifest_id=resolved_manifest_id,
@@ -872,6 +1045,8 @@ def build_trusted_harness_manifest(
         required_criterion_ids=required_criterion_ids,
         criterion_test_nodes=norm_criterion_nodes,
         controller_tests=controller_tests,
+        execution_backend=execution_backend,
+        approved_container_image=approved_container_image,
         require_behavioral_assertions=require_behavioral_assertions,
         forbid_test_deletion=forbid_test_deletion,
     )
@@ -934,6 +1109,8 @@ def _verify_manifest_integrity(
         manifest.approval_id,
         manifest.approval_evidence_path,
         manifest.controller_tests,
+        manifest.execution_backend,
+        manifest.approved_container_image,
     )
     if manifest.manifest_digest is None or manifest.manifest_digest != expected_digest:
         findings.append(
@@ -1036,11 +1213,29 @@ class CriterionExecutionReceipt(CanonicalRecord):
     attempt: StrictInt | None = Field(default=None, ge=1)
     source_tree_sha256: Digest | None = None
     test_file_sha256: Digest | None = None
+    execution_backend: ExecutionBackend | None = None
+    container_image_digest: ContainerImageDigest | None = None
+    command_executed: NonBlank | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_backend_fields(self, handler):
+        data = handler(self)
+        for key in ("execution_backend", "container_image_digest", "command_executed"):
+            if getattr(self, key) is None:
+                data.pop(key, None)
+        return data
 
     @model_validator(mode="after")
     def validate_execution_binding(self) -> Self:
         if (self.source_tree_sha256 is None) != (self.test_file_sha256 is None):
             raise ValueError("Source tree and test file digests must be supplied together")
+        if self.execution_backend == "docker_container":
+            if self.container_image_digest is None or self.command_executed is None:
+                raise ValueError(
+                    "docker_container receipt requires container_image_digest and command_executed"
+                )
+        elif self.container_image_digest is not None:
+            raise ValueError("container_image_digest is only valid for docker_container backend")
         return self
 
 
@@ -1190,6 +1385,21 @@ def verify_authenticated_criterion_execution(
             or retained_rec.test_file_sha256 != manifest.pinned_file_sha256[norm_test_file]
         ):
             raise ValueError("criterion source tree or test file digest mismatch")
+
+    if manifest.execution_backend == "docker_container":
+        if (
+            retained_rec.execution_backend != "docker_container"
+            or retained_rec.container_image_digest != manifest.approved_container_image
+            or retained_rec.command_executed != _canonical_container_criterion_command(exp_node)
+        ):
+            raise ValueError(
+                "criterion execution backend, container image digest, or command mismatch"
+            )
+    elif (
+        retained_rec.execution_backend == "docker_container"
+        or retained_rec.container_image_digest is not None
+    ):
+        raise ValueError("host_sandbox manifest rejected docker_container criterion receipt")
 
     if not criterion_transcript_corroborates_pass(retained_log, exp_node):
         raise ValueError("criterion execution transcript does not corroborate named test PASS")
@@ -1382,6 +1592,17 @@ class TrustedExecutionKeyring:
         )
         if receipt.source_tree_sha256 is not None or receipt.test_file_sha256 is not None:
             payload = (*payload, receipt.source_tree_sha256, receipt.test_file_sha256)
+        if (
+            receipt.execution_backend is not None
+            or receipt.container_image_digest is not None
+            or receipt.command_executed is not None
+        ):
+            payload = (
+                *payload,
+                receipt.execution_backend,
+                receipt.container_image_digest,
+                receipt.command_executed,
+            )
         encoded = json.dumps(
             payload,
             sort_keys=True,
@@ -1439,6 +1660,9 @@ def record_trusted_criterion_execution(
     keyring: TrustedExecutionKeyring | None = None,
     source_tree_sha256: str | None = None,
     test_file_sha256: str | None = None,
+    execution_backend: ExecutionBackend | None = None,
+    container_image_digest: str | None = None,
+    command_executed: str | None = None,
 ) -> tuple[CriterionExecutionReceipt, Path]:
     """Persist a trusted criterion execution record and log outside candidate worktree."""
     if manifest.trusted_manifest_path is None or manifest.manifest_digest is None:
@@ -1469,6 +1693,9 @@ def record_trusted_criterion_execution(
         attempt=attempt,
         source_tree_sha256=source_tree_sha256,
         test_file_sha256=test_file_sha256,
+        execution_backend=execution_backend,
+        container_image_digest=container_image_digest,
+        command_executed=command_executed,
     )
     active_keyring = keyring or TrustedExecutionKeyring.load_or_create(
         _default_keyring_path(manifest)
@@ -2372,6 +2599,60 @@ class TrustedAcceptanceHarnessValidator:
                         execution_root, candidate_snapshot, norm_test_file, test_bytes
                     )
                     _scan_candidate_runner_shadowing(execution_root)
+                    if manifest.execution_backend == "docker_container":
+                        if manifest.approved_container_image is None:
+                            raise ValueError(
+                                f"{TRUSTED_HARNESS_TAMPER_DETECTED}: missing approved image"
+                            )
+                        if _observe_candidate_tree(workspace_root, observed_head) != (
+                            observed_head,
+                            tree,
+                        ):
+                            raise ValueError(f"{_CANDIDATE_GIT_MISMATCH}: source tree changed")
+                        rc, execution_log, obs_img, cmd_exec = _run_container_criterion_node(
+                            execution_root=execution_root,
+                            norm_test_file=norm_test_file,
+                            test_node_id=test_node_id,
+                            test_file_sha256=test_file_sha256,
+                            approved_container_image=manifest.approved_container_image,
+                            sanitized_env=sanitized_env,
+                            timeout_seconds=timeout_seconds,
+                        )
+                        if _observe_candidate_tree(workspace_root, observed_head) != (
+                            observed_head,
+                            tree,
+                        ):
+                            raise ValueError(f"{_CANDIDATE_GIT_MISMATCH}: source tree changed")
+                        after_snapshot = _snapshot_workspace_files(
+                            execution_root, ignored_dirs=frozenset()
+                        )
+                        if after_snapshot != snapshot:
+                            raise ValueError(
+                                f"{_CANDIDATE_GIT_MISMATCH}: execution snapshot changed"
+                            )
+                        passed = rc == 0 and criterion_transcript_corroborates_pass(
+                            execution_log, test_node_id
+                        )
+                        receipt, _ = record_trusted_criterion_execution(
+                            manifest,
+                            criterion_id=cid,
+                            candidate_sha=observed_head,
+                            test_node_id=test_node_id,
+                            passed=passed,
+                            exit_code=rc,
+                            execution_log=execution_log,
+                            phase_id=phase_id,
+                            task_id=task_id,
+                            attempt=attempt,
+                            keyring=keyring,
+                            source_tree_sha256=source_tree_sha256,
+                            test_file_sha256=test_file_sha256,
+                            execution_backend="docker_container",
+                            container_image_digest=obs_img,
+                            command_executed=cmd_exec,
+                        )
+                        receipts.append(receipt)
+                        continue
                     test_path = execution_root / norm_test_file
                     boot_dir = iso_root / "boot"
                     boot_dir.mkdir()
