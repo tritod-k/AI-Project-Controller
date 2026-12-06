@@ -15,6 +15,7 @@ import pytest
 import yaml
 from tests.llm.support import proposal
 from tests.review.conftest import context
+from tests.review.conftest import review_case as review_case
 
 from aipc.adapters.gemini.doctor import AntigravityQualificationResult
 from aipc.adapters.subscription_qualification import qualify_antigravity_subscription_runtime
@@ -64,8 +65,6 @@ from aipc.review.subscription_reviewer_gate import (
     qualify_subscription_reviewer_runtimes,
     run_subscription_reviewer_job,
 )
-
-pytest_plugins = ("tests.review.conftest",)
 
 _C7_BASELINE_SHA = "f98846e8639b3ab846afe49454a6f79f6b236c36"
 _STALE_SHA = "b" * 40
