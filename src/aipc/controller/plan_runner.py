@@ -891,6 +891,7 @@ def _run_approved_plan(
             role_registry=reviewer_registry,
             transport_factory=reviewer_transport_factory,
             exclusive_receipt_creation=external_plan is not None,
+            durable_attempt_audit=True,
         )
         if external_plan is not None:
             # Recheck current grant and registration before spending a review slot.

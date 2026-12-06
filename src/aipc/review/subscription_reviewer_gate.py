@@ -1119,6 +1119,7 @@ class IndependentSubscriptionReviewerGate:
         deterministic_reviewer: DeterministicReviewer | None = None,
         transport_factory: TransportFactoryCallable | None = None,
         exclusive_receipt_creation: bool = False,
+        durable_attempt_audit: bool = False,
     ) -> None:
         self.config = SubscriptionReviewerGateConfig.model_validate(config)
         self.role_registry = role_registry
@@ -1128,6 +1129,7 @@ class IndependentSubscriptionReviewerGate:
             transport_factory or default_subscription_reviewer_transport_factory
         )
         self._exclusive_receipt_creation = exclusive_receipt_creation
+        self._durable_attempt_audit = durable_attempt_audit
         self._invocation_counts = {
             "gate_evaluations": 0,
             "logical_review_requests": 0,
@@ -1527,7 +1529,7 @@ class IndependentSubscriptionReviewerGate:
         # Signed bootstrap and recovery already have durable external claims.
         # Keep their archive layout so previously consumed claims remain resumable.
         audit_root = audit_base / reviewer_session_id
-        if bootstrap is None and recovery_id is None:
+        if self._durable_attempt_audit and bootstrap is None and recovery_id is None:
             attempt_identity = (
                 checked_ctx.task.project_id,
                 checked_ctx.state.run_id,

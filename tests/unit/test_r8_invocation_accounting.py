@@ -71,6 +71,7 @@ def test_sync_reviewer_accounts_for_pending_spawn(
             require_codex_session=True,
         ),
         exclusive_receipt_creation=False,
+        durable_attempt_audit=True,
     )
     context = job.review_context
     identities = dict(
