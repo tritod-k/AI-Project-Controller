@@ -13,7 +13,11 @@ from typing import Literal
 
 from pydantic import Field, model_serializer, model_validator
 
-from aipc.acceptance_checks import recovery_response_identity_matches, recovery_settlement_bytes
+from aipc.acceptance_checks import (
+    recovery_response_identity_matches,
+    recovery_settlement_bytes,
+    reviewer_invocation_summary,
+)
 from aipc.controller.errors import ControllerError
 from aipc.controller.milestone_authorization import (
     external_phase_state_dir,
@@ -636,22 +640,22 @@ def _recovery_result(
     meta = decision.review_result.metadata if decision.review_result is not None else {}
     durable_claims = int(claim is not None)
     pre_launch_failures = int(bool(meta.get("pre_launch_failure")))
-    received_responses = int(bool(meta.get("response_id")))
-    completed_responses = int(bool(observed_response))
-    if pre_launch_failures:
-        confirmed_launches = 0
-    elif bool(meta.get("launch_confirmed")) or received_responses:
-        confirmed_launches = durable_claims or 1
-    else:
-        confirmed_launches = 0
-    if pre_launch_failures:
-        ambiguous_outcomes = 0
-    elif confirmed_launches > received_responses:
-        ambiguous_outcomes = confirmed_launches - received_responses
-    elif durable_claims > received_responses:
-        ambiguous_outcomes = durable_claims - received_responses
-    else:
-        ambiguous_outcomes = 0
+    received_responses = int(bool(meta.get("provider_response_received", meta.get("response_id"))))
+    completed_responses = int(bool(meta.get("provider_response_completed", observed_response)))
+    # Legacy receipts used successful response identity as the launch evidence.
+    # An explicit observation from a new receipt takes precedence.
+    confirmed_launches = int(
+        not pre_launch_failures and bool(meta.get("launch_confirmed", received_responses))
+    )
+    accounting = reviewer_invocation_summary(
+        dict(
+            durable_call_intents=durable_claims,
+            confirmed_process_launches=confirmed_launches,
+            received_provider_responses=received_responses,
+            completed_provider_responses=completed_responses,
+            pre_launch_failures=pre_launch_failures,
+        )
+    )
     result = dict(
         approval_id=approval.approval_id,
         gate_outcome=decision.gate_outcome,
@@ -662,7 +666,7 @@ def _recovery_result(
         received_provider_responses=received_responses,
         completed_provider_responses=completed_responses,
         pre_launch_failures=pre_launch_failures,
-        ambiguous_or_interrupted_outcomes=ambiguous_outcomes,
+        ambiguous_or_interrupted_outcomes=accounting["ambiguous_or_interrupted_outcomes"],
         worker_invocations=0,
         original_attempt=approval.attempt,
         original_verdict=prior.review_result.verdict,

@@ -890,6 +890,7 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
             continue
         state_dir = project_dir / "runtime" / "state"
         project_state_file = state_dir / "project_state.json"
+        active_phase = None
         if os.path.lexists(project_state_file):
             try:
                 p_info = project_state_file.lstat()
@@ -900,6 +901,8 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
                     raise StateError("project state must be a JSON object")
                 p_status = str(p_data.get("status") or "").strip().upper()
                 p_active = p_data.get("current_phase")
+                if isinstance(p_active, str):
+                    active_phase = p_active
                 p_completed = p_data.get("completed_phases")
                 completed_list = p_completed if isinstance(p_completed, list) else []
                 if (
@@ -943,7 +946,7 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
                 violations.append(
                     f"Cannot inspect ProjectState lifecycle for {project_dir.name}: {exc}"
                 )
-        accounting_dirs.append((state_dir, project_dir.name, False))
+        accounting_dirs.append((state_dir, project_dir.name, False, active_phase))
         phase_root = state_dir / "phases"
         try:
             if not os.path.lexists(phase_root):
@@ -955,7 +958,9 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
                 if not _plain_accounting_directory(slot):
                     violations.append(f"Invalid phase accounting directory for {project_dir.name}")
                     continue
-                accounting_dirs.append((slot, f"{project_dir.name}/{slot.name}", True))
+                accounting_dirs.append(
+                    (slot, f"{project_dir.name}/{slot.name}", True, active_phase)
+                )
                 names = ("canonical_queue.json", "repair_budget_ledger.json")
                 if not all(os.path.lexists(slot / name) for name in names):
                     violations.append(
@@ -966,21 +971,7 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
         except OSError as exc:
             violations.append(f"Cannot inspect phase accounting for {project_dir.name}: {exc}")
 
-    for state_dir, project_name, phase_scoped in accounting_dirs:
-        active_phase = None
-        if phase_scoped:
-            project_state = state_dir.parent.parent / "project_state.json"
-            if os.path.lexists(project_state):
-                try:
-                    info = project_state.lstat()
-                    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                        raise StateError("project state must be a regular file")
-                    project_data = load_json(project_state)
-                    if not isinstance(project_data, dict):
-                        raise StateError("project state must be a JSON object")
-                    active_phase = project_data.get("current_phase")
-                except (OSError, StateError) as exc:
-                    violations.append(f"Cannot inspect ProjectState for {project_name}: {exc}")
+    for state_dir, project_name, phase_scoped, active_phase in accounting_dirs:
         queue_path = state_dir / "canonical_queue.json"
         try:
             st = os.lstat(queue_path)
@@ -1058,9 +1049,16 @@ def _check_queue_quiescence(workspace_root: Path, projects_subdir: str) -> list[
                                     )
                                     continue
                                 status = raw_status.strip().upper()
+                                task_phase = (
+                                    state_dir.name
+                                    if phase_scoped
+                                    else contract.get("phase_id")
+                                    if isinstance(contract, dict)
+                                    else task.get("phase_id")
+                                )
                                 if (
-                                    phase_scoped
-                                    and active_phase == state_dir.name
+                                    active_phase is not None
+                                    and active_phase == task_phase
                                     and status == "COMPLETED"
                                 ):
                                     violations.append(

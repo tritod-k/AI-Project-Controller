@@ -523,6 +523,10 @@ def check_bootstrap_observations(
 ) -> None:
     from aipc.controller.self_dev_runner import CandidateVerificationReceipt
 
+    for item in context.evidence.items:
+        if item.path is not None and item.evidence_id in evidence:
+            _scan_retained_bootstrap_bytes(item.path, evidence[item.evidence_id])
+
     bootstrap = context.bootstrap
     workspace = authorized_root(Path(context.task.workspace))
     verify_release_contributions(workspace, bootstrap, evidence)
@@ -591,30 +595,43 @@ _FORBIDDEN_EXTRA_FILENAMES = frozenset(
 _FORBIDDEN_EXTRA_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 
 
+def _decode_bootstrap_text(name: str, raw: bytes) -> str:
+    from aipc.hardening.errors import SecretExposureError
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SecretExposureError(
+            f"cannot safely decode retained bootstrap artifact '{name}'"
+        ) from None
+
+
 def _scan_retained_bootstrap_bytes(name: str, raw: bytes) -> None:
-    """Reject credential-bearing retained evidence without altering accepted bytes."""
+    """Reject evidence that cannot be scanned, retaining accepted bytes unchanged."""
     from aipc.hardening.errors import SecretExposureError
     from aipc.hardening.secrets import scan_for_secrets
     from aipc.review.llm.security import redact
 
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("utf-8", errors="ignore")
+    text = _decode_bootstrap_text(name, raw)
+    if "\x00" in text:
+        raise SecretExposureError(f"cannot safely scan retained bootstrap artifact '{name}'")
     if redact(text) != text:
         raise SecretExposureError(f"credential detected in retained bootstrap artifact '{name}'")
     findings = scan_for_secrets(text)
-    if not findings:
-        return
     if not name.endswith(".py"):
-        raise SecretExposureError(f"credential detected in retained bootstrap artifact '{name}'")
+        if findings:
+            raise SecretExposureError(
+                f"credential detected in retained bootstrap artifact '{name}'"
+            )
+        return
     try:
-        tree = ast.parse(text, filename=name)
-        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    except (SyntaxError, tokenize.TokenError) as exc:
+        source = text.removeprefix("\ufeff")
+        tree = ast.parse(source, filename=name)
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (SyntaxError, tokenize.TokenError):
         raise SecretExposureError(
-            f"credential detected in retained bootstrap artifact '{name}'"
-        ) from exc
+            f"cannot safely scan retained bootstrap artifact '{name}'"
+        ) from None
     for tok in tokens:
         if tok.type == tokenize.COMMENT and scan_for_secrets(tok.string):
             raise SecretExposureError(
@@ -625,14 +642,18 @@ def _scan_retained_bootstrap_bytes(name: str, raw: bytes) -> None:
             literal_text = (
                 node.value
                 if isinstance(node.value, str)
-                else node.value.decode("utf-8", errors="ignore")
+                else _decode_bootstrap_text(name, node.value)
                 if isinstance(node.value, bytes)
                 else None
             )
-            if literal_text is not None and scan_for_secrets(literal_text):
+            if literal_text is not None and (
+                redact(literal_text) != literal_text or scan_for_secrets(literal_text)
+            ):
                 raise SecretExposureError(
                     f"credential detected in retained bootstrap artifact '{name}'"
                 )
+    if not findings:
+        return
     allowed_assign_lines: set[int] = set()
     for node in ast.walk(tree):
         if (
@@ -837,8 +858,7 @@ def build_bootstrap_evidence(
     files["manifest.json"] = _canonical(bundle)
     if sum(len(raw) for raw in files.values()) > context.max_total_bytes:
         raise ValueError("bootstrap evidence bundle exceeds total byte budget")
-    for name, raw in files.items():
-        _scan_retained_bootstrap_bytes(name, raw)
+    _scan_retained_bootstrap_bytes("manifest.json", files["manifest.json"])
     exclusive_directory(target)
     for name, raw in files.items():
         with (target / name).open("xb") as stream:

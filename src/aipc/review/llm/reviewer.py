@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 
 from aipc.domain.models import ReviewResult
 from aipc.review.context import checked_context, context_fingerprint
@@ -42,6 +42,10 @@ _CODES = {
     "raw_exists_inspect_required",
     "stale_context",
 }
+
+# The subprocess runner must finish handling any late launch before this review
+# releases its audit lease and its synchronous event loop shuts down.
+review_owns_process_cleanup = ContextVar("review_owns_process_cleanup", default=False)
 
 
 class IndependentLLMReviewer:
@@ -111,13 +115,17 @@ class IndependentLLMReviewer:
                         has_hook = hasattr(self.transport, "_launch_observer")
                         if has_hook:
 
-                            def _mark_launched(flag: list[bool] = launch_observed) -> None:
+                            def _mark_launched(
+                                flag: list[bool] = launch_observed, attempt: int = calls
+                            ) -> None:
                                 if not flag[0]:
                                     flag[0] = True
+                                    self.store.mark_launched(request, attempt)
                                     self._count("confirmed_process_launches")
                                     self._count("transport_invocations")
 
                             self.transport._launch_observer = _mark_launched
+                        cleanup_scope = review_owns_process_cleanup.set(True)
                         try:
                             raw = await asyncio.wait_for(
                                 self.transport.review(request), timeout=self.config.timeout_seconds
@@ -132,24 +140,21 @@ class IndependentLLMReviewer:
                                 if isinstance(exc, TimeoutError)
                                 else "service"
                             )
-                            spawn_ambiguous = (
-                                code == "cleanup_unconfirmed" and not launch_observed[0]
-                            )
-                            pre_launch = (
-                                False
-                                if code == "cleanup_unconfirmed"
-                                else (
-                                    not launch_observed[0] if has_hook else code in ("sdk_missing",)
-                                )
+                            pre_launch = not launch_observed[0] and (
+                                code == "sdk_missing"
+                                or (has_hook and isinstance(exc.__cause__, FileNotFoundError))
                             )
                             if pre_launch:
                                 self._count("pre_launch_failures")
                             result = infrastructure_result(context, request, code)
                             extra_meta: dict[str, object] = dict(
+                                invocation_attempt=calls,
                                 launch_confirmed=bool(launch_observed[0]),
                                 pre_launch_failure=pre_launch,
+                                provider_response_received=False,
+                                provider_response_completed=False,
                             )
-                            if spawn_ambiguous:
+                            if not (pre_launch or launch_observed[0]):
                                 extra_meta["spawn_ambiguous"] = True
                             result = result.model_copy(
                                 update=dict(metadata=result.metadata | extra_meta)
@@ -157,6 +162,7 @@ class IndependentLLMReviewer:
                             self.store.complete(request, result)
                             return result
                         finally:
+                            review_owns_process_cleanup.reset(cleanup_scope)
                             if has_hook:
                                 self.transport._launch_observer = None
                         self._count("received_provider_responses")
@@ -169,6 +175,7 @@ class IndependentLLMReviewer:
                         )
                     else:
                         raw = self.store.raw(request, record)
+                        calls = record.calls
                         launch_confirmed = record.launch_confirmed
                     try:
                         current = self._current(caller_context, request)
@@ -184,13 +191,18 @@ class IndependentLLMReviewer:
                     except LLMReviewError as exc:
                         code = exc.code if exc.code in _CODES else "service"
                         result = infrastructure_result(context, request, code)
-                    if launch_confirmed is not None:
-                        result = result.model_copy(
-                            update=dict(
-                                metadata=result.metadata
-                                | dict(launch_confirmed=launch_confirmed, pre_launch_failure=False)
+                    result = result.model_copy(
+                        update=dict(
+                            metadata=result.metadata
+                            | dict(
+                                invocation_attempt=calls,
+                                launch_confirmed=launch_confirmed,
+                                pre_launch_failure=False,
+                                provider_response_received=True,
+                                provider_response_completed=raw.status == "completed",
                             )
                         )
+                    )
                     self.store.complete(request, result)
                     return result
         except LLMConfigurationError:

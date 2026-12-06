@@ -170,6 +170,7 @@ from aipc.review.llm.models import (
     ReviewProposal,
 )
 from aipc.review.llm.request import build_request
+from aipc.review.llm.reviewer import review_owns_process_cleanup
 from aipc.review.llm.subscription_transports import (
     LIVE_REVIEW_UNVERIFIED,
     AntigravitySubscriptionReviewerTransport,
@@ -615,33 +616,6 @@ async def _run_sanitized_subprocess_exec(
             if on_launch is not None:
                 on_launch()
 
-    async def _silent_reap(proc: Any) -> None:
-        try:
-            await asyncio.wait_for(proc.communicate(), timeout=cleanup_timeout_seconds)
-        except (OSError, TimeoutError, asyncio.CancelledError):
-            pass
-
-    def _reap_late_spawn(task: asyncio.Task[Any]) -> None:
-        if task.cancelled():
-            return
-        try:
-            exc = task.exception()
-        except asyncio.CancelledError:
-            return
-        if exc is not None:
-            return
-        proc = task.result()
-        if getattr(proc, "returncode", None) is None:
-            try:
-                proc.kill()
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(_silent_reap(proc))
-            except RuntimeError:
-                pass
-
     async def spawn() -> Any:
         nonlocal spawn_entered
         spawn_entered = True
@@ -653,17 +627,13 @@ async def _run_sanitized_subprocess_exec(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _notify_once()
+        try:
+            _notify_once()
+        except Exception:
+            await _reap_process(proc, time.monotonic() + cleanup_timeout_seconds)
+            raise
         if aborted:
-            if getattr(proc, "returncode", None) is None:
-                try:
-                    proc.kill()
-                except (ProcessLookupError, OSError):
-                    pass
-            try:
-                await asyncio.wait_for(proc.communicate(), timeout=cleanup_timeout_seconds)
-            except (OSError, TimeoutError):
-                pass
+            await _reap_process(proc, time.monotonic() + cleanup_timeout_seconds)
         return proc
 
     async def _reap_process(proc: Any, deadline: float) -> None:
@@ -678,8 +648,23 @@ async def _run_sanitized_subprocess_exec(
         except (OSError, TimeoutError, asyncio.CancelledError) as exc:
             raise LLMReviewError("cleanup_unconfirmed") from exc
 
-    async def cleanup() -> None:
+    async def settle_late_spawn() -> None:
         nonlocal aborted
+        aborted = True
+        if launch.done():
+            if not launch.cancelled() and launch.exception() is None:
+                await _reap_process(launch.result(), time.monotonic() + cleanup_timeout_seconds)
+        elif review_owns_process_cleanup.get():
+            # asyncio's subprocess transport closes and waits for an in-progress
+            # creation on cancellation. If a handle does come back, spawn owns it.
+            launch.cancel()
+            await asyncio.gather(launch, return_exceptions=True)
+        else:
+            # A caller with an independently owned event loop can leave spawn
+            # running. The same task observes, kills and reaps any late process.
+            launch.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+
+    async def cleanup() -> None:
         deadline = time.monotonic() + cleanup_timeout_seconds
         try:
             proc = await asyncio.wait_for(
@@ -687,8 +672,7 @@ async def _run_sanitized_subprocess_exec(
                 timeout=max(0.01, deadline - time.monotonic()),
             )
         except TimeoutError as exc:
-            aborted = True
-            launch.add_done_callback(_reap_late_spawn)
+            await settle_late_spawn()
             raise LLMReviewError("cleanup_unconfirmed") from exc
         except OSError:
             return
@@ -696,8 +680,7 @@ async def _run_sanitized_subprocess_exec(
             if not spawn_entered:
                 launch.cancel()
                 return
-            aborted = True
-            launch.add_done_callback(_reap_late_spawn)
+            await settle_late_spawn()
             raise LLMReviewError("cleanup_unconfirmed") from exc
         await _reap_process(proc, deadline)
 
@@ -1679,13 +1662,6 @@ class IndependentSubscriptionReviewerGate:
             if error_code_str == "cleanup_unconfirmed":
                 mapped_code: ReviewerRejectionCode = "REVIEWER_CLEANUP_UNCONFIRMED"
                 mapped_outcome: ReviewerGateOutcome = "BLOCKED"
-                if semantic_review.metadata.get("pre_launch_failure"):
-                    updated_meta = dict(semantic_review.metadata)
-                    updated_meta["pre_launch_failure"] = False
-                    updated_meta["spawn_ambiguous"] = True
-                    semantic_review = semantic_review.model_copy(update={"metadata": updated_meta})
-                    if self._invocation_counts.get("pre_launch_failures", 0) > 0:
-                        self._invocation_counts["pre_launch_failures"] -= 1
             elif error_code_str in ("timeout", "REVIEWER_TIMEOUT"):
                 mapped_code = "REVIEWER_TIMEOUT"
                 mapped_outcome = "WAITING_PROVIDER"

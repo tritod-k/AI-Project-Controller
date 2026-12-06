@@ -42,6 +42,7 @@ from aipc.project.scaffolding import (
     initialize_project_runtime,
     snapshot_approved_plan,
 )
+from aipc.project.workspace_git_checkpoint import verify_workspace_git_quiescence
 from aipc.review.governance_policy import (
     PolicyTrustContext,
     default_review_governance_policy,
@@ -449,6 +450,7 @@ _EXTERNAL_IDENTITIES = (
         (_EXTERNAL_IDENTITIES[0], False, True, False, False, False),
         (_EXTERNAL_IDENTITIES[1], True, False, True, False, False),
         (_EXTERNAL_IDENTITIES[0], False, False, False, True, False),
+        (_EXTERNAL_IDENTITIES[0], False, False, False, True, True),
         (_EXTERNAL_IDENTITIES[0], False, False, False, False, True),
     ],
 )
@@ -604,10 +606,16 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
             injection.setattr(pr_mod, "_transition_project_terminal", interrupted)
             with pytest.raises(OSError, match="injected interruption"):
                 _bound_run(spec_path)
+        workspace_root = Path(json.loads(spec_path.read_bytes())["projects_root"]).parent
+        interrupted_check = verify_workspace_git_quiescence(workspace_root)
+        assert not interrupted_check.checks["queue_quiescence"]
         recovered = _bound_run(spec_path)
         assert recovered["reconciled_completion"]
-        assert recovered["queue_status"] == recovered["project_status"] == "COMPLETED"
+        assert recovered["queue_status"] == "COMPLETED"
+        assert recovered["project_status"] == ("RUNNING" if multi_phase else "COMPLETED")
         assert recovered["worker_invocations"] == recovered["reviewer_invocations"] == 0
+        resumed_check = verify_workspace_git_quiescence(workspace_root)
+        assert resumed_check.checks["queue_quiescence"]
         assert cli_main(["--run-approved-plan", str(spec_path)]) == 1
         return
 

@@ -31,12 +31,16 @@ def pending_phase_completion(state, phase, required, attempt, candidate_sha, res
 
 
 def reviewer_invocation_summary(counts):
-    launches = counts.get("confirmed_process_launches", counts["transport_invocations"])
-    unresolved = max(0, launches - counts["received_provider_responses"])
+    launches = counts.get("confirmed_process_launches", counts.get("transport_invocations", 0))
+    responses = counts["received_provider_responses"]
+    unresolved = max(0, launches - responses)
+    unsettled_intents = (
+        counts.get("durable_call_intents", 0) - responses - counts.get("pre_launch_failures", 0)
+    )
     return {
         **counts,
         "unresolved_transport_invocations": unresolved,
-        "ambiguous_or_interrupted_outcomes": unresolved,
+        "ambiguous_or_interrupted_outcomes": max(unresolved, unsettled_intents),
     }
 
 
