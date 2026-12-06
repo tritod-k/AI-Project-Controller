@@ -1418,7 +1418,7 @@ def test_native_reviewer_accepts_bounded_timeout(tmp_path, timeout):
     assert cfg.timeout_seconds == timeout
 
 
-@pytest.mark.parametrize("timeout", [0, 601])
+@pytest.mark.parametrize("timeout", [0, 1201])
 def test_native_reviewer_rejects_timeout_outside_authorized_bound(tmp_path, timeout):
     with pytest.raises(ValueError):
         SubscriptionReviewerGateConfig(
