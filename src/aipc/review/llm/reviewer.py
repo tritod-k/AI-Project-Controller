@@ -2,8 +2,9 @@
 
 import asyncio
 import inspect
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from contextvars import ContextVar, copy_context
+from threading import Thread
 
 from aipc.domain.models import ReviewResult
 from aipc.review.context import checked_context, context_fingerprint
@@ -43,8 +44,8 @@ _CODES = {
     "stale_context",
 }
 
-# The subprocess runner must finish handling any late launch before this review
-# releases its audit lease and its synchronous event loop shuts down.
+# The synchronous owner requests spawn cancellation and can retain its loop
+# while a late process handle is still outstanding.
 review_owns_process_cleanup = ContextVar("review_owns_process_cleanup", default=False)
 
 
@@ -64,14 +65,26 @@ class IndependentLLMReviewer:
             self.invocation_counts[event] = self.invocation_counts.get(event, 0) + 1
 
     def review(self, context) -> ReviewResult:
-        # A dedicated loop/thread also works inside the existing async Controller.
-        # This synchronous compatibility bridge blocks its caller until bounded review.
-        with ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="aipc-independent-review"
-        ) as executor:
-            return executor.submit(
-                copy_context().run, lambda: asyncio.run(self.review_async(context))
-            ).result()
+        # Return the persisted disposition without making an unresolved process
+        # cleanup part of the synchronous event-loop shutdown deadline.
+        result: Future[ReviewResult] = Future()
+
+        async def run_owned_review() -> None:
+            try:
+                result.set_result(await self.review_async(context))
+            except BaseException as exc:
+                result.set_exception(exc)
+            pending = asyncio.all_tasks() - {asyncio.current_task()}
+            if pending:
+                await asyncio.wait(pending)
+
+        Thread(
+            target=copy_context().run,
+            args=(lambda: asyncio.run(run_owned_review()),),
+            name="aipc-independent-review",
+            daemon=True,
+        ).start()
+        return result.result()
 
     async def review_async(self, context) -> ReviewResult:
         self._count("logical_review_requests")

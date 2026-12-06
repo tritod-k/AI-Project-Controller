@@ -1,7 +1,11 @@
 """Read-only gate evaluation; application, Git and dispatch remain caller operations."""
 
 from aipc.domain.models import ReviewResult
-from aipc.review.bootstrap import bootstrap_coverage_digests, verify_bootstrap_review_submission
+from aipc.review.bootstrap import (
+    bootstrap_coverage_digests,
+    verify_bootstrap_review_submission,
+    verify_ptm2_coverage,
+)
 from aipc.review.context import checked_context, context_fingerprint, digest, review_provenance
 from aipc.review.errors import PhaseGateError, ReviewContextError
 from aipc.review.evaluators import evaluate_criterion, test_outcome
@@ -102,11 +106,12 @@ class PhaseGate:
                     ) from exc
                 coverage = review.metadata.get("bootstrap_coverage")
                 try:
-                    if (
-                        not isinstance(coverage, dict)
-                        or review.review_id
-                        != "llm-" + str(review.metadata.get("review_request_id"))
-                        or coverage != bootstrap_coverage_digests(context, evidence_bytes, coverage)
+                    if review.review_id != "llm-" + str(review.metadata.get("review_request_id")):
+                        raise ValueError("coverage declaration has no matching request")
+                    if context.bootstrap.review_plan is not None:
+                        verify_ptm2_coverage(context, review.metadata.get("ptm2_coverage"))
+                    elif not isinstance(coverage, dict) or coverage != bootstrap_coverage_digests(
+                        context, evidence_bytes, coverage
                     ):
                         raise ValueError("coverage declaration does not match evidence")
                 except ValueError as exc:

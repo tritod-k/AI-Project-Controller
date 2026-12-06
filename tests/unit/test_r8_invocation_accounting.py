@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 
 import pytest
 from tests.review.conftest import review_case as review_case
@@ -17,20 +18,27 @@ from aipc.review.subscription_reviewer_gate import (
 )
 
 
-@pytest.mark.parametrize("late_handle", [False, True])
-def test_sync_reviewer_accounts_for_pending_spawn(tmp_path, monkeypatch, review_case, late_handle):
+@pytest.mark.parametrize(
+    "late_handle,slow_shutdown", [(False, False), (True, False), (False, True)]
+)
+def test_sync_reviewer_accounts_for_pending_spawn(
+    tmp_path, monkeypatch, review_case, late_handle, slow_shutdown
+):
     _, job, workspace, _ = _build_job_bundle(review_case, tmp_path)
     output = tmp_path / "review-output"
     output.mkdir()
     actual_spawn = asyncio.create_subprocess_exec
     children = []
     calls = []
+    elapsed = []
 
     async def delayed_spawn(*args, **kwargs):
         calls.append("spawn")
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
+            if slow_shutdown:
+                await asyncio.sleep(1.5)
             if not late_handle:
                 raise
             child = await actual_spawn(
@@ -40,9 +48,13 @@ def test_sync_reviewer_accounts_for_pending_spawn(tmp_path, monkeypatch, review_
             return child
 
     async def bounded_exec(argv, cwd, env, prompt, timeout, *, on_launch=None):
-        return await _run_sanitized_subprocess_exec(
-            argv, cwd, env, prompt, 0.05, on_launch=on_launch, cleanup_timeout_seconds=0.4
-        )
+        started = time.monotonic()
+        try:
+            return await _run_sanitized_subprocess_exec(
+                argv, cwd, env, prompt, 0.05, on_launch=on_launch, cleanup_timeout_seconds=0.4
+            )
+        finally:
+            elapsed.append(time.monotonic() - started)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
     gate = IndependentSubscriptionReviewerGate(
@@ -70,6 +82,9 @@ def test_sync_reviewer_accounts_for_pending_spawn(tmp_path, monkeypatch, review_
         explicit_binding_id="reviewer-codex-strict",
     )
     decision = gate.evaluate(context, **identities)
+    if slow_shutdown:
+        assert elapsed[0] < 1.25
+        identities["proposed_reviewer_session_id"] = "ptm2-restarted-fixture-session"
     assert calls == ["spawn"]
     assert decision.gate_outcome == "BLOCKED"
     assert decision.review_result is not None

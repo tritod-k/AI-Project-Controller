@@ -742,11 +742,11 @@ def test_rce01_cli_main_entrypoint_emits_json_and_exit_code(
         lambda: _probe(codex_ok=False, agy_ok=False),
     )
     exit_code = main([str(job_path)])
-    assert exit_code == EXIT_PROVIDER_UNAVAILABLE
+    assert exit_code == EXIT_REVISE_OR_BLOCKED
     captured = json.loads(capsys.readouterr().out.strip())
-    assert captured["exit_code"] == EXIT_PROVIDER_UNAVAILABLE
-    assert captured["gate_outcome"] == "WAITING_PROVIDER"
-    assert Path(job.cli_receipt_path).is_file()
+    assert captured["exit_code"] == EXIT_REVISE_OR_BLOCKED
+    assert captured["gate_outcome"] == "BLOCKED"
+    assert not Path(job.cli_receipt_path).exists()
 
 
 def _extract_input_body(prompt: str) -> dict[str, Any]:

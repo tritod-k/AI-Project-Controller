@@ -302,6 +302,12 @@ When a phase gate achieves `PASS`, AIPC safely fast-forwards the primary reposit
 
 ## 7. Recovering from Failures
 
+For PTM-2, run an ordinary independent review through the approved-plan runner
+or native authenticated recovery. The standalone reviewer CLI is limited to
+signed release bootstrap jobs. Read-only recovery inspection is available
+through the command below. A cleanup result that cannot be confirmed requires
+Commander reconciliation before another conflicting dispatch.
+
 Inspect the controller recovery engine at any time with:
 
 ```powershell

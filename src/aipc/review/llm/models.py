@@ -46,7 +46,7 @@ class LLMReviewerConfig(CanonicalRecord):
 class SelectedEvidence(CanonicalRecord):
     evidence_id: NonBlank
     path: str | None
-    status: Literal["included", "truncated", "excluded", "unavailable", "unsupported"]
+    status: Literal["included", "truncated", "excluded", "unavailable", "unsupported", "retained"]
     original_digest: Digest | None
     content_digest: Digest | None
     original_bytes: Annotated[StrictInt, Field(ge=0)]
@@ -77,6 +77,7 @@ class ReviewRequestManifest(CanonicalRecord):
     evidence_digest: Digest
     git_commit: NonBlank
     items: tuple[SelectedEvidence, ...]
+    release_contract: Literal["PTM-2"] | None = None
 
     @model_serializer(mode="wrap")
     def omit_unused_bootstrap_fields(self, handler):
@@ -89,6 +90,8 @@ class ReviewRequestManifest(CanonicalRecord):
                 "bootstrap_evidence_digest",
             ):
                 data.pop(key, None)
+        if self.release_contract is None:
+            data.pop("release_contract", None)
         return data
 
 
@@ -155,3 +158,20 @@ class ReviewProposal(CanonicalRecord):
 
 class BootstrapReviewProposal(ReviewProposal):
     coverage: ReviewCoverage | None
+
+
+class PTM2GroupInspection(CanonicalRecord):
+    group_id: Identity
+    sha256: Digest
+    inspected: Literal["full", "focused", "incomplete"]
+    summary: Annotated[NonBlank, Field(max_length=1000)]
+    limitations: Annotated[list[Annotated[NonBlank, Field(max_length=600)]], Field(max_length=8)]
+
+
+class PTM2Coverage(CanonicalRecord):
+    risk_confirmed: StrictBool
+    groups: Annotated[list[PTM2GroupInspection], Field(max_length=32)]
+
+
+class PTM2BootstrapReviewProposal(ReviewProposal):
+    coverage: PTM2Coverage

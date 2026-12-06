@@ -130,6 +130,26 @@ class ReleaseContribution(CanonicalRecord):
         return self
 
 
+class ReleaseReviewGroup(CanonicalRecord):
+    group_id: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,47}$")]
+    risk: Literal["high", "focused"]
+    rationale: Annotated[NonBlank, Field(max_length=500)]
+    paths: tuple[NonBlank, ...] = Field(min_length=1)
+
+
+class PersonalReleaseReviewPlan(CanonicalRecord):
+    contract: Literal["PTM-2"]
+    groups: tuple[ReleaseReviewGroup, ...] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def unique_groups_and_paths(self) -> Self:
+        ids = [group.group_id for group in self.groups]
+        paths = [path for group in self.groups for path in group.paths]
+        if len(set(ids)) != len(ids) or len(set(paths)) != len(paths):
+            raise ValueError("release review groups must partition the paths without duplicates")
+        return self
+
+
 class BootstrapEvidence(CanonicalRecord):
     """Truthful Supervisor authorship and exact source-bound verification claims."""
 
@@ -143,6 +163,7 @@ class BootstrapEvidence(CanonicalRecord):
     tests: TestSummary
     contribution_manifest_version: Literal["1.0"] | None = None
     contributions: tuple[ReleaseContribution, ...] = ()
+    review_plan: PersonalReleaseReviewPlan | None = None
 
     @model_serializer(mode="wrap")
     def preserve_single_author_encoding(self, handler):
@@ -150,6 +171,8 @@ class BootstrapEvidence(CanonicalRecord):
         if not self.contributions:
             data.pop("contributions", None)
             data.pop("contribution_manifest_version", None)
+        if self.review_plan is None:
+            data.pop("review_plan", None)
         return data
 
     @property

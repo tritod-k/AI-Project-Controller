@@ -3,11 +3,16 @@
 import json
 
 from aipc.domain.models import CriterionResult, ReviewResult
-from aipc.review.bootstrap import bootstrap_coverage_digests
+from aipc.review.bootstrap import bootstrap_coverage_digests, verify_ptm2_coverage
 from aipc.review.context import checked_context
 from aipc.review.evaluators import evaluate_criterion, test_outcome
 from aipc.review.llm.errors import LLMProposalError, LLMReviewError
-from aipc.review.llm.models import BootstrapReviewProposal, LLMReviewRawResult, ReviewProposal
+from aipc.review.llm.models import (
+    BootstrapReviewProposal,
+    LLMReviewRawResult,
+    PTM2BootstrapReviewProposal,
+    ReviewProposal,
+)
 from aipc.review.llm.security import redact
 from aipc.review.models import BootstrapReviewContext, ReviewContext
 from aipc.review.reviewer import blockers
@@ -93,7 +98,12 @@ def normalize(context, request, raw):
         if raw.payload is None:
             raise ValueError("missing payload")
         is_bootstrap = isinstance(context, BootstrapReviewContext)
+        ptm2 = is_bootstrap and context.bootstrap.review_plan is not None
         proposal_type = BootstrapReviewProposal if is_bootstrap else ReviewProposal
+        if ptm2:
+            proposal_type = PTM2BootstrapReviewProposal
+        if (request.manifest.release_contract == "PTM-2") != ptm2:
+            raise ValueError("request release contract differs from authenticated context")
         proposal = proposal_type.model_validate(
             json.loads(raw.payload, object_pairs_hook=unique, parse_constant=invalid_constant)
         )
@@ -110,12 +120,22 @@ def normalize(context, request, raw):
         complete = {
             i.evidence_id
             for i in request.manifest.items
-            if i.status == "included" and not i.redacted
+            if i.status in ("included", "retained") and not i.redacted
         }
         assessments = {c.criterion_id: c for c in proposal.criteria}
         criteria, fixes = [], []
         coverage = {}
-        if isinstance(context, BootstrapReviewContext):
+        if ptm2:
+            declaration = proposal.coverage.model_dump(mode="json")
+            for group in declaration["groups"]:
+                group["summary"] = redact(group["summary"])
+                group["limitations"] = [redact(note) for note in group["limitations"]]
+            coverage = {"ptm2_coverage": declaration}
+            try:
+                verify_ptm2_coverage(context, declaration)
+            except ValueError:
+                fixes.append("Resolve incomplete or disputed PTM-2 semantic inspection.")
+        elif is_bootstrap:
             expected = bootstrap_coverage_digests(
                 context,
                 evidence,
@@ -241,10 +261,15 @@ def normalize(context, request, raw):
             and semantic_issues
             or proposal.verdict == "REVISE"
             and not semantic_issues
+            and not (ptm2 and (fixes or proposal.risks))
         ):
             raise ValueError("proposal verdict contradicts required assessments")
         if (proposal.verdict == "BLOCKED") != (proposal.blocker is not None):
             raise ValueError("blocker/verdict mismatch")
+        if ptm2 and proposal.verdict == "REVISE" and not fixes:
+            fixes.extend(redact(risk) for risk in proposal.risks if risk.strip())
+            if not fixes:
+                raise ValueError("PTM-2 REVISE requires a concrete finding")
     except (ValueError, TypeError, RecursionError) as exc:
         raise LLMProposalError() from exc
     if test_outcome(context)[0] != "PASS":

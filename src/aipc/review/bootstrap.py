@@ -378,6 +378,58 @@ def bootstrap_coverage_digests(
     return {name: hashlib.sha256(evidence[name]).hexdigest() for name in sorted(required)}
 
 
+# Focused inspection is eligible for these bounded workflow and presentation
+# surfaces. New or ambiguous paths require full semantic review by default.
+_FOCUSED_RELEASE_PATHS = frozenset(
+    {
+        "CURRENT_STATE.md",
+        "README.md",
+        "docs/AIPC_V1_4_1_RELEASE_NOTES.md",
+        "docs/USER_GUIDE_AIPC_2_0.md",
+    }
+)
+
+
+def ptm2_review_groups(context: BootstrapReviewContext) -> dict[str, dict]:
+    plan = context.bootstrap.review_plan
+    if plan is None:
+        raise ValueError("PTM-2 release review plan is required")
+    changed = {change.path for change in context.evidence.git.changes}
+    if {path for group in plan.groups for path in group.paths} != changed or any(
+        group.risk == "focused" and not set(group.paths) <= _FOCUSED_RELEASE_PATHS
+        for group in plan.groups
+    ):
+        raise ValueError("PTM-2 review plan conflicts with the Git inventory or minimum risk")
+    return {
+        group.group_id: {
+            **group.model_dump(mode="json"),
+            "sha256": hashlib.sha256(_canonical(group)).hexdigest(),
+        }
+        for group in plan.groups
+    }
+
+
+def verify_ptm2_coverage(context: BootstrapReviewContext, declaration: object) -> None:
+    from aipc.review.llm.models import PTM2Coverage
+
+    groups = ptm2_review_groups(context)
+    coverage = PTM2Coverage.model_validate(declaration)
+    declared = {group.group_id: group for group in coverage.groups}
+    if (
+        not coverage.risk_confirmed
+        or len(declared) != len(coverage.groups)
+        or set(declared) != set(groups)
+        or any(
+            item.sha256 != groups[group_id]["sha256"]
+            or item.inspected == "incomplete"
+            or groups[group_id]["risk"] == "high"
+            and (item.inspected != "full" or item.limitations)
+            for group_id, item in declared.items()
+        )
+    ):
+        raise ValueError("PTM-2 declaration does not establish required semantic inspection")
+
+
 def verify_bootstrap_review_submission(
     context: BootstrapReviewContext, submission: BoundReview
 ) -> None:
@@ -562,6 +614,8 @@ def check_bootstrap_observations(
         raise ValueError("bootstrap Git scope, verification receipt or retained evidence mismatch")
     if "criterion-manifest" in evidence:
         _verify_criterion_evidence(context, evidence)
+    if bootstrap.review_plan is not None:
+        ptm2_review_groups(context)
 
 
 _RESERVED_EXTRA_IDS = frozenset(

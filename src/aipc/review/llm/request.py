@@ -3,10 +3,16 @@
 import hashlib
 import json
 
-from aipc.review.bootstrap import BOOTSTRAP_AUTHORSHIP, bootstrap_coverage_digests
+from aipc.review.bootstrap import (
+    BOOTSTRAP_AUTHORSHIP,
+    bootstrap_coverage_digests,
+    check_bootstrap_observations,
+    ptm2_review_groups,
+)
 from aipc.review.context import checked_context, context_fingerprint, digest
 from aipc.review.errors import ReviewContextError
 from aipc.review.evaluators import evaluate_criterion, test_outcome
+from aipc.review.evidence import checked_evidence
 from aipc.review.llm.errors import LLMConfigurationError
 from aipc.review.llm.models import (
     LLMReviewerConfig,
@@ -34,6 +40,19 @@ implementation defects mean REVISE. Never fabricate citations or authorization.
 Do not return hidden reasoning, credentials, tool calls or execution instructions.
 """
 
+PTM2_READ_ONLY = (
+    "Read-only tools may inspect the candidate checkout and retained evidence directory. "
+    "Read the scope groups and challenge any risk classification that understates control impact. "
+    "Inspect the full semantic changes in each high-risk group and focus the remaining groups "
+    "on their actual behavior and dependencies. Cite relevant retained evidence by ID and check "
+    "its indexed digest when using it. Retained entries are complete files reachable by path. "
+    "Tests, source writes, phase advancement and stable promotion are forbidden. "
+    "Return a coverage group entry with its exact SHA-256, inspection level, findings summary "
+    "and any limitations. Set risk_confirmed=false when a risk challenge remains unresolved. "
+    "A material gap in mandatory scope requires REVISE. The Controller verifies all indexed "
+    "evidence independently of your semantic declarations."
+)
+
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -52,12 +71,29 @@ def requirement_text(value: str) -> str:
 
 
 def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
-    config = LLMReviewerConfig.model_validate(config)
     context, evidence = checked_context(context)
+    return _build_request(context, evidence, config)
+
+
+def preview_ptm2_request(
+    context: BootstrapReviewContext, config: LLMReviewerConfig
+) -> LLMReviewRequest:
+    """Measure the unsigned request without creating approval or calling a transport."""
+    context = BootstrapReviewContext.model_validate(context)
+    if context.bootstrap.review_plan is None:
+        raise LLMConfigurationError("unsigned preparation requires the PTM-2 review plan")
+    evidence = checked_evidence(context)
+    check_bootstrap_observations(context, evidence)
+    return _build_request(context, evidence, config)
+
+
+def _build_request(context, evidence: dict[str, bytes], config) -> LLMReviewRequest:
+    config = LLMReviewerConfig.model_validate(config)
     if not awaiting_authorized_review(context):
         raise ReviewContextError("independent review requires a running review-pending phase")
     is_bootstrap = isinstance(context, BootstrapReviewContext)
     author = context.bootstrap if is_bootstrap else None
+    ptm2 = author is not None and author.review_plan is not None
     result = None if is_bootstrap else context.agent_result
     author_id = author.author_id if author is not None else result.agent_id
     contributors = {c.author_id for c in author.contributions} if author is not None else set()
@@ -93,7 +129,9 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
         record = artifacts.get(item.path)
         status, selected, redacted = "unavailable", "", False
         if data is not None:
-            if (
+            if ptm2:
+                status = "retained"
+            elif (
                 item.evidence_id in excluded
                 or config.evidence_ids is not None
                 and item.evidence_id not in config.evidence_ids
@@ -134,10 +172,11 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
     included = {
         item.evidence_id for item in selection if item.status == "included" and not item.redacted
     }
-    if not required <= included:
+    available = set(evidence) if ptm2 else included
+    if not required <= available:
         raise LLMConfigurationError("required review evidence is missing, redacted or incomplete")
     retained_criteria = []
-    if is_bootstrap:
+    if is_bootstrap and not ptm2:
         for entry in selection:
             if not entry.evidence_id.startswith("criterion-"):
                 continue
@@ -208,6 +247,18 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
         )
         body["authorship"] = {"category": category, **author.model_dump(mode="json")}
         body["retained_evidence_directory"] = context.evidence_root
+    if ptm2:
+        body["authorship"].pop("review_plan")
+        body["release_review_plan"] = {
+            "contract": "PTM-2",
+            "groups": list(ptm2_review_groups(context).values()),
+        }
+        instructions = INSTRUCTIONS.replace(
+            "No tools,\nexecution, source writes, phase advancement or stable promotion "
+            "are authorized.",
+            PTM2_READ_ONLY,
+        )
+    elif is_bootstrap:
         body["required_criterion_artifacts"] = retained_criteria
         try:
             coverage = bootstrap_coverage_digests(
@@ -270,5 +321,6 @@ def build_request(context, config: LLMReviewerConfig) -> LLMReviewRequest:
             evidence_digest=digest(context.evidence),
             git_commit=context.checkpoint.git_commit,
             items=tuple(selection),
+            release_contract="PTM-2" if ptm2 else None,
         ),
     )

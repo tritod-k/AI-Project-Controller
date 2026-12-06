@@ -45,6 +45,7 @@ from aipc.review.reviewer import DeterministicReviewer, bind_review
 from aipc.review.subscription_reviewer_gate import (
     EXIT_MALFORMED_JOB,
     EXIT_PASS,
+    EXIT_REVISE_OR_BLOCKED,
     C7ReviewJob,
     _codex_bootstrap_output,
     run_subscription_reviewer_job,
@@ -99,21 +100,26 @@ def bootstrap_case(tmp_path, review_case, request):
         encoding="utf-8",
     )
     mode = getattr(request, "param", False)
+    ptm2 = mode == "ptm2"
     controller = mode == "controller"
     protected_path = _OTHER_PROTECTED_FILE if mode == "other" else _TASK_QUEUE
     protected_file = workspace / protected_path
-    if isinstance(mode, str) and not controller:
+    if isinstance(mode, str) and not (controller or ptm2):
         protected_file.parent.mkdir(parents=True, exist_ok=True)
         protected_file.write_bytes(b"baseline = True\n")
     baseline = _init_git_worktree(workspace)
-    if isinstance(mode, str) and not controller:
+    if ptm2:
+        (workspace / "README.md").write_text("Fixture guide.\n", encoding="utf-8")
+    if isinstance(mode, str) and not (controller or ptm2):
         protected_file.write_bytes(b"baseline = False\n")
     candidate = _init_git_worktree(workspace, "x = 2\n")
     approved_paths = (
         ("candidate.py", protected_path)
-        if isinstance(mode, str) and not controller
+        if isinstance(mode, str) and not (controller or ptm2)
         else ("candidate.py",)
     )
+    if ptm2:
+        approved_paths += ("README.md",)
     subprocess.run(
         ["git", "clone", "--quiet", "--no-local", str(workspace), str(stable)],
         check=True,
@@ -191,6 +197,25 @@ def bootstrap_case(tmp_path, review_case, request):
             candidate_sha=candidate,
             allowed_paths=approved_paths,
             tests=worker.agent_result.tests,
+            review_plan={
+                "contract": "PTM-2",
+                "groups": [
+                    dict(
+                        group_id="candidate-control",
+                        risk="high",
+                        rationale="Changes execution behavior exercised by the release fixture.",
+                        paths=("candidate.py",),
+                    ),
+                    dict(
+                        group_id="fixture-guide",
+                        risk="focused",
+                        rationale="Presentation and navigation in the fixture README.",
+                        paths=("README.md",),
+                    ),
+                ],
+            }
+            if ptm2
+            else None,
         ),
     )
     grant = private / "commander-review.json"
@@ -374,29 +399,64 @@ def _run(case, trust, *, returned_session=None, calls=None, coverage_case=None):
             for item in case.context.evidence.items
             if item.evidence_id.startswith("criterion-")
         }
-        assert {item["evidence_id"] for item in body["required_criterion_artifacts"]} == expected
-        for item in body["required_criterion_artifacts"]:
-            assert (
-                hashlib.sha256((evidence_root / item["path"]).read_bytes()).hexdigest()
-                == item["sha256"]
-            )
         response = proposal(request)
-        coverage = {
-            item["evidence_id"]: item["sha256"] for item in body.get("required_review_coverage", [])
-        }
-        if coverage_case == "missing-diff":
-            coverage.pop("git_diff")
-        if coverage_case == "missing-artifact":
-            coverage.pop("verification_receipt")
+        if "release_review_plan" in body:
+            assert not body["bounded_evidence_content"]
+            assert "required_review_coverage" not in body
+            assert request.manifest.release_contract == "PTM-2"
+            entries = body["evidence_selection"]
+            assert expected <= {item["evidence_id"] for item in entries}
+            for entry in entries:
+                if entry["status"] == "retained":
+                    raw = (evidence_root / entry["path"]).read_bytes()
+                    assert entry["original_digest"] == hashlib.sha256(raw).hexdigest()
+            groups = [
+                dict(
+                    group_id=group["group_id"],
+                    sha256="a" * 64 if coverage_case == "wrong-digest" else group["sha256"],
+                    inspected="focused"
+                    if coverage_case == "partial" or group["risk"] == "focused"
+                    else "full",
+                    summary="Inspected the exact Candidate behavior.",
+                    limitations=["Focused on usage."]
+                    if group["risk"] == "focused"
+                    else ["Incomplete."]
+                    if coverage_case == "limitation"
+                    else [],
+                )
+                for group in body["release_review_plan"]["groups"]
+            ]
+            if coverage_case == "duplicate":
+                groups += groups
+            response["coverage"] = dict(
+                risk_confirmed=coverage_case != "disagree",
+                groups=[] if coverage_case == "omit-group" else groups,
+            )
+        else:
+            retained = body["required_criterion_artifacts"]
+            assert {item["evidence_id"] for item in retained} == expected
+            for item in body["required_criterion_artifacts"]:
+                assert (
+                    hashlib.sha256((evidence_root / item["path"]).read_bytes()).hexdigest()
+                    == item["sha256"]
+                )
+            coverage = {
+                item["evidence_id"]: item["sha256"]
+                for item in body.get("required_review_coverage", [])
+            }
+            if coverage_case == "missing-diff":
+                coverage.pop("git_diff")
+            if coverage_case == "missing-artifact":
+                coverage.pop("verification_receipt")
+            if coverage_case == "wrong-digest":
+                coverage["git_diff"] = "a" * 64
+            if coverage_case != "absent":
+                response["coverage"] = dict(
+                    evidence=[dict(evidence_id=name, sha256=pin) for name, pin in coverage.items()],
+                    limitations=["incomplete"] if coverage_case == "partial" else [],
+                )
         if coverage_case == "wrong-request":
             response["request_id"] = "b" * 64
-        if coverage_case == "wrong-digest":
-            coverage["git_diff"] = "a" * 64
-        if coverage_case != "absent":
-            response["coverage"] = dict(
-                evidence=[dict(evidence_id=name, sha256=pin) for name, pin in coverage.items()],
-                limitations=["incomplete"] if coverage_case == "partial" else [],
-            )
         for criterion in response["criteria"]:
             if criterion["status"] == "PASS":
                 criterion["evidence_ids"] = [f"criterion-{criterion['criterion_id']}"]
@@ -415,6 +475,37 @@ def _run(case, trust, *, returned_session=None, calls=None, coverage_case=None):
         runtime_probe=lambda: _probe(codex_ok=True, agy_ok=True),
         transport_factory=_truthful_transport_factory(runner),
     )
+
+
+@pytest.mark.parametrize("bootstrap_case", ["ptm2"], indirect=True)
+@pytest.mark.parametrize(
+    "coverage_case",
+    [None, "omit-group", "wrong-digest", "duplicate", "partial", "limitation", "disagree"],
+)
+def test_ptm2_bootstrap_requires_bound_high_risk_inspection(bootstrap_case, coverage_case):
+    code, receipt = _run(bootstrap_case, bootstrap_case.establish(), coverage_case=coverage_case)
+    assert bootstrap_case.claim.is_file()
+    if coverage_case is None:
+        assert code == EXIT_PASS
+        assert receipt.canonical_review.verdict == "PASS"
+    else:
+        assert code == EXIT_REVISE_OR_BLOCKED
+        assert receipt.canonical_review.verdict == "REVISE"
+    assert receipt.phase_gate_decision.verdict == receipt.canonical_review.verdict
+
+
+@pytest.mark.parametrize("bootstrap_case", ["ptm2"], indirect=True)
+def test_ptm2_review_plan_change_invalidates_existing_authority(bootstrap_case):
+    trust = bootstrap_case.establish()
+    job = json.loads(bootstrap_case.job_path.read_bytes())
+    plan = job["review_context"]["bootstrap"]["review_plan"]
+    plan["groups"][0]["rationale"] = "Tampered rationale."
+    bootstrap_case.job_path.write_text(json.dumps(job), encoding="utf-8")
+    calls = []
+    code, receipt = _run(bootstrap_case, trust, calls=calls)
+    assert code == EXIT_MALFORMED_JOB
+    assert receipt is None
+    assert not calls and not bootstrap_case.claim.exists()
 
 
 @pytest.mark.parametrize("bootstrap_case", [True], indirect=True)
@@ -620,7 +711,7 @@ def test_codex_bootstrap_uses_actual_jsonl_thread_id():
         _codex_bootstrap_output("\n".join(map(json.dumps, events[1:])))
 
 
-@pytest.mark.parametrize("bootstrap_case", [True, "pinned", "controller"], indirect=True)
+@pytest.mark.parametrize("bootstrap_case", [True, "pinned", "controller", "ptm2"], indirect=True)
 def test_bootstrap_trusted_acceptance_reaches_only_human_merge_review(bootstrap_case):
     case = bootstrap_case
     trust = case.establish()

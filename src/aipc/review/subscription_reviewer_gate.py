@@ -167,6 +167,7 @@ from aipc.review.llm.models import (
     LLMReviewerConfig,
     LLMReviewRawResult,
     LLMReviewRequest,
+    PTM2BootstrapReviewProposal,
     ReviewProposal,
 )
 from aipc.review.llm.request import build_request
@@ -570,6 +571,8 @@ _DEFENSIVE_PASSIVE_DATA_FRAMING: tuple[str, ...] = (
 
 
 def _reviewer_proposal_schema(request: LLMReviewRequest) -> dict:
+    if request.manifest.release_contract == "PTM-2":
+        return PTM2BootstrapReviewProposal.model_json_schema()
     proposal = BootstrapReviewProposal if request.manifest.bootstrap_author_id else ReviewProposal
     return proposal.model_json_schema()
 
@@ -609,6 +612,10 @@ async def _run_sanitized_subprocess_exec(
     notified = False
     aborted = False
 
+    def observe_completion(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()
+
     def _notify_once() -> None:
         nonlocal notified
         if not notified:
@@ -636,7 +643,7 @@ async def _run_sanitized_subprocess_exec(
             await _reap_process(proc, time.monotonic() + cleanup_timeout_seconds)
         return proc
 
-    async def _reap_process(proc: Any, deadline: float) -> None:
+    async def _reap_process(proc: Any, deadline: float, drain: asyncio.Task | None = None) -> None:
         try:
             if getattr(proc, "returncode", None) is None:
                 try:
@@ -644,7 +651,17 @@ async def _run_sanitized_subprocess_exec(
                 except ProcessLookupError:
                     pass
             remaining = max(0.05, deadline - time.monotonic())
-            await asyncio.wait_for(proc.communicate(), timeout=remaining)
+            if drain is None:
+                drain = asyncio.create_task(proc.communicate())
+            try:
+                done, _ = await asyncio.wait({drain}, timeout=remaining)
+                if not done:
+                    raise TimeoutError
+                drain.result()
+            finally:
+                if not drain.done():
+                    drain.add_done_callback(observe_completion)
+                    drain.cancel()
         except (OSError, TimeoutError, asyncio.CancelledError) as exc:
             raise LLMReviewError("cleanup_unconfirmed") from exc
 
@@ -658,13 +675,17 @@ async def _run_sanitized_subprocess_exec(
             # asyncio's subprocess transport closes and waits for an in-progress
             # creation on cancellation. If a handle does come back, spawn owns it.
             launch.cancel()
-            await asyncio.gather(launch, return_exceptions=True)
+            done, _ = await asyncio.wait({launch}, timeout=cleanup_timeout_seconds)
+            if done and not launch.cancelled():
+                launch.exception()
+            elif not done:
+                launch.add_done_callback(observe_completion)
         else:
             # A caller with an independently owned event loop can leave spawn
             # running. The same task observes, kills and reaps any late process.
-            launch.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+            launch.add_done_callback(observe_completion)
 
-    async def cleanup() -> None:
+    async def cleanup(drain: asyncio.Task | None) -> None:
         deadline = time.monotonic() + cleanup_timeout_seconds
         try:
             proc = await asyncio.wait_for(
@@ -682,20 +703,22 @@ async def _run_sanitized_subprocess_exec(
                 return
             await settle_late_spawn()
             raise LLMReviewError("cleanup_unconfirmed") from exc
-        await _reap_process(proc, deadline)
+        await _reap_process(proc, deadline, drain)
 
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
     total_deadline = time.monotonic() + timeout_seconds
     launch = asyncio.create_task(spawn())
+    drain = None
     try:
         proc = await asyncio.wait_for(asyncio.shield(launch), timeout=timeout_seconds)
         remaining = max(0.001, total_deadline - time.monotonic())
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(input=stdin_bytes),
-            timeout=remaining,
-        )
+        drain = asyncio.create_task(proc.communicate(input=stdin_bytes))
+        done, _ = await asyncio.wait({drain}, timeout=remaining)
+        if not done:
+            raise TimeoutError
+        stdout_b, stderr_b = drain.result()
     except (TimeoutError, asyncio.CancelledError) as exc:
-        await cleanup()
+        await cleanup(drain)
         if isinstance(exc, TimeoutError):
             raise LLMReviewError("timeout") from exc
         raise
@@ -1500,7 +1523,21 @@ class IndependentSubscriptionReviewerGate:
             audit_base = ev_root.parent / f"{ev_root.name}_b02_llm_audit"
         else:
             audit_base = out_dir / "llm_reviews"
+        recovery_id = getattr(checked_ctx, "recovery_approval_id", None)
+        # Signed bootstrap and recovery already have durable external claims.
+        # Keep their archive layout so previously consumed claims remain resumable.
         audit_root = audit_base / reviewer_session_id
+        if bootstrap is None and recovery_id is None:
+            attempt_identity = (
+                checked_ctx.task.project_id,
+                checked_ctx.state.run_id,
+                checked_ctx.task.phase_id,
+                task_id,
+                att_num,
+                candidate_sha,
+            )
+            attempt_digest = hashlib.sha256(json.dumps(attempt_identity).encode()).hexdigest()
+            audit_root = audit_base / f"attempt-{attempt_digest}"
         if bootstrap is not None or checked_ctx.required_review_evidence:
             try:
                 req = build_request(checked_ctx, llm_cfg)
@@ -2664,6 +2701,11 @@ def _run_subscription_reviewer_job(job_path, runtime_probe, transport_factory):
                 ),
             )
 
+        if not bootstrap and runtime_probe is None and transport_factory is None:
+            # The standalone CLI lacks durable task ownership. Approved plans
+            # and authenticated recovery both enter through the native runner.
+            return EXIT_REVISE_OR_BLOCKED, None
+
         c_root = Path(job.gate_config.candidate_worktree).resolve()
         pre_hash = _hash_snapshot(snapshot_candidate_workspace(c_root))
 
@@ -2804,7 +2846,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     exit_code, receipt = run_subscription_reviewer_job(args.review_job, bootstrap_trust=trust)
     summary: dict[str, Any] = {
         "exit_code": exit_code,
-        "gate_outcome": receipt.gate_outcome if receipt is not None else "MALFORMED_JOB",
+        "gate_outcome": (
+            receipt.gate_outcome
+            if receipt is not None
+            else "BLOCKED"
+            if exit_code == EXIT_REVISE_OR_BLOCKED
+            else "MALFORMED_JOB"
+        ),
         "receipt_path": (
             next(
                 (r for r in receipt.artifact_references if not r.endswith(".sha256")),
@@ -2818,7 +2866,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if receipt is not None and receipt.governance_triage is not None
             else None
         ),
-        "reasons": list(receipt.reasons) if receipt is not None else ["Malformed or unsafe job."],
+        "reasons": (
+            list(receipt.reasons)
+            if receipt is not None
+            else ["Use the native approved-plan runner or authenticated recovery for task review."]
+            if exit_code == EXIT_REVISE_OR_BLOCKED
+            else ["Malformed or unsafe job."]
+        ),
     }
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
     return exit_code
