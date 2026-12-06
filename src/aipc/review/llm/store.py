@@ -212,13 +212,6 @@ class ReviewStore:
             ),
         )
 
-    def mark_launched(self, request, calls):
-        record = self.load(request)
-        if record is None or record.stage != "CALL_INTENT" or record.calls != calls:
-            raise LLMAuditError("audit_order")
-        if not record.launch_confirmed:
-            self.save(request, record.model_copy(update={"launch_confirmed": True}))
-
     def received(self, request, raw, calls, *, launch_confirmed=None):
         self.assert_owned(request)
         previous = self.load(request)
@@ -237,7 +230,7 @@ class ReviewStore:
                     stage="RECEIVED",
                     raw_ref=path.name,
                     raw_digest=digest(raw),
-                    launch_confirmed=previous.launch_confirmed or launch_confirmed,
+                    launch_confirmed=launch_confirmed,
                 )
             ),
         )

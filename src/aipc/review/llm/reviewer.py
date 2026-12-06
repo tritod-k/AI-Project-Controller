@@ -119,8 +119,18 @@ class IndependentLLMReviewer:
                                 flag: list[bool] = launch_observed, attempt: int = calls
                             ) -> None:
                                 if not flag[0]:
+                                    pending = self.store.load(request)
+                                    if (
+                                        pending is None
+                                        or pending.stage != "CALL_INTENT"
+                                        or pending.calls != attempt
+                                    ):
+                                        raise LLMAuditError("audit_order")
+                                    self.store.save(
+                                        request,
+                                        pending.model_copy(update={"launch_confirmed": True}),
+                                    )
                                     flag[0] = True
-                                    self.store.mark_launched(request, attempt)
                                     self._count("confirmed_process_launches")
                                     self._count("transport_invocations")
 
