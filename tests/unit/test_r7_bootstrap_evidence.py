@@ -366,9 +366,9 @@ def test_r7_f3_allows_legitimate_contextvar_assignment_and_preserves_exact_bytes
     bad_priv = private / "bad"
     bad_priv.mkdir()
     bad_src = bad_priv / "test_bad.py"
-    bad_secret = "s" + "k-badpythonliteral123"
+    bad_lit = "s" + "k-badpythonliteral123"
     bad_src.write_text(
-        f'def test_bad():\n    val = "{bad_secret}"\n    assert val\n', encoding="utf-8"
+        f'def test_bad():\n    val = "{bad_lit}"\n    assert val\n', encoding="utf-8"
     )
     bad_manifest = build_trusted_harness_manifest(
         project_id=prep.task.project_id,
