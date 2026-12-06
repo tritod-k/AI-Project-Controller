@@ -32,7 +32,7 @@ class LLMReviewerConfig(CanonicalRecord):
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = (
         None
     )
-    timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 60.0
+    timeout_seconds: Annotated[float, Field(gt=0, le=1200)] = 60.0
     max_output_tokens: Annotated[StrictInt, Field(ge=128, le=8192)] = 4096
     store: StrictBool = False
     schema_retries: Annotated[StrictInt, Field(ge=0, le=2)] = 1

@@ -132,20 +132,27 @@ class IndependentLLMReviewer:
                                 if isinstance(exc, TimeoutError)
                                 else "service"
                             )
+                            spawn_ambiguous = (
+                                code == "cleanup_unconfirmed" and not launch_observed[0]
+                            )
                             pre_launch = (
-                                not launch_observed[0] if has_hook else code in ("sdk_missing",)
+                                False
+                                if code == "cleanup_unconfirmed"
+                                else (
+                                    not launch_observed[0] if has_hook else code in ("sdk_missing",)
+                                )
                             )
                             if pre_launch:
                                 self._count("pre_launch_failures")
                             result = infrastructure_result(context, request, code)
+                            extra_meta: dict[str, object] = dict(
+                                launch_confirmed=bool(launch_observed[0]),
+                                pre_launch_failure=pre_launch,
+                            )
+                            if spawn_ambiguous:
+                                extra_meta["spawn_ambiguous"] = True
                             result = result.model_copy(
-                                update=dict(
-                                    metadata=result.metadata
-                                    | dict(
-                                        launch_confirmed=bool(launch_observed[0]),
-                                        pre_launch_failure=pre_launch,
-                                    )
-                                )
+                                update=dict(metadata=result.metadata | extra_meta)
                             )
                             self.store.complete(request, result)
                             return result

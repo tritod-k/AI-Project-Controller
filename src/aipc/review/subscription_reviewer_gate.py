@@ -87,6 +87,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -331,7 +332,7 @@ class SubscriptionReviewerGateConfig(CanonicalRecord):
     require_cross_provider_for_high_risk: StrictBool = True
     require_deterministic_objective_check: StrictBool = True
     reviewer_authority: NonBlank = "milestone-b-independent-subscription-reviewer"
-    timeout_seconds: StrictInt = Field(default=60, ge=1, le=600)
+    timeout_seconds: StrictInt = Field(default=60, ge=1, le=1200)
     max_prompt_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_output_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_provider_invocations: Literal[1] | None = None
@@ -597,12 +598,53 @@ async def _run_sanitized_subprocess_exec(
     timeout_seconds: float,
     *,
     on_launch: Callable[[], None] | None = None,
+    cleanup_timeout_seconds: float = 5.0,
 ) -> tuple[int, str, str]:
     """Execute a sanitized subprocess without shell interpolation or inherited stdin."""
     assert_child_env_isolated(env)
     assert_argv_no_credentials(argv)
 
-    async def spawn():
+    spawn_entered = False
+    notified = False
+    aborted = False
+
+    def _notify_once() -> None:
+        nonlocal notified
+        if not notified:
+            notified = True
+            if on_launch is not None:
+                on_launch()
+
+    async def _silent_reap(proc: Any) -> None:
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=cleanup_timeout_seconds)
+        except (OSError, TimeoutError, asyncio.CancelledError):
+            pass
+
+    def _reap_late_spawn(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+        if exc is not None:
+            return
+        proc = task.result()
+        if getattr(proc, "returncode", None) is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(_silent_reap(proc))
+            except RuntimeError:
+                pass
+
+    async def spawn() -> Any:
+        nonlocal spawn_entered
+        spawn_entered = True
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
@@ -611,32 +653,63 @@ async def _run_sanitized_subprocess_exec(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        if on_launch is not None:
-            on_launch()
+        _notify_once()
+        if aborted:
+            if getattr(proc, "returncode", None) is None:
+                try:
+                    proc.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=cleanup_timeout_seconds)
+            except (OSError, TimeoutError):
+                pass
         return proc
 
-    async def cleanup():
+    async def _reap_process(proc: Any, deadline: float) -> None:
         try:
-            proc = await launch
-        except OSError:
-            return
-        try:
-            if proc.returncode is None:
+            if getattr(proc, "returncode", None) is None:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-            await asyncio.wait_for(proc.communicate(), timeout=5)
-        except (OSError, TimeoutError) as exc:
+            remaining = max(0.05, deadline - time.monotonic())
+            await asyncio.wait_for(proc.communicate(), timeout=remaining)
+        except (OSError, TimeoutError, asyncio.CancelledError) as exc:
             raise LLMReviewError("cleanup_unconfirmed") from exc
 
+    async def cleanup() -> None:
+        nonlocal aborted
+        deadline = time.monotonic() + cleanup_timeout_seconds
+        try:
+            proc = await asyncio.wait_for(
+                asyncio.shield(launch),
+                timeout=max(0.01, deadline - time.monotonic()),
+            )
+        except TimeoutError as exc:
+            aborted = True
+            launch.add_done_callback(_reap_late_spawn)
+            raise LLMReviewError("cleanup_unconfirmed") from exc
+        except OSError:
+            return
+        except asyncio.CancelledError as exc:
+            if not spawn_entered:
+                launch.cancel()
+                return
+            aborted = True
+            launch.add_done_callback(_reap_late_spawn)
+            raise LLMReviewError("cleanup_unconfirmed") from exc
+        await _reap_process(proc, deadline)
+
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    total_deadline = time.monotonic() + timeout_seconds
     launch = asyncio.create_task(spawn())
     try:
-        proc = await asyncio.shield(launch)
+        proc = await asyncio.wait_for(asyncio.shield(launch), timeout=timeout_seconds)
+        remaining = max(0.001, total_deadline - time.monotonic())
         stdout_b, stderr_b = await asyncio.wait_for(
             proc.communicate(input=stdin_bytes),
-            timeout=timeout_seconds,
+            timeout=remaining,
         )
     except (TimeoutError, asyncio.CancelledError) as exc:
         await cleanup()
@@ -779,6 +852,8 @@ def _build_codex_cli_runner(
             else reviewer_config.llm_config.model
         )
         prompt = _assemble_defensive_reviewer_prompt(request)
+        if len(prompt.encode("utf-8")) > reviewer_config.llm_config.max_request_bytes:
+            raise LLMConfigurationError("rendered reviewer prompt exceeds byte budget")
         schema_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -888,6 +963,8 @@ def _build_agy_cli_runner(
             }
         )
         prompt = _assemble_defensive_reviewer_prompt(request)
+        if len(prompt.encode("utf-8")) > reviewer_config.llm_config.max_request_bytes:
+            raise LLMConfigurationError("rendered reviewer prompt exceeds byte budget")
         argv = [
             str(exe),
             "-p",
@@ -1418,6 +1495,7 @@ class IndependentSubscriptionReviewerGate:
             provider=llm_provider,
             model=binding.model_id,
             timeout_seconds=float(self.config.timeout_seconds),
+            max_content_bytes=min(262144, max(131072, self.config.max_prompt_bytes - 32768)),
             max_request_bytes=self.config.max_prompt_bytes,
             schema_retries=(
                 0 if bootstrap is not None or self.config.max_provider_invocations == 1 else 1
@@ -1442,7 +1520,12 @@ class IndependentSubscriptionReviewerGate:
         audit_root = audit_base / reviewer_session_id
         if bootstrap is not None or checked_ctx.required_review_evidence:
             try:
-                build_request(checked_ctx, llm_cfg)
+                req = build_request(checked_ctx, llm_cfg)
+                if (
+                    len(_assemble_defensive_reviewer_prompt(req).encode("utf-8"))
+                    > llm_cfg.max_request_bytes
+                ):
+                    raise LLMConfigurationError("rendered reviewer prompt exceeds byte budget")
             except (ValueError, ReviewContextError, LLMConfigurationError):
                 return self._fail_closed(
                     context=checked_ctx,
@@ -1596,6 +1679,13 @@ class IndependentSubscriptionReviewerGate:
             if error_code_str == "cleanup_unconfirmed":
                 mapped_code: ReviewerRejectionCode = "REVIEWER_CLEANUP_UNCONFIRMED"
                 mapped_outcome: ReviewerGateOutcome = "BLOCKED"
+                if semantic_review.metadata.get("pre_launch_failure"):
+                    updated_meta = dict(semantic_review.metadata)
+                    updated_meta["pre_launch_failure"] = False
+                    updated_meta["spawn_ambiguous"] = True
+                    semantic_review = semantic_review.model_copy(update={"metadata": updated_meta})
+                    if self._invocation_counts.get("pre_launch_failures", 0) > 0:
+                        self._invocation_counts["pre_launch_failures"] -= 1
             elif error_code_str in ("timeout", "REVIEWER_TIMEOUT"):
                 mapped_code = "REVIEWER_TIMEOUT"
                 mapped_outcome = "WAITING_PROVIDER"

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import hmac
+import io
 import json
+import os
+import re
+import tokenize
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -286,8 +291,21 @@ def claim_bootstrap_review(context: BootstrapReviewContext) -> None:
     assert trust is not None
     path = trust.config.invocation_claim_path
     check_ancestors(path)
-    with path.open("xb") as stream:
-        stream.write(_canonical(approval))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    fd_closed = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            fd_closed = True
+            stream.write(_canonical(approval))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError:
+        if not fd_closed:
+            os.close(fd)
+        raise
 
 
 def retained_bootstrap_gate(context: BootstrapReviewContext) -> tuple[bytes, Path, bytes]:
@@ -542,6 +560,107 @@ def check_bootstrap_observations(
         _verify_criterion_evidence(context, evidence)
 
 
+_RESERVED_EXTRA_IDS = frozenset(
+    {
+        "task",
+        "agent_result",
+        "bootstrap_evidence",
+        "verification_receipt",
+        "git_status",
+        "git_diff",
+        "git_summary",
+        "test_log",
+        "commands",
+        "artifact_index",
+        "raw_output",
+        "terminal_log",
+        "native_docker",
+    }
+)
+_RESERVED_EXTRA_PREFIXES = ("release-contribution-", "criterion-")
+_EXTRA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ALLOWED_EXTRA_SUFFIXES = frozenset({".json", ".md", ".txt", ".log", ".yaml", ".yml", ".sha256"})
+_FORBIDDEN_EXTRA_FILENAMES = frozenset(
+    {
+        ".aipc_controller_keyring.json",
+        "signed-engine-review.json",
+        "engine-review-trust.json",
+        "engine-review-call-intent.json",
+    }
+)
+_FORBIDDEN_EXTRA_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
+
+
+def _scan_retained_bootstrap_bytes(name: str, raw: bytes) -> None:
+    """Reject credential-bearing retained evidence without altering accepted bytes."""
+    from aipc.hardening.errors import SecretExposureError
+    from aipc.hardening.secrets import scan_for_secrets
+    from aipc.review.llm.security import redact
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="ignore")
+    if redact(text) != text:
+        raise SecretExposureError(f"credential detected in retained bootstrap artifact '{name}'")
+    findings = scan_for_secrets(text)
+    if not findings:
+        return
+    if not name.endswith(".py"):
+        raise SecretExposureError(f"credential detected in retained bootstrap artifact '{name}'")
+    try:
+        tree = ast.parse(text, filename=name)
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (SyntaxError, tokenize.TokenError) as exc:
+        raise SecretExposureError(
+            f"credential detected in retained bootstrap artifact '{name}'"
+        ) from exc
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT and scan_for_secrets(tok.string):
+            raise SecretExposureError(
+                f"credential detected in retained bootstrap artifact '{name}'"
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant):
+            literal_text = (
+                node.value
+                if isinstance(node.value, str)
+                else node.value.decode("utf-8", errors="ignore")
+                if isinstance(node.value, bytes)
+                else None
+            )
+            if literal_text is not None and scan_for_secrets(literal_text):
+                raise SecretExposureError(
+                    f"credential detected in retained bootstrap artifact '{name}'"
+                )
+    allowed_assign_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and node.targets
+            and all(
+                isinstance(target, ast.Name) and target.id == "token" for target in node.targets
+            )
+            and not (
+                isinstance(node.value, ast.Constant) and isinstance(node.value.value, (str, bytes))
+            )
+        ):
+            allowed_assign_lines.add(node.lineno)
+    for lineno, line in enumerate(text.splitlines(), 1):
+        line_findings = scan_for_secrets(line)
+        if not line_findings:
+            continue
+        if (
+            len(line_findings) != 1
+            or line_findings[0] != "detected unredacted sensitive credential key-value pair"
+            or lineno not in allowed_assign_lines
+            or not re.match(r"^\s*token\s*=\s*", line)
+        ):
+            raise SecretExposureError(
+                f"credential detected in retained bootstrap artifact '{name}'"
+            )
+
+
 def build_bootstrap_evidence(
     *,
     context: BootstrapReviewPreparation,
@@ -551,6 +670,7 @@ def build_bootstrap_evidence(
     criterion_manifest: TrustedHarnessManifest | None = None,
     criterion_execution_logs: Mapping[str, bytes] | None = None,
     contribution_evidence: tuple[Path, ...] = (),
+    extra_evidence: Mapping[str, Path] | None = None,
 ) -> BootstrapReviewContext:
     """Prepare transferable evidence exclusively. Authority is established after packaging."""
     target = authorized_root(Path(context.evidence_root), must_exist=False)
@@ -566,6 +686,8 @@ def build_bootstrap_evidence(
     files: dict[str, bytes] = {}
 
     def record(kind: str, name: str, raw: bytes) -> None:
+        if name in files or kind in {item.evidence_id for item in items}:
+            raise ValueError(f"duplicate bootstrap evidence id or path: '{kind}' / '{name}'")
         files[name] = raw
         items.append(EvidenceItem(evidence_id=kind, kind=kind, status="collected", path=name))
         artifacts.append(
@@ -644,6 +766,38 @@ def build_bootstrap_evidence(
             record(
                 f"criterion-execution-{log_digest}", f"criterion-execution-{index:03d}.log", raw_log
             )
+    extra_items = sorted((extra_evidence or {}).items())
+    for index, (eid, raw_path) in enumerate(extra_items, 1):
+        if (
+            not isinstance(eid, str)
+            or not _EXTRA_ID_RE.fullmatch(eid)
+            or eid in _RESERVED_EXTRA_IDS
+            or eid.startswith(_RESERVED_EXTRA_PREFIXES)
+        ):
+            raise ValueError(f"invalid or reserved extra bootstrap evidence id: '{eid}'")
+        src_path = Path(raw_path)
+        if not src_path.is_absolute() or ".." in src_path.parts:
+            raise ValueError("extra bootstrap evidence paths must be absolute and traversal-free")
+        suffix = src_path.suffix.lower()
+        if (
+            src_path.name.casefold() in _FORBIDDEN_EXTRA_FILENAMES
+            or suffix in _FORBIDDEN_EXTRA_SUFFIXES
+            or suffix not in _ALLOWED_EXTRA_SUFFIXES
+        ):
+            raise ValueError(f"disallowed extra bootstrap evidence file '{src_path.name}'")
+        raw_extra = _read(src_path, limit)
+        resolved_src = src_path.resolve()
+        if (
+            resolved_src == target
+            or resolved_src.is_relative_to(target)
+            or resolved_src == workspace
+            or resolved_src.is_relative_to(workspace)
+        ):
+            raise ValueError(
+                "extra bootstrap evidence must be outside Candidate and evidence roots"
+            )
+        dest_name = f"extra-{index:03d}-{eid}{suffix}"
+        record(eid, dest_name, raw_extra)
     record(
         "artifact_index",
         "artifacts.json",
@@ -674,10 +828,18 @@ def build_bootstrap_evidence(
         items=tuple(items),
         artifacts=tuple(artifacts),
     )
-    prepared = BootstrapReviewContext(**context.model_dump(), evidence=bundle)
+    merged_required = tuple(
+        dict.fromkeys((*context.required_review_evidence, *(eid for eid, _ in extra_items)))
+    )
+    prepared_data = context.model_dump() | {"required_review_evidence": merged_required}
+    prepared = BootstrapReviewContext(**prepared_data, evidence=bundle)
     check_bootstrap_observations(prepared, {i.evidence_id: files[i.path] for i in items if i.path})
-    exclusive_directory(target)
     files["manifest.json"] = _canonical(bundle)
+    if sum(len(raw) for raw in files.values()) > context.max_total_bytes:
+        raise ValueError("bootstrap evidence bundle exceeds total byte budget")
+    for name, raw in files.items():
+        _scan_retained_bootstrap_bytes(name, raw)
+    exclusive_directory(target)
     for name, raw in files.items():
         with (target / name).open("xb") as stream:
             stream.write(raw)
