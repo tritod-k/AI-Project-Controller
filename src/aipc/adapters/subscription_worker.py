@@ -15,7 +15,9 @@ import asyncio
 import base64
 import ctypes
 import errno
+import functools
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -23,6 +25,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -82,6 +85,7 @@ from aipc.domain.models import (
     TaskRequest,
     TestSummary,
 )
+from aipc.evidence.native_verification import canonical_cleanup_state_dirs
 from aipc.hardening.env_isolation import (
     SubscriptionBoundaryError,
     assert_child_env_isolated,
@@ -1052,6 +1056,59 @@ async def invoke_antigravity_cli_worker(
     )
 
 
+def _canonical_cleanup_state_dirs_for_config(config: SubscriptionWorkerConfig) -> tuple[Path, ...]:
+    dirs: list[Path] = []
+    if config.runtime_queue_path is not None:
+        dirs.append(Path(config.runtime_queue_path).resolve().parent)
+    if config.budget_ledger_path is not None:
+        dirs.append(Path(config.budget_ledger_path).resolve().parent)
+    return canonical_cleanup_state_dirs(*dirs) if dirs else ()
+
+
+def _assert_no_unresolved_cleanup_in_dirs(dirs: Sequence[Path]) -> None:
+    for d in dict.fromkeys(Path(p).resolve() for p in dirs):
+        if (d / "unresolved_container_cleanup.json").exists():
+            raise ControllerError(
+                "CONTAINER_CLEANUP_UNRESOLVED: Commander reconciliation required before "
+                "conflicting dispatch"
+            )
+
+
+def _persist_worker_unresolved_cleanup_markers(
+    dirs: Sequence[Path],
+    *,
+    task: TaskRequest,
+    detail: str,
+) -> None:
+    match = re.search(r"container=([^\s;]+)", detail)
+    container_name = match.group(1) if match else None
+    for d in dict.fromkeys(Path(p).resolve() for p in dirs):
+        marker = d / "unresolved_container_cleanup.json"
+        if marker.exists():
+            continue
+        payload = {
+            "status": "unresolved_cleanup",
+            "error_code": "CONTAINER_CLEANUP_UNRESOLVED",
+            "project_id": task.project_id,
+            "phase_id": task.phase_id,
+            "task_id": task.task_id,
+            "attempt": task.attempt,
+            "container_name": container_name,
+            "detail": detail,
+            "requires_commander_reconciliation": True,
+        }
+        assert_no_secrets(payload)
+        d.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=d, delete=False, newline="\n"
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        tmp_path.replace(marker)
+
+
 class AntigravitySubscriptionWorkerAutomation:
     """Automates bounded worker execution in isolated candidate worktrees."""
 
@@ -1723,6 +1780,9 @@ class AntigravitySubscriptionWorkerAutomation:
             raise AgentError(
                 "TaskRequest.workspace must match SubscriptionWorkerConfig.candidate_worktree."
             )
+        _assert_no_unresolved_cleanup_in_dirs(
+            _canonical_cleanup_state_dirs_for_config(self._config)
+        )
 
         raw_ms = task.metadata.get("milestone_id") if isinstance(task.metadata, Mapping) else None
         task_milestone_id = raw_ms.strip() if isinstance(raw_ms, str) and raw_ms.strip() else None
@@ -1834,7 +1894,10 @@ class AntigravitySubscriptionWorkerAutomation:
                     )
                 if terminal is not None:
                     return terminal
-                from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
+                from aipc.controller.task_queue import (
+                    PersistentTaskQueue,
+                    QueuedTaskStatus,
+                )
 
                 if self._config.runtime_queue_path is None:
                     raise MilestoneAuthorizationError("Runtime requires a reserved Queue dispatch")
@@ -2692,17 +2755,31 @@ class AntigravitySubscriptionWorkerAutomation:
                 prev_pass_snap = cur_pass_snap
 
                 cisl_cmds = self._config.cisl_verifier_commands or self._config.validation_commands
-                cisl_receipt = self._cisl_verifier(
-                    worktree,
-                    cisl_cmds,
-                    container_image=self._config.cisl_container_image,
-                    container_runtime=self._config.cisl_container_runtime,
-                    in_scope_paths=self._config.in_scope_paths,
-                    out_of_scope_paths=self._config.out_of_scope_paths,
-                    forbidden_paths=self._config.forbidden_paths,
-                    changed_paths=[fc.path for fc in files_changed],
-                    pre_config_digests=pre_config_digests,
+                cisl_kwargs: dict[str, Any] = {
+                    "container_image": self._config.cisl_container_image,
+                    "container_runtime": self._config.cisl_container_runtime,
+                    "in_scope_paths": self._config.in_scope_paths,
+                    "out_of_scope_paths": self._config.out_of_scope_paths,
+                    "forbidden_paths": self._config.forbidden_paths,
+                    "changed_paths": [fc.path for fc in files_changed],
+                    "pre_config_digests": pre_config_digests,
+                }
+                cleanup_dirs = _canonical_cleanup_state_dirs_for_config(self._config)
+                has_bound_state = (
+                    isinstance(self._cisl_verifier, functools.partial)
+                    and (self._cisl_verifier.keywords or {}).get("state_root") is not None
                 )
+                if cleanup_dirs and not has_bound_state:
+                    try:
+                        sig = inspect.signature(self._cisl_verifier)
+                        accepts_state = "state_root" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_state = False
+                    if accepts_state:
+                        cisl_kwargs["state_root"] = cleanup_dirs[0]
+                cisl_receipt = self._cisl_verifier(worktree, cisl_cmds, **cisl_kwargs)
                 inner_verifier_receipts.append(cisl_receipt.model_dump(mode="json"))
 
                 if cisl_receipt.error_code == "CONFIG_GUARD_VIOLATION":
@@ -2754,8 +2831,18 @@ class AntigravitySubscriptionWorkerAutomation:
                         forensic_violation_evidence_path=forensic_path,
                     )
 
-                if cisl_receipt.error_code == CONTAINER_VERIFIER_UNAVAILABLE:
-                    err_msg = f"{CONTAINER_VERIFIER_UNAVAILABLE}: {cisl_receipt.log_text}".strip()
+                if cisl_receipt.error_code in (
+                    CONTAINER_VERIFIER_UNAVAILABLE,
+                    "CONTAINER_CLEANUP_UNRESOLVED",
+                ):
+                    halt_code = cisl_receipt.error_code
+                    err_msg = f"{halt_code}: {cisl_receipt.log_text}".strip()
+                    if halt_code == "CONTAINER_CLEANUP_UNRESOLVED":
+                        _persist_worker_unresolved_cleanup_markers(
+                            _canonical_cleanup_state_dirs_for_config(self._config),
+                            task=task,
+                            detail=cisl_receipt.log_text or err_msg,
+                        )
                     return self._build_outcome(
                         task=task,
                         provider_label=provider_label,
@@ -2776,11 +2863,11 @@ class AntigravitySubscriptionWorkerAutomation:
                         noop_detected=False,
                         forbidden_paths=[],
                         errors=[err_msg],
-                        error_code=CONTAINER_VERIFIER_UNAVAILABLE,
+                        error_code=halt_code,
                         inner_passes_attempted=inner_passes_attempted,
                         worker_invocations_count=worker_invocations_count,
                         inner_verifier_receipts=tuple(inner_verifier_receipts),
-                        inner_halt_reason=CONTAINER_VERIFIER_UNAVAILABLE,
+                        inner_halt_reason=halt_code,
                         inner_reservation_ids=tuple(inner_reservation_ids),
                     )
 
@@ -3176,7 +3263,7 @@ def _run_native_recovery_operation(
         load_and_verify_milestone_authorization,
     )
     from aipc.controller.repair_budget import DurableRepairBudgetLedger
-    from aipc.controller.task_queue import PersistentTaskQueue
+    from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
     from aipc.project.workspace_git_checkpoint import acquire_controller_lock
     from aipc.review.context import digest
 
@@ -3245,13 +3332,10 @@ def _run_native_recovery_operation(
         task = next(t for t in queue.load().tasks if t.contract.task_id == task_request.task_id)
         checkout = Path(config.candidate_worktree).resolve()
         env = build_sanitized_child_env()
-        head = _run_git(checkout, ["rev-parse", "HEAD"], env)
-        dirty = _run_git(checkout, ["status", "--porcelain"], env)
         if (
             task_request.project_id != verified.project_id
             or task_request.metadata.get("milestone_id") != verified.milestone_id
             or task_request.phase_id != task.contract.phase_id
-            or task_request.attempt != task.current_attempt + 1
             or Path(task_request.workspace).resolve() != checkout
             or set(config.in_scope_paths) != set(task.contract.in_scope)
             or config.milestone_trust_context != authority
@@ -3260,19 +3344,60 @@ def _run_native_recovery_operation(
             or Path(config.budget_ledger_path).resolve() != paths["ledger_path"]
             or config.max_inner_correction_passes != 1
             or not config.enable_cisl_inner_loop
-            or head.returncode != 0
-            or dirty.returncode != 0
-            or dirty.stdout.strip()
-            or head.stdout.strip() != verified.record.approved_scope.baseline_commit_sha
         ):
             raise ControllerError("Recovery Worker job differs from admitted contract/authority")
-        dispatch_report = qualification_report or qualify_antigravity_subscription_runtime()
-        if (
-            select_preferred_worker_model(dispatch_report, preferred_model=config.model_requested)
-            != config.model_requested
-        ):
-            raise ControllerError("Authorized recovery Worker model unavailable")
     with acquire_controller_lock(Path(plan["controller_lock_path"])):
+        extra_cleanup = (
+            _canonical_cleanup_state_dirs_for_config(config)
+            if job["operation"] == "dispatch_recovery"
+            else ()
+        )
+        cleanup_check_dirs = list(
+            canonical_cleanup_state_dirs(
+                paths["queue_path"].parent, paths["ledger_path"].parent, *extra_cleanup
+            )
+        )
+
+        def _settle_cleanup_blocked(tid: str | None) -> bool:
+            if not tid or not any(
+                (Path(d).resolve() / "unresolved_container_cleanup.json").exists()
+                for d in cleanup_check_dirs
+            ):
+                return False
+            cur_task = next((t for t in queue.load().tasks if t.contract.task_id == tid), None)
+            if cur_task is not None and cur_task.status == QueuedTaskStatus.RUNNING:
+                last_att = cur_task.attempts[-1] if cur_task.attempts else None
+                att_num = last_att.attempt if last_att is not None else cur_task.current_attempt
+                att_tag = f"{att_num:02d}"
+                cand_sha = (
+                    last_att.candidate_sha if last_att is not None else None
+                ) or verified.record.approved_scope.baseline_commit_sha
+                ev_root = (
+                    str(Path(config.evidence_output_dir).resolve())
+                    if job["operation"] == "dispatch_recovery"
+                    else str(paths["queue_path"].parent)
+                )
+                queue.record_attempt_outcome(
+                    tid,
+                    candidate_sha=cand_sha,
+                    checkpoint_id=f"phase-{cur_task.contract.phase_id}-att-{att_tag}",
+                    evidence_root=ev_root,
+                    review_id=f"rev-skip-{tid}-att-{att_tag}",
+                    review_verdict="BLOCKED",
+                    gate_verdict="BLOCKED",
+                    failure_reason="CONTAINER_CLEANUP_UNRESOLVED",
+                )
+                return True
+            return False
+
+        if job["operation"] in ("admit_recovery", "dispatch_recovery"):
+            rec_tid = (plan.get("recovery_admission") or {}).get("task_id") or (
+                verified.record.approved_scope.task_ids[0]
+                if len(verified.record.approved_scope.task_ids) == 1
+                else None
+            )
+            _settle_cleanup_blocked(rec_tid)
+            _assert_no_unresolved_cleanup_in_dirs(cleanup_check_dirs)
         if job["operation"] == "finalize_failure":
             result = queue.finalize_worker_failure(
                 ledger=ledger,
@@ -3294,8 +3419,12 @@ def _run_native_recovery_operation(
             task = next(t for t in queue.load().tasks if t.contract.task_id == admission["task_id"])
             if task.recovery_authority_sha256 != verified.record_sha256:
                 raise ControllerError("Recovery dispatch has not been admitted")
-            # Qualification can wait on another controller. Re-observe checkout facts
-            # under the owning lock before reserving any recovery capacity.
+            if task_request.attempt != task.current_attempt + 1:
+                raise ControllerError(
+                    "Recovery Worker job differs from admitted contract/authority"
+                )
+            # Re-observe checkout and runtime availability under the owning lock
+            # only after cleanup settlement and unresolved marker verification.
             head = _run_git(checkout, ["rev-parse", "HEAD"], env)
             dirty = _run_git(checkout, ["status", "--porcelain"], env)
             if (
@@ -3305,6 +3434,14 @@ def _run_native_recovery_operation(
                 or head.stdout.strip() != verified.record.approved_scope.baseline_commit_sha
             ):
                 raise ControllerError("Recovery checkout changed before native admission")
+            dispatch_report = qualification_report or qualify_antigravity_subscription_runtime()
+            if (
+                select_preferred_worker_model(
+                    dispatch_report, preferred_model=config.model_requested
+                )
+                != config.model_requested
+            ):
+                raise ControllerError("Authorized recovery Worker model unavailable")
             queue.reserve_and_begin_dispatch(
                 task.contract.task_id,
                 ledger=ledger,
@@ -3321,18 +3458,22 @@ def _run_native_recovery_operation(
             native_job = {k: v for k, v in job.items() if k not in ("operation", "queue_path")}
             native_job["preferred_model"] = config.model_requested
             try:
-                return run_cli_worker_job(
+                rc = run_cli_worker_job(
                     Path("."),
                     qualification_report=dispatch_report,
                     worker_invoker=worker_invoker,
                     _job_data=native_job,
                 )
+                if rc != 0:
+                    _settle_cleanup_blocked(task.contract.task_id)
+                return rc
             except Exception:
                 # A startup denial has no terminal Worker receipt. Preserve all
                 # charges through the existing native crash boundary.
                 from aipc.controller.task_queue import reconcile_queue_and_budget_consistency
 
-                reconcile_queue_and_budget_consistency(queue, ledger)
+                if not _settle_cleanup_blocked(task.contract.task_id):
+                    reconcile_queue_and_budget_consistency(queue, ledger)
                 raise
     if result is not None:
         print(
@@ -3396,6 +3537,10 @@ def run_cli_worker_job(
         worker_invoker=worker_invoker or invoke_antigravity_cli_worker,
     )
     q = PersistentTaskQueue(Path(job["queue_path"])) if job.get("queue_path") else None
+    cli_cleanup_dirs = list(_canonical_cleanup_state_dirs_for_config(w_cfg))
+    if q is not None:
+        cli_cleanup_dirs.append(q.path.resolve().parent)
+    _assert_no_unresolved_cleanup_in_dirs(cli_cleanup_dirs)
     tid = task_req.task_id
     expected_project_id = task_req.project_id
     expected_phase_id = task_req.phase_id
@@ -3545,12 +3690,36 @@ def run_cli_worker_job(
                         f"Worker modified out-of-scope path '{changed}' for task '{tid}'"
                     )
         if out.agent_result.status != AgentStatus.COMPLETED:
-            if q is not None:
-                q.mark_interrupted(
-                    tid,
-                    reason="Worker execution failed",
-                    quota_exhausted=False,
+            is_cleanup_unresolved = (
+                out.receipt.error_code == "CONTAINER_CLEANUP_UNRESOLVED"
+                or out.receipt.inner_halt_reason == "CONTAINER_CLEANUP_UNRESOLVED"
+            )
+            if is_cleanup_unresolved:
+                _persist_worker_unresolved_cleanup_markers(
+                    cli_cleanup_dirs,
+                    task=task_req,
+                    detail=out.agent_result.summary
+                    or out.receipt.inner_halt_reason
+                    or "CONTAINER_CLEANUP_UNRESOLVED",
                 )
+            if q is not None:
+                if is_cleanup_unresolved:
+                    q.record_attempt_outcome(
+                        tid,
+                        candidate_sha=out.receipt.candidate_commit_sha,
+                        checkpoint_id=f"phase-{task_req.phase_id}-att-{expected_attempt:02d}",
+                        evidence_root=str(Path(w_cfg.evidence_output_dir).resolve()),
+                        review_id=f"rev-skip-{tid}-att-{expected_attempt:02d}",
+                        review_verdict="BLOCKED",
+                        gate_verdict="BLOCKED",
+                        failure_reason="CONTAINER_CLEANUP_UNRESOLVED",
+                    )
+                else:
+                    q.mark_interrupted(
+                        tid,
+                        reason="Worker execution failed",
+                        quota_exhausted=False,
+                    )
             print(json.dumps(out.receipt.model_dump(mode="json")))
             return 1
 

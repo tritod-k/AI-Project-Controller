@@ -1,3 +1,18 @@
+# AIPC v1.4.1 — PTM-3 Deterministic Personal Release Stabilization
+
+Status: DEVELOPMENT / PTM-3 IMPLEMENTATION IN PROGRESS (NOT YET FROZEN OR ACCEPTED)
+Phase Gate: PTM3_DETERMINISTIC_QUALIFICATION_PENDING
+Branch: codex/aipc-v1.4.1-external-admission
+Stable baseline (rollback point): 22b827cf18290266a1615fd6e7cbc4467ec68e60
+Predecessor Candidate (Review #11 REVISE): 54b76ff4c62a088c40af99357e9326d04fbb3ad5
+Date: 2026-12-07 (Bangkok)
+
+- Ratified [PTM-3 Addendum](docs/AIPC_V1_4_1_PERSONAL_TRUSTED_MODE_ADDENDUM_PTM3.md) ending mandatory whole-engine AI PASS loops for Engine release while retaining mandatory independent Runtime Task Review, native `PhaseGate`, and all preserved Review #1–#11 audit history (`11/11` bootstrap claims consumed, `0` remaining).
+- Implemented `PTM2-11-01` canonical Git child-environment isolation (`native_verification.py`, `plan_runner.py`), `PTM2-11-02` verified Docker timeout cleanup + fail-closed `CONTAINER_CLEANUP_UNRESOLVED` enforcement (`trusted_acceptance_harness.py`, `antigravity_transport.py`, `subscription_worker.py`, `plan_runner.py`), and explicit versioned PTM-3 deterministic release qualification + authenticated Commander acceptance (`models.py`, `bootstrap.py`, `trusted_acceptance_harness.py`).
+- Final frozen exact-SHA full regression, Docker 3.12/3.13, GitHub CI, active-root FINAL-04, isolated restore, and native PTM-3 qualification will be populated programmatically from retained JSON receipts upon Candidate freeze.
+
+---
+
 # AIPC v1.4.1 — External Project Admission Compatibility
 
 Status: DEVELOPMENT / NOT QUALIFIED / NOT ACCEPTED

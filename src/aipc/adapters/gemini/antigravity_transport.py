@@ -1,6 +1,7 @@
 """Official Google Antigravity CLI (agy) headless transport with workspace isolation."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -491,6 +492,134 @@ def _path_matches_pattern(rel_path: str, pattern: str) -> bool:
     return norm_path == norm_pat or norm_path.startswith(norm_pat + "/")
 
 
+def _cleanup_and_verify_cisl_container(
+    runtime_bin: str,
+    container_name: str,
+    sanitized_env: dict[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[bool, str]:
+    """Attempt bounded container removal and verify absence via runtime inspect."""
+    rm_detail = ""
+    try:
+        rm_res = runner(
+            [runtime_bin, "rm", "-f", container_name],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            env=sanitized_env,
+        )
+        if rm_res.returncode != 0:
+            rm_detail = (rm_res.stderr or rm_res.stdout or f"rm rc={rm_res.returncode}").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        rm_detail = f"rm error: {exc}"
+
+    try:
+        inspect_res = runner(
+            [runtime_bin, "inspect", "--format", "{{.State.Status}}", container_name],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            env=sanitized_env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = f"inspect error: {exc}"
+        if rm_detail:
+            detail = f"{rm_detail}; {detail}"
+        return False, detail
+
+    if inspect_res.returncode == 0:
+        state_val = (inspect_res.stdout or "").strip() or "unknown"
+        detail = f"container still exists (state={state_val})"
+        if rm_detail:
+            detail = f"{rm_detail}; {detail}"
+        return False, detail
+
+    inspect_msg = ((inspect_res.stderr or "") + "\n" + (inspect_res.stdout or "")).strip()
+    lowered = inspect_msg.casefold()
+    if "no such object" in lowered or "no such container" in lowered:
+        return True, f"confirmed_removed:{container_name}"
+
+    detail = f"inspect rc={inspect_res.returncode}: {inspect_msg or 'unconfirmed'}"
+    if rm_detail:
+        detail = f"{rm_detail}; {detail}"
+    return False, detail
+
+
+def _unresolved_cleanup_marker_path(state_root: Path) -> Path:
+    return state_root / "unresolved_container_cleanup.json"
+
+
+def _persist_unresolved_cleanup_marker(
+    state_root: Path,
+    *,
+    container_name: str,
+    turn_id: str | None,
+    container_runtime: str,
+    container_image: str,
+    detail: str,
+    status: str = "unresolved_cleanup",
+) -> Path:
+    marker_path = _unresolved_cleanup_marker_path(state_root)
+    payload = {
+        "status": status,
+        "error_code": "CONTAINER_CLEANUP_UNRESOLVED",
+        "container_name": container_name,
+        "turn_id": turn_id,
+        "container_runtime": container_runtime,
+        "container_image": container_image,
+        "detail": detail,
+        "requires_commander_reconciliation": True,
+    }
+    assert_no_secrets(payload)
+    state_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=state_root, delete=False, newline="\n"
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    tmp_path.replace(marker_path)
+    return marker_path
+
+
+def _cleanup_or_mark_cisl_failure(
+    *,
+    state_root: Path | None,
+    runtime_bin: str,
+    container_name: str,
+    sanitized_env: dict[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    turn_id: str,
+    container_runtime: str,
+    container_image: str,
+    detail_prefix: str = "",
+) -> tuple[bool, str]:
+    cleanup_ok, cleanup_detail = _cleanup_and_verify_cisl_container(
+        runtime_bin,
+        container_name,
+        sanitized_env,
+        runner,
+    )
+    if state_root is not None:
+        if cleanup_ok:
+            _unresolved_cleanup_marker_path(state_root).unlink(missing_ok=True)
+        else:
+            full_detail = f"{detail_prefix}; {cleanup_detail}" if detail_prefix else cleanup_detail
+            _persist_unresolved_cleanup_marker(
+                state_root,
+                container_name=container_name,
+                turn_id=turn_id,
+                container_runtime=container_runtime,
+                container_image=container_image,
+                detail=full_detail,
+                status="unresolved_cleanup",
+            )
+    return cleanup_ok, cleanup_detail
+
+
 def _cisl_fail_receipt(
     *,
     error_code: str,
@@ -552,6 +681,16 @@ def run_cisl_container_snapshot_verifier(
 ) -> ContainerSnapshotVerificationReceipt:
     """Execute the 5-step CISL01 immutable snapshot & tmpfs Linux Docker verification flow."""
     ws_real = workspace.resolve()
+    if state_root is not None and _unresolved_cleanup_marker_path(state_root).exists():
+        return _cisl_fail_receipt(
+            error_code="CONTAINER_CLEANUP_UNRESOLVED",
+            container_image=container_image,
+            container_runtime=container_runtime,
+            log_text=(
+                "CONTAINER_CLEANUP_UNRESOLVED: existing unresolved container cleanup marker "
+                "requires Commander reconciliation before further CISL execution"
+            ),
+        )
     # Step 1 & 2: Host Controller Pre-Checks
     try:
         _check_no_env_files(ws_real, approved_template_sha256=approved_template_sha256)
@@ -848,53 +987,128 @@ def run_cisl_container_snapshot_verifier(
                 log_text=f"BLOCKED: {exc}",
             )
 
+        def _fail_cisl(
+            code: str, msg: str, post_h: dict[str, str] | None = None
+        ) -> ContainerSnapshotVerificationReceipt:
+            p_hashes = pre_snapshot_hashes if post_h is None else post_h
+            return _cisl_fail_receipt(
+                error_code=code,
+                container_image=container_image,
+                container_runtime=container_runtime,
+                pre_snapshot_hashes=pre_snapshot_hashes,
+                post_snapshot_hashes=p_hashes,
+                snapshot_immutable=p_hashes == pre_snapshot_hashes,
+                host_git_diff_check_passed=host_git_diff_check_passed,
+                host_git_diff_output=host_git_diff_output,
+                commands_executed=commands_executed,
+                log_text=msg,
+            )
+
+        def _cleanup_fail(prefix: str = "") -> tuple[bool, str]:
+            return _cleanup_or_mark_cisl_failure(
+                state_root=state_root,
+                runtime_bin=runtime_bin,
+                container_name=container_name,
+                sanitized_env=sanitized_env,
+                runner=runner,
+                turn_id=safe_turn_id,
+                container_runtime=container_runtime,
+                container_image=container_image,
+                detail_prefix=prefix,
+            )
+
         try:
-            res = runner(
-                container_cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout_seconds,
-                env=sanitized_env,
-            )
-        except subprocess.TimeoutExpired:
-            try:
-                runner(
-                    [runtime_bin, "rm", "-f", container_name],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=10,
-                    env=sanitized_env,
-                )
-            except Exception:
-                pass
-            post_hashes = _hash_workspace_files(ws_real)
-            return _cisl_fail_receipt(
-                error_code="CONTAINER_TIMEOUT",
-                container_image=container_image,
-                container_runtime=container_runtime,
-                pre_snapshot_hashes=pre_snapshot_hashes,
-                post_snapshot_hashes=post_hashes,
-                snapshot_immutable=post_hashes == pre_snapshot_hashes,
-                host_git_diff_check_passed=host_git_diff_check_passed,
-                host_git_diff_output=host_git_diff_output,
-                commands_executed=commands_executed,
-                log_text="TIMEOUT: Container verification timed out",
-            )
+            with contextlib.ExitStack() as lock_stack:
+                if state_root is not None:
+                    from aipc.project.workspace_git_checkpoint import (
+                        WorkspaceGitQuiescenceError,
+                        acquire_controller_lock,
+                    )
+
+                    try:
+                        lock_stack.enter_context(
+                            acquire_controller_lock(
+                                state_root / "unresolved_container_cleanup.lock"
+                            )
+                        )
+                    except WorkspaceGitQuiescenceError as exc:
+                        return _fail_cisl(
+                            "CONTAINER_CLEANUP_UNRESOLVED", f"CONTAINER_CLEANUP_UNRESOLVED: {exc}"
+                        )
+                    if _unresolved_cleanup_marker_path(state_root).exists():
+                        return _fail_cisl(
+                            "CONTAINER_CLEANUP_UNRESOLVED",
+                            "CONTAINER_CLEANUP_UNRESOLVED: existing unresolved container cleanup "
+                            "marker requires Commander reconciliation",
+                        )
+                    _persist_unresolved_cleanup_marker(
+                        state_root,
+                        container_name=container_name,
+                        turn_id=safe_turn_id,
+                        container_runtime=container_runtime,
+                        container_image=container_image,
+                        detail=f"CISL container launch in progress: {container_name}",
+                        status="in_flight",
+                    )
+                try:
+                    res = runner(
+                        container_cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=timeout_seconds,
+                        env=sanitized_env,
+                    )
+                except subprocess.TimeoutExpired:
+                    cleanup_ok, cleanup_detail = _cleanup_fail()
+                    post_hashes = _hash_workspace_files(ws_real)
+                    if cleanup_ok:
+                        return _fail_cisl(
+                            "CONTAINER_TIMEOUT",
+                            "TIMEOUT: Container verification timed out "
+                            f"(cleanup confirmed removed: {container_name})",
+                            post_hashes,
+                        )
+                    return _fail_cisl(
+                        "CONTAINER_CLEANUP_UNRESOLVED",
+                        f"CONTAINER_CLEANUP_UNRESOLVED: container={container_name}; "
+                        f"detail={cleanup_detail}; commander_reconciliation_required=true",
+                        post_hashes,
+                    )
+                except OSError as exc:
+                    cleanup_ok, cleanup_detail = _cleanup_fail(f"oserror={exc}")
+                    post_hashes = _hash_workspace_files(ws_real)
+                    if state_root is not None and not cleanup_ok:
+                        return _fail_cisl(
+                            "CONTAINER_CLEANUP_UNRESOLVED",
+                            f"CONTAINER_CLEANUP_UNRESOLVED: container={container_name}; "
+                            f"oserror={exc}; detail={cleanup_detail}",
+                            post_hashes,
+                        )
+                    return _fail_cisl(
+                        CONTAINER_VERIFIER_UNAVAILABLE,
+                        f"ERROR: Container execution failed: {exc}",
+                        post_hashes,
+                    )
+                except BaseException as exc:
+                    _cleanup_fail(f"interrupted={exc}")
+                    raise
+                if state_root is not None:
+                    if res.returncode < 0 or res.returncode in (125, 126, 127):
+                        cleanup_ok, cleanup_detail = _cleanup_fail(f"rc={res.returncode}")
+                        if not cleanup_ok:
+                            return _fail_cisl(
+                                "CONTAINER_CLEANUP_UNRESOLVED",
+                                f"CONTAINER_CLEANUP_UNRESOLVED: container={container_name}; "
+                                f"rc={res.returncode}; detail={cleanup_detail}",
+                                _hash_workspace_files(ws_real),
+                            )
+                    else:
+                        _unresolved_cleanup_marker_path(state_root).unlink(missing_ok=True)
         except OSError as exc:
-            post_hashes = _hash_workspace_files(ws_real)
-            return _cisl_fail_receipt(
-                error_code=CONTAINER_VERIFIER_UNAVAILABLE,
-                container_image=container_image,
-                container_runtime=container_runtime,
-                pre_snapshot_hashes=pre_snapshot_hashes,
-                post_snapshot_hashes=post_hashes,
-                snapshot_immutable=post_hashes == pre_snapshot_hashes,
-                host_git_diff_check_passed=host_git_diff_check_passed,
-                host_git_diff_output=host_git_diff_output,
-                commands_executed=commands_executed,
-                log_text=f"ERROR: Container execution failed: {exc}",
+            return _fail_cisl(
+                CONTAINER_VERIFIER_UNAVAILABLE,
+                f"ERROR: Container execution lock failed: {exc}",
             )
 
     copy_overhead_ms = 0.0

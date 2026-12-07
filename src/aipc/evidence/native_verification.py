@@ -24,8 +24,35 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def git_read(root: Path, *args: str, data: bytes = b"") -> bytes:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+_ALLOWED_GIT_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "COMSPEC",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PATH",
+        "PATHEXT",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TERM",
+        "TMP",
+        "TMPDIR",
+        "USERPROFILE",
+        "WINDIR",
+    }
+)
+
+
+def build_git_child_env() -> dict[str, str]:
+    """Return a minimal allowlisted Git env free of credentials and GIT_* overrides."""
+    from aipc.hardening.env_isolation import assert_child_env_isolated, build_sanitized_child_env
+
+    sanitized = build_sanitized_child_env(os.environ)
+    env = {key: value for key, value in sanitized.items() if key.upper() in _ALLOWED_GIT_ENV_KEYS}
     env.update(
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_SYSTEM=os.devnull,
@@ -34,6 +61,12 @@ def git_read(root: Path, *args: str, data: bytes = b"") -> bytes:
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_TERMINAL_PROMPT="0",
     )
+    assert_child_env_isolated(env)
+    return env
+
+
+def git_read(root: Path, *args: str, data: bytes = b"") -> bytes:
+    env = build_git_child_env()
     try:
         return subprocess.run(
             ["git", "--no-pager", "-c", "core.fsmonitor=false", "-C", str(root), *args],
@@ -186,3 +219,28 @@ def verify_native_docker(
         baseline_test_sha256=baseline_tests,
         passed_nodes=outcomes,
     )
+
+
+def canonical_cleanup_state_dirs(*candidate_dirs: Path) -> tuple[Path, ...]:
+    """Order authoritative runtime/state roots before approvals/other dirs and include phases."""
+    primary: list[Path] = []
+    other: list[Path] = []
+    phase_subdirs: list[Path] = []
+    for raw_dir in candidate_dirs:
+        d = Path(raw_dir).resolve()
+        if d.parent.name == "phases" and d.parent.parent.name == "state":
+            state_dir = d.parent.parent
+            primary.append(state_dir)
+            phase_subdirs.append(d)
+        elif d.name == "approvals" and d.parent.name == "audit":
+            primary.append((d.parent.parent / "state").resolve())
+            other.append(d)
+        elif d.name == "state":
+            primary.append(d)
+        else:
+            other.append(d)
+    for state_dir in tuple(dict.fromkeys(primary)):
+        phases_root = state_dir / "phases"
+        if phases_root.is_dir():
+            phase_subdirs.extend(sorted(p.resolve() for p in phases_root.iterdir() if p.is_dir()))
+    return tuple(dict.fromkeys([*primary, *other, *phase_subdirs]))

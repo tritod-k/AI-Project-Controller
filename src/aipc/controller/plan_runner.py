@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
@@ -76,7 +77,13 @@ from aipc.controller.task_queue import (
 from aipc.domain.models import CommandResult, TaskRequest, TestSummary
 from aipc.evidence.collector import EvidenceCollector
 from aipc.evidence.models import EvidenceContext
-from aipc.evidence.native_verification import sha256, verify_native_docker
+from aipc.evidence.native_verification import (
+    build_git_child_env,
+    canonical_cleanup_state_dirs,
+    sha256,
+    verify_native_docker,
+)
+from aipc.hardening.secrets import assert_no_secrets
 from aipc.project.project_loader import load_project
 from aipc.project.scaffolding import (
     build_project_runtime_layout,
@@ -95,17 +102,60 @@ from aipc.version.models import CheckpointMetadata, CheckpointType, checkpoint_i
 
 
 def _git_clean_run(repo: Path, *args: str) -> str:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_SYSTEM=os.devnull,
-        GIT_TERMINAL_PROMPT="0",
-    )
+    env = build_git_child_env()
     return subprocess.check_output(
         ["git", "-C", str(repo), *args],
         text=True,
         env=env,
     ).strip()
+
+
+def _assert_no_unresolved_container_cleanup(*state_dirs: Path) -> None:
+    for state_dir in canonical_cleanup_state_dirs(*state_dirs):
+        if (state_dir / "unresolved_container_cleanup.json").exists():
+            raise ControllerError(
+                "CONTAINER_CLEANUP_UNRESOLVED: Commander reconciliation required before "
+                "further execution"
+            )
+
+
+def _persist_unresolved_cleanup_markers(
+    state_dirs: tuple[Path, ...],
+    *,
+    project_id: str,
+    phase_id: str,
+    task_id: str,
+    attempt: int,
+    candidate_sha: str,
+    detail: str,
+) -> None:
+    match = re.search(r"container=([^\s;]+)", detail)
+    container_name = match.group(1) if match else None
+    for state_dir in dict.fromkeys(d.resolve() for d in state_dirs):
+        marker = state_dir / "unresolved_container_cleanup.json"
+        if marker.exists():
+            continue
+        payload = {
+            "error_code": "CONTAINER_CLEANUP_UNRESOLVED",
+            "project_id": project_id,
+            "phase_id": phase_id,
+            "task_id": task_id,
+            "attempt": attempt,
+            "candidate_sha": candidate_sha,
+            "container_name": container_name,
+            "detail": detail,
+            "requires_commander_reconciliation": True,
+        }
+        assert_no_secrets(payload)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=state_dir, delete=False, newline="\n"
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        tmp_path.replace(marker)
 
 
 def verify_external_checkout(plan: ExternalProjectPlan, expected_sha: str) -> None:
@@ -324,6 +374,7 @@ def _run_approved_plan(
         candidate_root=repo_path,
         stable_root=stable_root,
     )
+    _assert_no_unresolved_container_cleanup(layout.state_dir)
     proj_dir = layout.project_root
 
     policy_ctx = PolicyTrustContext.model_validate(spec["policy_trust_context"])
@@ -382,6 +433,7 @@ def _run_approved_plan(
                 "budget_ledger_path": phase_state / "repair_budget_ledger.json",
             }
         )
+        _assert_no_unresolved_container_cleanup(layout.state_dir, layout.queue_path.parent)
 
     loaded_policy = load_policy_trust_context(policy_ctx)
     ledger = DurableRepairBudgetLedger(layout.budget_ledger_path)
@@ -391,6 +443,9 @@ def _run_approved_plan(
         policy_trust_context=policy_ctx,
         milestone_trust_context=auth_ctx,
     )
+    _assert_no_unresolved_container_cleanup(
+        layout.state_dir, layout.queue_path.parent, layout.budget_ledger_path.parent
+    )
 
     queued_task = next(
         (t for t in queue.load().tasks if t.contract.task_id == task_id),
@@ -398,6 +453,8 @@ def _run_approved_plan(
     )
     if queued_task is None:
         raise ControllerError(f"Task '{task_id}' not found in canonical queue")
+    if external_plan is None and queued_task.status == QueuedTaskStatus.BLOCKED:
+        raise ControllerError("Blocked task cannot redispatch without authenticated reconciliation")
     policy_outer_limit = loaded_policy.policy.repair_budget.default_auto_code_repairs_per_task
     max_outer_attempts = min(queued_task.contract.max_attempts, 1 + policy_outer_limit)
     if external_plan is not None:
@@ -494,9 +551,16 @@ def _run_approved_plan(
     template = external_plan.environment_template_sha256 if external_plan is not None else None
     if template is not None and template != VERIFIED_ENV_TEMPLATE_SHA256:
         raise ControllerError("unapproved environment template digest")
-    if template is not None or docker_criteria:
+    if cisl_verifier is None:
         cisl_verifier = partial(
-            cisl_verifier or run_cisl_container_snapshot_verifier,
+            run_cisl_container_snapshot_verifier,
+            state_root=layout.queue_path.parent,
+            approved_template_sha256=template,
+            require_copy_integrity=bool(docker_criteria),
+        )
+    elif template is not None or docker_criteria:
+        cisl_verifier = partial(
+            cisl_verifier,
             approved_template_sha256=template,
             require_copy_integrity=bool(docker_criteria),
         )
@@ -598,6 +662,9 @@ def _run_approved_plan(
     last_report: dict[str, Any] = {}
 
     for attempt_num in range(1, max_outer_attempts + 1):
+        _assert_no_unresolved_container_cleanup(
+            layout.state_dir, layout.queue_path.parent, layout.budget_ledger_path.parent
+        )
         attempt_base_sha = _git_clean_run(repo_path, "rev-parse", "HEAD")
         fix_section = ""
         if required_fixes:
@@ -697,6 +764,76 @@ def _run_approved_plan(
             loaded_policy=loaded_policy,
             trust_context=policy_ctx,
         )
+
+        # Fail closed before any evidence/review/phase transition if container cleanup is unresolved
+        unresolved_cleanup_receipts = [
+            vr
+            for vr in receipt.inner_verifier_receipts
+            if isinstance(vr, dict) and vr.get("error_code") == "CONTAINER_CLEANUP_UNRESOLVED"
+        ]
+        if (
+            receipt.inner_halt_reason == "CONTAINER_CLEANUP_UNRESOLVED"
+            or unresolved_cleanup_receipts
+            or any(
+                (d / "unresolved_container_cleanup.json").exists()
+                for d in canonical_cleanup_state_dirs(
+                    layout.state_dir, layout.queue_path.parent, layout.budget_ledger_path.parent
+                )
+            )
+        ):
+            detail = (
+                str(unresolved_cleanup_receipts[-1].get("log_text") or "")
+                if unresolved_cleanup_receipts
+                else receipt.inner_halt_reason or "CONTAINER_CLEANUP_UNRESOLVED"
+            )
+            _persist_unresolved_cleanup_markers(
+                (layout.state_dir, layout.queue_path.parent),
+                project_id=project_id,
+                phase_id=phase_id,
+                task_id=task_id,
+                attempt=attempt_num,
+                candidate_sha=candidate_sha,
+                detail=detail,
+            )
+            queue.record_attempt_outcome(
+                task_id,
+                candidate_sha=candidate_sha,
+                checkpoint_id=f"phase-{phase_id}-attempt-{attempt_num:02d}",
+                evidence_root=str(worker_evidence_dir.resolve()),
+                review_id=f"rev-skip-{task_id}-att-{attempt_num:02d}",
+                review_verdict="BLOCKED",
+                gate_verdict="BLOCKED",
+                failure_reason="CONTAINER_CLEANUP_UNRESOLVED",
+            )
+            proj_status = _transition_project_terminal(state_mgr, project_def, outcome="BLOCKED")
+            status_md_path = render_current_status_md(
+                layout.project_root,
+                queue_path=layout.queue_path,
+                budget_ledger_path=layout.budget_ledger_path,
+                approvals_dir=layout.audit_dir / "approvals",
+                receipts_dir=layout.receipt_dir,
+            )
+            return {
+                "project_id": project_id,
+                "task_id": task_id,
+                "attempt": attempt_num,
+                "base_sha": initial_base_sha,
+                "candidate_sha": candidate_sha,
+                "worker_provider": receipt.provider_id,
+                "worker_model": receipt.model_used,
+                "worker_invocations": total_worker_invocations,
+                "reviewer_invocations": reviewer_accounting["transport_invocations"],
+                "reviewer_accounting": reviewer_accounting,
+                "cisl_passes": receipt.inner_passes_attempted,
+                "cisl_halt_reason": receipt.inner_halt_reason or "CONTAINER_CLEANUP_UNRESOLVED",
+                "review_verdict": "BLOCKED",
+                "gate_outcome": "BLOCKED",
+                "terminal_blocker": "CONTAINER_CLEANUP_UNRESOLVED",
+                "unresolved_cleanup": True,
+                "queue_status": queue.load().tasks[0].status.value,
+                "project_status": proj_status,
+                "status_md_path": str(status_md_path),
+            }
 
         # 5. Extract REAL verification log (NEVER synthesize pytest stdout or durations!)
         real_log_text, real_tests = _extract_real_verification_log(receipt)

@@ -302,11 +302,7 @@ When a phase gate achieves `PASS`, AIPC safely fast-forwards the primary reposit
 
 ## 7. Recovering from Failures
 
-For PTM-2, run an ordinary independent review through the approved-plan runner
-or native authenticated recovery. The standalone reviewer CLI is limited to
-signed release bootstrap jobs. Read-only recovery inspection is available
-through the command below. A cleanup result that cannot be confirmed requires
-Commander reconciliation before another conflicting dispatch.
+Under [PTM-3](AIPC_V1_4_1_PERSONAL_TRUSTED_MODE_ADDENDUM_PTM3.md), ordinary runtime independent review is entered through `--run-approved-plan` or authenticated `--run-review-recovery <path> --review-recovery-trust-sha256 <sha256>`, while Engine release qualification uses deterministic `evaluate_ptm3_deterministic_release` plus authenticated Commander acceptance (no new native Bootstrap Review #12 is authorized; standalone `subscription_reviewer_gate` CLI remains limited to preserved historical bootstrap jobs). Read-only recovery inspection is available through the command below. If Docker container ownership or cleanup cannot be confirmed (`CONTAINER_CLEANUP_UNRESOLVED`), AIPC persists `unresolved_container_cleanup.json` before launch / across canonical state roots, halts execution fail-closed across runner, Worker CLI, recovery, criterion execution, and release qualification, and requires Commander reconciliation before conflicting execution.
 
 Inspect the controller recovery engine at any time with:
 

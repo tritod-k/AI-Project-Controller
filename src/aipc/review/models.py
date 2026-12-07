@@ -14,6 +14,7 @@ from aipc.domain.models import (
     ReviewResult,
     TaskRequest,
     TestSummary,
+    Timestamp,
 )
 from aipc.evidence.models import DockerCriterion, EvidenceBundle
 from aipc.evidence.paths import relative_path
@@ -290,3 +291,176 @@ class PhaseGateDecision(CanonicalRecord):
     failed_criteria: tuple[NonBlank, ...]
     required_fixes: tuple[str, ...]
     stable_authorization: StableCheckpointAuthorization | None = None
+
+
+PTM3CheckStatus = Literal["PASS", "FAIL"]
+PTM3ReleaseState = Literal[
+    "QUALIFICATION_FAILED",
+    "READY_FOR_COMMANDER_ACCEPTANCE",
+    "RELEASE_ACCEPTED",
+]
+PTM3NextAuthorizedAction = Literal[
+    "COMMANDER_RELEASE_ACCEPTANCE",
+    "HUMAN_MANUAL_STABLE_PROMOTION",
+    "HALT_ON_BLOCKER",
+]
+
+
+class PTM3DeterministicCheckRecord(CanonicalRecord):
+    """Exact-source deterministic check entry bound to an immutable artifact digest."""
+
+    check_id: NonBlank
+    status: PTM3CheckStatus
+    exact_sha_bound: StrictBool = True
+    candidate_sha: CommitSHA | None = None
+    artifact_path: NonBlank
+    artifact_sha256: Digest
+    summary: NonBlank
+
+    @model_validator(mode="after")
+    def validate_sha_binding(self) -> Self:
+        if self.exact_sha_bound and self.candidate_sha is None:
+            raise ValueError("exact_sha_bound check requires candidate_sha")
+        return self
+
+
+class PTM3AdvisoryReviewRecord(CanonicalRecord):
+    """Advisory Development Review record separate from historical bootstrap claims."""
+
+    invocation_number: PositiveInt
+    provider: NonBlank
+    model: NonBlank
+    session_id: NonBlank
+    independence_level: Literal["cross_provider", "reduced_independence"]
+    reviewed_revision: NonBlank
+    review_scope: NonBlank
+    outcome: Literal["NO_BLOCKERS", "FINDINGS_REPORTED"]
+    receipt_sha256: Digest
+
+
+class PTM3FindingDisposition(CanonicalRecord):
+    """Explicit disposition for known historical or development findings."""
+
+    finding_id: NonBlank
+    source: NonBlank
+    classification: Literal[
+        "BUG",
+        "REGRESSION",
+        "EVIDENCE_ERROR",
+        "SECURITY_OR_DATA_INTEGRITY_FAILURE",
+        "IMPROVEMENT",
+        "NEW_REQUIREMENT",
+        "OPERATIONAL_CREDENTIAL_BOUNDARY_DEFECT",
+        "OPERATIONAL_PROCESS_OWNERSHIP_DEFECT",
+        "REVIEW_EVIDENCE_ACCESS_GAP",
+        "STAGE_BOUNDARY_ASSURANCE_OBSERVATION",
+    ]
+    blocking: StrictBool
+    disposition: Literal[
+        "RESOLVED",
+        "VERIFIED_APPLICABLE",
+        "PRESERVED_CHRONOLOGY",
+        "DEFERRED_BACKLOG",
+        "OPEN_BLOCKING",
+        "DISPUTED",
+    ]
+    resolution_summary: NonBlank
+    evidence_ref: NonBlank | None = None
+    evidence_sha256: Digest | None = None
+
+
+class PTM3HistoricalReviewPin(CanonicalRecord):
+    """Independently pinned immutable historical Review #10/#11 identity anchor."""
+
+    review_number: Literal[10, 11]
+    candidate_sha: CommitSHA
+    receipt_sha256: Digest
+    anchor_sha256: Digest
+
+
+class PTM3DeterministicReleaseContract(CanonicalRecord):
+    """Explicit PTM-3 deterministic Engine release qualification contract."""
+
+    contract_version: Literal["PTM-3"] = "PTM-3"
+    project_id: NonBlank
+    release_id: NonBlank
+    candidate_sha: CommitSHA
+    pinned_stable_sha: CommitSHA
+    source_branch: NonBlank
+    changed_files: tuple[NonBlank, ...] = Field(min_length=1)
+    mandatory_checks: tuple[PTM3DeterministicCheckRecord, ...] = Field(min_length=1)
+    advisory_reviews: tuple[PTM3AdvisoryReviewRecord, ...] = ()
+    required_finding_ids: tuple[NonBlank, ...] = ()
+    finding_dispositions: tuple[PTM3FindingDisposition, ...] = ()
+    historical_review_pins: tuple[PTM3HistoricalReviewPin, ...] = ()
+    operating_restrictions: tuple[NonBlank, ...] = Field(min_length=1)
+    residual_risks: tuple[NonBlank, ...] = Field(min_length=1)
+    historical_review_outcomes_preserved: StrictBool = True
+    release_qualification_digest: Digest
+
+    @model_validator(mode="after")
+    def validate_paths_and_uniqueness(self) -> Self:
+        if tuple(sorted(set(self.changed_files))) != self.changed_files or any(
+            relative_path(path).as_posix() != path for path in self.changed_files
+        ):
+            raise ValueError("PTM-3 changed_files must be sorted unique canonical paths")
+        check_ids = [check.check_id for check in self.mandatory_checks]
+        if len(set(check_ids)) != len(check_ids):
+            raise ValueError("PTM-3 mandatory_checks must not contain duplicate check_id entries")
+        if len(set(self.required_finding_ids)) != len(self.required_finding_ids):
+            raise ValueError("PTM-3 required_finding_ids must not contain duplicates")
+        return self
+
+
+class PTM3CommanderReleaseAcceptance(CanonicalRecord):
+    """Authenticated Commander acceptance payload bound to an exact PTM-3 qualification."""
+
+    purpose: Literal["AIPC_PTM3_COMMANDER_RELEASE_ACCEPTANCE_V1"] = (
+        "AIPC_PTM3_COMMANDER_RELEASE_ACCEPTANCE_V1"
+    )
+    contract_version: Literal["PTM-3"] = "PTM-3"
+    commander_id: NonBlank
+    acceptance_id: NonBlank
+    project_id: NonBlank
+    release_id: NonBlank
+    candidate_sha: CommitSHA
+    pinned_stable_sha: CommitSHA
+    release_qualification_digest: Digest
+    accepted_at: Timestamp
+    expires_at: Timestamp
+    decision: Literal["RELEASE_ACCEPTED"] = "RELEASE_ACCEPTED"
+    allow_auto_promote_stable: Literal[False] = False
+
+    @model_validator(mode="after")
+    def validate_window(self) -> Self:
+        from datetime import timedelta
+
+        if not timedelta(0) < self.expires_at - self.accepted_at <= timedelta(days=7):
+            raise ValueError("invalid PTM-3 Commander acceptance validity window")
+        return self
+
+
+class SignedPTM3CommanderReleaseAcceptance(CanonicalRecord):
+    acceptance: PTM3CommanderReleaseAcceptance
+    hmac_sha256: Digest
+
+
+class PTM3ReleaseQualificationResult(CanonicalRecord):
+    """Deterministic native Engine release evaluation without whole-engine AI PASS."""
+
+    contract_version: Literal["PTM-3"] = "PTM-3"
+    project_id: NonBlank
+    release_id: NonBlank
+    candidate_sha: CommitSHA
+    pinned_stable_sha: CommitSHA
+    release_state: PTM3ReleaseState
+    deterministic_qualification_passed: StrictBool
+    commander_acceptance_verified: StrictBool
+    mandatory_whole_engine_ai_pass_required: Literal[False] = False
+    historical_review_outcomes_preserved: StrictBool
+    auto_promote_stable_performed: Literal[False] = False
+    manual_stable_promotion_required: Literal[True] = True
+    release_qualification_digest: Digest
+    next_authorized_action: PTM3NextAuthorizedAction
+    verified_check_ids: tuple[NonBlank, ...] = ()
+    blockers: tuple[NonBlank, ...] = ()

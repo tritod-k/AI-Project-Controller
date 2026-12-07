@@ -1531,3 +1531,122 @@ def test_reserve_and_begin_dispatch_rejects_tampered_plan_before_admission(tmp_p
             route="VERIFICATION_FAILURE",
             target_paths=("src/native.py",),
         )
+
+
+def _rec_cleanup_ctx(tmp_path: Path):
+    import aipc.adapters.subscription_worker as worker
+    from aipc.domain.models import TaskRequest
+    from aipc.review.context import digest
+
+    root, queue, ledger, path, final_auth = _failed(tmp_path)
+    queue.finalize_worker_failure(ledger=ledger, receipt_path=path, authority=final_auth)
+    auth, _ = _recovery(root, queue, ledger, path)
+    plan = json.loads(auth.approved_plan_path.read_bytes())
+    plan["recovery_admission"]["dispatch_operation_id"] = "recovery"
+    (co := tmp_path / "checkout").mkdir()
+    cfg = {"candidate_worktree": str(co), "evidence_output_dir": str(root / "worker")}
+    cfg.update(in_scope_paths=["src/native.py"], model_requested="approved-model")
+    cfg.update(agent_name="worker", provider_id="gemini-antigravity")
+    cfg.update(enable_cisl_inner_loop=True, max_inner_correction_passes=1)
+    cfg.update(budget_ledger_path=str(ledger._path), runtime_queue_path=str(queue.path))
+    t_req = {"schema_version": "1.0", "task_id": "task", "project_id": "project"}
+    t_req.update(phase_id="d03", attempt=2, task_type="implementation", prompt="r")
+    t_req.update(workspace=str(co), allowed_tools=["filesystem"], timeout_seconds=60)
+    t_req.update(forbidden_actions=["network", "shell", "git"])
+    t_req["metadata"] = {"milestone_id": "milestone-d"}
+    db = {"worker_id": "worker", "provider_id": "gemini-antigravity"}
+    db["task_sha256"] = digest(TaskRequest.model_validate(t_req))
+    db["worker_config_sha256"] = digest(worker.SubscriptionWorkerConfig.model_validate(cfg))
+    plan["recovery_admission"]["dispatch_binding"] = db
+    limits = json.loads(auth.record_path.read_bytes())["budget_limits"]
+    auth = _authority(root, "recovery", plan, source="b" * 40, limits=limits)
+    pol, _ = _policy(root, "recovery", auth, 1)
+    cfg["milestone_trust_context"] = auth.model_dump(mode="json")
+    cfg["policy_trust_context"] = pol.model_dump(mode="json")
+    qk = {"repair_budget_path": ledger._path, "policy_trust_context": pol}
+    queue = PersistentTaskQueue(queue.path, milestone_trust_context=auth, **qk)
+    queue.admit_authenticated_recovery(ledger=ledger, authority=auth, policy_trust_context=pol)
+    job = {"operation": "dispatch_recovery", "queue_path": str(queue.path)}
+    job.update(ledger_path=str(ledger._path), worker_config=cfg, task_request=t_req)
+    job["recovery_authority"] = cfg["milestone_trust_context"]
+    job["recovery_policy_trust_context"] = cfg["policy_trust_context"]
+    ctrl = {**job, "controller_lock_path": str(root.parent / "controller.lock")}
+    return worker, queue, ledger, job, ctrl
+
+
+@pytest.mark.parametrize("raise_exc", [False, True])
+def test_dispatch_recovery_settles_unresolved_cleanup_to_blocked(tmp_path, monkeypatch, raise_exc):
+    """Recovery dispatch settles RUNNING task to BLOCKED on CONTAINER_CLEANUP_UNRESOLVED."""
+    worker, queue, ledger, job, ctrl = _rec_cleanup_ctx(tmp_path)
+
+    def _git_clean(_, a, __):
+        return subprocess.CompletedProcess(
+            a, 0, stdout="b" * 40 if a[0] == "rev-parse" else "", stderr=""
+        )
+
+    monkeypatch.setattr(worker, "_run_git", _git_clean)
+    monkeypatch.setattr(worker, "qualify_antigravity_subscription_runtime", lambda: object())
+    monkeypatch.setattr(
+        worker, "select_preferred_worker_model", lambda _, preferred_model: preferred_model
+    )
+
+    def _fail_marker(*_a, **_k):
+        _m = queue.path.parent / "unresolved_container_cleanup.json"
+        _m.write_text('{"container_name":"aipc-rec"}\n', encoding="utf-8")
+        if raise_exc:
+            raise RuntimeError("cli aborted")
+        return 1
+
+    monkeypatch.setattr(worker, "run_cli_worker_job", _fail_marker)
+    before_res = len(ledger.load().reservations)
+    if raise_exc:
+        with pytest.raises(RuntimeError, match="cli aborted"):
+            worker._run_native_recovery_operation(job, controller_context=ctrl)
+    else:
+        assert worker._run_native_recovery_operation(job, controller_context=ctrl) == 1
+    assert len(ledger.load().reservations) == before_res + 1
+    settled = queue.load().tasks[0]
+    assert settled.status == "BLOCKED" and settled.blocker_reason == "CONTAINER_CLEANUP_UNRESOLVED"
+    assert settled.attempts[-1].checkpoint_id == "phase-d03-att-02"
+    assert settled.attempts[-1].review_id == "rev-skip-task-att-02"
+    with pytest.raises(ControllerError, match="CONTAINER_CLEANUP_UNRESOLVED"):
+        worker._run_native_recovery_operation(job, controller_context=ctrl)
+    with pytest.raises(ControllerError, match="CONTAINER_CLEANUP_UNRESOLVED"):
+        worker._run_native_recovery_operation(
+            {**job, "operation": "admit_recovery"}, controller_context=ctrl
+        )
+
+
+def test_dispatch_recovery_replay_from_running_settles_dirty_checkout(tmp_path, monkeypatch):
+    """Hard-crash replay from RUNNING settles cleanup even if attempt matches or checkout dirty."""
+    worker, queue, ledger, job, ctrl = _rec_cleanup_ctx(tmp_path)
+    dk = {"ledger": ledger, "worker_id": "worker", "provider": "gemini-antigravity"}
+    dk.update(operation_id="recovery", candidate_sha="b" * 40)
+    dk.update(route="VERIFICATION_FAILURE", target_paths=("src/native.py",))
+    queue.reserve_and_begin_dispatch("task", **dk)
+    (queue.path.parent / "unresolved_container_cleanup.json").write_text(
+        '{"container_name":"aipc-crashed"}\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        worker,
+        "_run_git",
+        lambda _, a, __: subprocess.CompletedProcess(
+            a, 0, stdout="b" * 40 if a[0] == "rev-parse" else " M src/native.py\n", stderr=""
+        ),
+    )
+    dispatches = 0
+
+    def _no_dispatch(*_a, **_k):
+        nonlocal dispatches
+        dispatches += 1
+        return 0
+
+    monkeypatch.setattr(worker, "run_cli_worker_job", _no_dispatch)
+    res_before = ledger.load().reservations
+    with pytest.raises(ControllerError, match="CONTAINER_CLEANUP_UNRESOLVED"):
+        worker._run_native_recovery_operation(job, controller_context=ctrl)
+    assert dispatches == 0 and len(ledger.load().reservations) == len(res_before)
+    settled = queue.load().tasks[0]
+    assert settled.status == "BLOCKED" and settled.blocker_reason == "CONTAINER_CLEANUP_UNRESOLVED"
+    assert settled.attempts[-1].checkpoint_id == "phase-d03-att-02"
+    assert settled.attempts[-1].review_id == "rev-skip-task-att-02"

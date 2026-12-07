@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import fnmatch
 import hashlib
 import hmac
@@ -15,9 +16,10 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
 from pydantic import (
@@ -56,6 +58,11 @@ from aipc.domain.models import (
     NonBlank,
     TestSummary,
 )
+from aipc.evidence.native_verification import (
+    canonical_cleanup_state_dirs,
+    git_read,
+    verify_clean_git_checkout,
+)
 from aipc.evidence.paths import authorized_root, source_file
 from aipc.hardening.env_isolation import (
     assert_argv_no_credentials,
@@ -65,14 +72,28 @@ from aipc.hardening.env_isolation import (
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.review.bootstrap import (
     BOOTSTRAP_MILESTONE,
+    PTM3_MANDATORY_CHECK_IDS,
+    compute_ptm3_qualification_digest,
     load_retained_bootstrap_decision,
     require_bootstrap_authority,
     require_bootstrap_identity,
+    verify_ptm3_commander_acceptance,
 )
 from aipc.review.context import checked_context, context_fingerprint, digest, review_provenance
 from aipc.review.errors import PhaseGateError, ReviewContextError
 from aipc.review.gate import PhaseGate
-from aipc.review.models import BootstrapReviewContext, Digest, ReviewSubject
+from aipc.review.models import (
+    BootstrapReviewContext,
+    Digest,
+    PTM3DeterministicCheckRecord,
+    PTM3DeterministicReleaseContract,
+    PTM3HistoricalReviewPin,
+    PTM3NextAuthorizedAction,
+    PTM3ReleaseQualificationResult,
+    PTM3ReleaseState,
+    ReviewSubject,
+    SignedPTM3CommanderReleaseAcceptance,
+)
 from aipc.review.reviewer import bind_review
 from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateDecision
 from aipc.version.models import Commit
@@ -80,6 +101,7 @@ from aipc.version.models import Commit
 UNAUTHORIZED_MILESTONE_D_BLOCKED = "UNAUTHORIZED_MILESTONE_D_BLOCKED"
 TRUSTED_HARNESS_TAMPER_DETECTED = "TRUSTED_HARNESS_TAMPER_DETECTED"
 REWARD_HACKING_DETECTED = "REWARD_HACKING_DETECTED"
+PTM3_RELEASE_MILESTONE = "v141-ptm3-release"
 _CANDIDATE_GIT_MISMATCH = "CANDIDATE_WORKTREE_DIRTY_OR_SHA_MISMATCH"
 
 AUTHORIZED_MILESTONE_IDS: tuple[str, ...] = (
@@ -225,9 +247,131 @@ def assert_milestone_c_scope_authorized(
     project_id: str | None = None,
     in_scope_paths: Sequence[str] | None = None,
     milestone_trust_context: MilestoneAuthorizationTrustContext | None = None,
+    diff_workspace: Path | None = None,
+    diff_candidate_sha: str | None = None,
+    key_failure_out: list[str] | None = None,
 ) -> None:
     """Fail closed if Milestone D (without external trust) or any unauthorized scope is used."""
     norm_milestone = milestone_id.strip().lower()
+    if norm_milestone == PTM3_RELEASE_MILESTONE:
+        if (
+            project_id is None
+            or not approval_id
+            or approval_evidence_path is None
+            or milestone_trust_context is None
+        ):
+            raise ValueError(
+                "PTM-3 release harness requires explicit project, approval_id, "
+                "approval path, and milestone_trust_context"
+            )
+        try:
+            resolved_app = Path(str(approval_evidence_path)).resolve()
+        except OSError as exc:
+            raise ValueError("Invalid PTM-3 approval_evidence_path") from exc
+        if (
+            milestone_trust_context.expected_milestone_id.strip().lower() != PTM3_RELEASE_MILESTONE
+            or milestone_trust_context.expected_project_id != project_id
+            or milestone_trust_context.expected_approval_id != approval_id
+            or milestone_trust_context.record_path.resolve() != resolved_app
+        ):
+            raise ValueError("PTM-3 milestone_trust_context conflicts with manifest identity")
+        from aipc.controller.milestone_authorization import (
+            ControllerMilestoneAuthorizationRecord,
+            MilestoneAuthorizationError,
+            _authorization_payload,
+            _matches_prefix,
+            _resolve_trusted_record_path,
+            load_operator_hmac_key,
+            verify_approval_record_hmac,
+        )
+
+        try:
+            resolved_rec_path = _resolve_trusted_record_path(
+                milestone_trust_context.record_path,
+                trusted_external_root=milestone_trust_context.trusted_external_root,
+                excluded_roots=milestone_trust_context.excluded_roots,
+            )
+            raw_bytes = resolved_rec_path.read_bytes()
+            if not hmac.compare_digest(
+                hashlib.sha256(raw_bytes).hexdigest(),
+                milestone_trust_context.expected_record_sha256,
+            ):
+                raise ValueError("approval record SHA-256 mismatch")
+            raw_obj = json.loads(raw_bytes.decode("utf-8"))
+            if milestone_trust_context.hmac_key_path is not None:
+                key_ok = True
+                try:
+                    load_operator_hmac_key(
+                        milestone_trust_context.hmac_key_path,
+                        forbidden_roots=milestone_trust_context.excluded_roots,
+                    )
+                except MilestoneAuthorizationError:
+                    if key_failure_out is None:
+                        raise
+                    key_ok = False
+                    key_failure_out.append("INVALID_COMMANDER_GRANT_KEY")
+                if key_ok:
+                    verify_approval_record_hmac(
+                        raw_obj,
+                        milestone_trust_context.hmac_key_path,
+                        forbidden_roots=milestone_trust_context.excluded_roots,
+                    )
+            record = ControllerMilestoneAuthorizationRecord.model_validate(
+                _authorization_payload(raw_obj)
+            )
+        except Exception as exc:
+            raise ValueError(f"PTM-3 approval verification failed: {exc}") from exc
+        if (
+            record.decision != "APPROVED"
+            or record.expires_at is None
+            or (
+                record.expires_at
+                if record.expires_at.tzinfo
+                else record.expires_at.replace(tzinfo=UTC)
+            )
+            <= datetime.now(UTC)
+            or not hmac.compare_digest(
+                record.approval_digest,
+                milestone_trust_context.expected_approval_digest,
+            )
+            or record.project_id != project_id
+            or record.milestone_id.strip().lower() != PTM3_RELEASE_MILESTONE
+            or record.commander_id != milestone_trust_context.expected_commander_id
+            or record.approval_id != approval_id
+            or (
+                milestone_trust_context.required_phase_id is not None
+                and phase_id is not None
+                and phase_id != milestone_trust_context.required_phase_id
+            )
+            or (phase_id is not None and phase_id not in record.approved_scope.workstreams)
+            or not record.approved_scope.task_ids
+            or (
+                task_id is not None
+                and (not task_id.strip() or task_id not in record.approved_scope.task_ids)
+            )
+        ):
+            raise ValueError("Verified PTM-3 grant identity or scope mismatch")
+        scope_paths: list[str] = list(in_scope_paths or ())
+        if diff_workspace is not None and diff_candidate_sha is not None:
+            base_sha = (record.approved_scope.baseline_commit_sha or "").strip()
+            if not base_sha:
+                raise ValueError("PTM-3 criterion execution requires approved baseline_commit_sha")
+            diff_out = git_read(
+                diff_workspace, "diff", "--name-only", "--no-renames", base_sha, diff_candidate_sha
+            ).decode("utf-8")
+            scope_paths.extend(ln.strip() for ln in diff_out.splitlines() if ln.strip())
+        for raw_p in scope_paths:
+            norm_p = _normalize_rel_path(raw_p)
+            if any(
+                _matches_prefix(norm_p, op) for op in record.approved_scope.out_of_scope_paths
+            ) or (
+                not any(
+                    _matches_prefix(norm_p, ap)
+                    for ap in record.approved_scope.allowed_path_prefixes
+                )
+            ):
+                raise ValueError(f"Path {raw_p!r} is outside PTM-3 approved milestone scope")
+        return
     if norm_milestone == BOOTSTRAP_MILESTONE:
         if phase_id is not None or task_id is not None:
             require_bootstrap_identity(
@@ -583,7 +727,7 @@ class TrustedHarnessManifest(CanonicalRecord):
                 for node in nodes
             }
             if (
-                self.milestone_id != BOOTSTRAP_MILESTONE
+                self.milestone_id not in (BOOTSTRAP_MILESTONE, PTM3_RELEASE_MILESTONE)
                 or self.manifest_authority != "stable_controller"
                 or not self.approval_id
                 or not self.approval_evidence_path
@@ -788,6 +932,107 @@ def _read_candidate_snapshot(workspace: Path, tree: bytes) -> dict[str, tuple[by
     return snapshot
 
 
+def _criterion_unresolved_cleanup_marker(directory: Path) -> Path:
+    return directory / "unresolved_container_cleanup.json"
+
+
+def _persist_criterion_unresolved_cleanup(
+    directory: Path,
+    *,
+    container_name: str,
+    criterion_id: str,
+    candidate_sha: str,
+    phase_id: str | None,
+    task_id: str | None,
+    attempt: int | None,
+    detail: str,
+    status: str = "unresolved_cleanup",
+) -> Path:
+    marker_path = _criterion_unresolved_cleanup_marker(directory)
+    payload = {
+        "status": status,
+        "error_code": "CONTAINER_CLEANUP_UNRESOLVED",
+        "container_name": container_name,
+        "criterion_id": criterion_id,
+        "candidate_sha": candidate_sha,
+        "phase_id": phase_id,
+        "task_id": task_id,
+        "attempt": attempt,
+        "detail": detail,
+        "requires_commander_reconciliation": True,
+    }
+    assert_no_secrets(payload)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=directory, delete=False, newline="\n"
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    tmp_path.replace(marker_path)
+    return marker_path
+
+
+def _cleanup_and_verify_docker_container(
+    docker_bin: str,
+    container_name: str,
+    sanitized_env: Mapping[str, str],
+    *,
+    rm_timeout: int = 15,
+    inspect_timeout: int = 10,
+) -> tuple[bool, str]:
+    """Run bounded container removal and confirm absence via docker inspect."""
+    rm_detail = ""
+    try:
+        rm_proc = subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            env=dict(sanitized_env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=rm_timeout,
+            check=False,
+        )
+        if rm_proc.returncode != 0:
+            rm_detail = (rm_proc.stderr or rm_proc.stdout or f"rm rc={rm_proc.returncode}").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        rm_detail = f"rm error: {exc}"
+
+    try:
+        inspect_proc = subprocess.run(
+            [docker_bin, "inspect", "--format", "{{.State.Status}}", container_name],
+            env=dict(sanitized_env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=inspect_timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = f"inspect error: {exc}"
+        if rm_detail:
+            detail = f"{rm_detail}; {detail}"
+        return False, detail
+
+    if inspect_proc.returncode == 0:
+        state_val = (inspect_proc.stdout or "").strip() or "unknown"
+        detail = f"container still exists (state={state_val})"
+        if rm_detail:
+            detail = f"{rm_detail}; {detail}"
+        return False, detail
+
+    inspect_msg = ((inspect_proc.stderr or "") + "\n" + (inspect_proc.stdout or "")).strip()
+    lowered = inspect_msg.casefold()
+    if "no such object" in lowered or "no such container" in lowered:
+        return True, f"confirmed_removed:{container_name}"
+
+    detail = f"inspect rc={inspect_proc.returncode}: {inspect_msg or 'unconfirmed'}"
+    if rm_detail:
+        detail = f"{rm_detail}; {detail}"
+    return False, detail
+
+
 def _run_container_criterion_node(
     *,
     execution_root: Path,
@@ -797,7 +1042,20 @@ def _run_container_criterion_node(
     approved_container_image: str,
     sanitized_env: Mapping[str, str],
     timeout_seconds: int,
-) -> tuple[int, str, str, str]:
+    marker_dirs: Sequence[Path] = (),
+    criterion_id: str = "",
+    candidate_sha: str = "",
+    phase_id: str | None = None,
+    task_id: str | None = None,
+    attempt: int | None = None,
+) -> tuple[
+    int,
+    str,
+    str,
+    str,
+    Literal["not_applicable", "confirmed_removed", "unresolved_cleanup"] | None,
+    str | None,
+]:
     """Run one pinned criterion test node inside a hardened, network-disabled Docker container."""
     docker_bin = shutil.which("docker")
     if not docker_bin:
@@ -894,31 +1152,111 @@ def _run_container_criterion_node(
         bootstrap,
     ]
     assert_argv_no_credentials(container_cmd)
-    try:
-        proc = subprocess.run(
-            container_cmd,
-            env=dict(sanitized_env),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        subprocess.run(
-            [docker_bin, "rm", "-f", container_name],
-            env=dict(sanitized_env),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-        return 124, "CONTAINER_CRITERION_TIMEOUT\n", observed_image, canonical_cmd
+    resolved_markers = tuple(dict.fromkeys(Path(d).resolve() for d in marker_dirs))
+
+    def _mark(status: str, detail: str) -> None:
+        if resolved_markers:
+            _persist_criterion_unresolved_cleanup(
+                resolved_markers[0],
+                container_name=container_name,
+                criterion_id=criterion_id,
+                candidate_sha=candidate_sha,
+                phase_id=phase_id,
+                task_id=task_id,
+                attempt=attempt,
+                detail=detail,
+                status=status,
+            )
+
+    def _clear() -> None:
+        if resolved_markers:
+            _criterion_unresolved_cleanup_marker(resolved_markers[0]).unlink(missing_ok=True)
+
+    with contextlib.ExitStack() as lock_stack:
+        if resolved_markers:
+            from aipc.project.workspace_git_checkpoint import (
+                WorkspaceGitQuiescenceError,
+                acquire_controller_lock,
+            )
+
+            try:
+                lock_stack.enter_context(
+                    acquire_controller_lock(
+                        resolved_markers[0] / "unresolved_container_cleanup.lock"
+                    )
+                )
+            except WorkspaceGitQuiescenceError as exc:
+                raise ValueError(f"CONTAINER_CLEANUP_UNRESOLVED: {exc}") from exc
+            if any(_criterion_unresolved_cleanup_marker(d).exists() for d in resolved_markers):
+                raise ValueError(
+                    "CONTAINER_CLEANUP_UNRESOLVED: Commander reconciliation required before "
+                    "further criterion execution"
+                )
+            _mark("in_flight", f"Criterion container launch in progress: {container_name}")
+        try:
+            proc = subprocess.run(
+                container_cmd,
+                env=dict(sanitized_env),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            cleanup_ok, cleanup_detail = _cleanup_and_verify_docker_container(
+                docker_bin, container_name, sanitized_env
+            )
+            if cleanup_ok:
+                _clear()
+                return (
+                    124,
+                    f"CONTAINER_CRITERION_TIMEOUT\nCLEANUP_CONFIRMED_REMOVED:{container_name}\n",
+                    observed_image,
+                    canonical_cmd,
+                    "confirmed_removed",
+                    None,
+                )
+            _mark("unresolved_cleanup", cleanup_detail)
+            return (
+                125,
+                f"CONTAINER_CLEANUP_UNRESOLVED:{container_name}\n{cleanup_detail}\n",
+                observed_image,
+                canonical_cmd,
+                "unresolved_cleanup",
+                container_name,
+            )
+        except BaseException as exc:
+            cleanup_ok, cleanup_detail = _cleanup_and_verify_docker_container(
+                docker_bin, container_name, sanitized_env
+            )
+            if cleanup_ok:
+                _clear()
+            else:
+                _mark("unresolved_cleanup", f"interrupted={exc}; {cleanup_detail}")
+            raise
+        if proc.returncode < 0 or proc.returncode in (125, 126, 127):
+            cleanup_ok, cleanup_detail = _cleanup_and_verify_docker_container(
+                docker_bin, container_name, sanitized_env
+            )
+            if not cleanup_ok:
+                _mark("unresolved_cleanup", f"rc={proc.returncode}; {cleanup_detail}")
+                return (
+                    125,
+                    f"CONTAINER_CLEANUP_UNRESOLVED:{container_name}\n{cleanup_detail}\n",
+                    observed_image,
+                    canonical_cmd,
+                    "unresolved_cleanup",
+                    container_name,
+                )
+        _clear()
     return (
         int(proc.returncode),
         (proc.stdout or "") + (proc.stderr or ""),
         observed_image,
         canonical_cmd,
+        None,
+        None,
     )
 
 
@@ -1260,6 +1598,10 @@ class CriterionExecutionReceipt(CanonicalRecord):
     container_image_digest: ContainerImageDigest | None = None
     command_executed: NonBlank | None = None
     execution_assurance_class: ExecutionAssuranceClass | None = None
+    cleanup_status: Literal["not_applicable", "confirmed_removed", "unresolved_cleanup"] | None = (
+        None
+    )
+    unresolved_container_name: NonBlank | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_backend_fields(self, handler):
@@ -1269,6 +1611,8 @@ class CriterionExecutionReceipt(CanonicalRecord):
             "container_image_digest",
             "command_executed",
             "execution_assurance_class",
+            "cleanup_status",
+            "unresolved_container_name",
         ):
             if getattr(self, key) is None:
                 data.pop(key, None)
@@ -1278,6 +1622,15 @@ class CriterionExecutionReceipt(CanonicalRecord):
     def validate_execution_binding(self) -> Self:
         if (self.source_tree_sha256 is None) != (self.test_file_sha256 is None):
             raise ValueError("Source tree and test file digests must be supplied together")
+        if self.cleanup_status == "unresolved_cleanup":
+            if self.unresolved_container_name is None or self.passed or self.exit_code == 0:
+                raise ValueError(
+                    "unresolved_cleanup receipt requires unresolved_container_name and failure"
+                )
+        elif self.unresolved_container_name is not None:
+            raise ValueError(
+                "unresolved_container_name is only valid when cleanup_status is unresolved_cleanup"
+            )
         if self.execution_backend == "docker_container":
             if self.container_image_digest is None or self.command_executed is None:
                 raise ValueError(
@@ -1369,6 +1722,11 @@ def verify_authenticated_criterion_execution(
         raise ValueError("criterion execution log digest mismatch")
     if expected_log is not None and expected_log != retained_log_bytes:
         raise ValueError("indexed criterion execution log differs from retained record")
+    if (
+        retained_rec.cleanup_status == "unresolved_cleanup"
+        or retained_rec.unresolved_container_name is not None
+    ):
+        raise ValueError("CONTAINER_CLEANUP_UNRESOLVED: criterion container cleanup unconfirmed")
     if (
         retained_rec.criterion_id != criterion_id
         or retained_rec.candidate_sha != candidate_sha
@@ -1673,6 +2031,8 @@ class TrustedExecutionKeyring:
             )
         if receipt.execution_assurance_class is not None:
             payload = (*payload, receipt.execution_assurance_class)
+        if receipt.cleanup_status is not None or receipt.unresolved_container_name is not None:
+            payload = (*payload, receipt.cleanup_status, receipt.unresolved_container_name)
         encoded = json.dumps(
             payload,
             sort_keys=True,
@@ -1734,6 +2094,10 @@ def record_trusted_criterion_execution(
     container_image_digest: str | None = None,
     command_executed: str | None = None,
     execution_assurance_class: ExecutionAssuranceClass | None = None,
+    cleanup_status: Literal["not_applicable", "confirmed_removed", "unresolved_cleanup"] | None = (
+        None
+    ),
+    unresolved_container_name: str | None = None,
 ) -> tuple[CriterionExecutionReceipt, Path]:
     """Persist a trusted criterion execution record and log outside candidate worktree."""
     if manifest.trusted_manifest_path is None or manifest.manifest_digest is None:
@@ -1773,6 +2137,8 @@ def record_trusted_criterion_execution(
         container_image_digest=container_image_digest,
         command_executed=command_executed,
         execution_assurance_class=resolved_assurance,
+        cleanup_status=cleanup_status,
+        unresolved_container_name=unresolved_container_name,
     )
     active_keyring = keyring or TrustedExecutionKeyring.load_or_create(
         _default_keyring_path(manifest)
@@ -1866,9 +2232,15 @@ class TrustedAcceptanceEvaluation(CanonicalRecord):
         trust = (
             info.context.get("milestone_trust_context") if isinstance(info.context, dict) else None
         )
+        approval_id = info.context.get("approval_id") if isinstance(info.context, dict) else None
+        approval_path = (
+            info.context.get("approval_evidence_path") if isinstance(info.context, dict) else None
+        )
         assert_milestone_c_scope_authorized(
             self.milestone_id,
             task_id=self.task_id,
+            approval_id=approval_id,
+            approval_evidence_path=approval_path,
             project_id=self.project_id,
             milestone_trust_context=trust,
         )
@@ -2595,12 +2967,33 @@ class TrustedAcceptanceHarnessValidator:
         task_id: str | None = "task-c03",
         attempt: int | None = 1,
         keyring: TrustedExecutionKeyring | None = None,
+        cleanup_state_dirs: Sequence[Path] = (),
     ) -> tuple[CriterionExecutionReceipt, ...]:
         """Execute criterion test nodes in a sanitized child env and persist trusted receipts."""
         workspace_root = Path(workspace).resolve()
         manifest_findings = _verify_manifest_integrity(manifest, workspace_root)
         if manifest_findings:
             raise ValueError(manifest_findings[0].description)
+        if manifest.milestone_id.strip().lower() == PTM3_RELEASE_MILESTONE:
+            if not phase_id or not task_id:
+                raise ValueError("PTM-3 criterion execution requires phase_id and task_id")
+            assert_milestone_c_scope_authorized(
+                manifest.milestone_id,
+                phase_id=phase_id,
+                task_id=task_id,
+                approval_id=manifest.approval_id,
+                approval_evidence_path=manifest.approval_evidence_path,
+                project_id=manifest.project_id,
+                milestone_trust_context=manifest.milestone_trust_context,
+                diff_workspace=workspace_root,
+                diff_candidate_sha=candidate_sha,
+            )
+        marker_dirs = _canonical_ptm3_cleanup_dirs(manifest, cleanup_state_dirs)
+        if any(_criterion_unresolved_cleanup_marker(d).exists() for d in marker_dirs):
+            raise ValueError(
+                "CONTAINER_CLEANUP_UNRESOLVED: Commander reconciliation required before "
+                "further criterion execution"
+            )
 
         _scan_candidate_runner_shadowing(workspace_root)
 
@@ -2686,7 +3079,14 @@ class TrustedAcceptanceHarnessValidator:
                             tree,
                         ):
                             raise ValueError(f"{_CANDIDATE_GIT_MISMATCH}: source tree changed")
-                        rc, execution_log, obs_img, cmd_exec = _run_container_criterion_node(
+                        (
+                            rc,
+                            execution_log,
+                            obs_img,
+                            cmd_exec,
+                            cleanup_status,
+                            unresolved_container_name,
+                        ) = _run_container_criterion_node(
                             execution_root=execution_root,
                             norm_test_file=norm_test_file,
                             test_node_id=test_node_id,
@@ -2694,6 +3094,12 @@ class TrustedAcceptanceHarnessValidator:
                             approved_container_image=manifest.approved_container_image,
                             sanitized_env=sanitized_env,
                             timeout_seconds=timeout_seconds,
+                            marker_dirs=marker_dirs,
+                            criterion_id=cid,
+                            candidate_sha=observed_head,
+                            phase_id=phase_id,
+                            task_id=task_id,
+                            attempt=attempt,
                         )
                         if _observe_candidate_tree(workspace_root, observed_head) != (
                             observed_head,
@@ -2731,8 +3137,23 @@ class TrustedAcceptanceHarnessValidator:
                                 manifest.execution_assurance_class
                                 or "deterministic_isolated_execution_evidence"
                             ),
+                            cleanup_status=cleanup_status,
+                            unresolved_container_name=unresolved_container_name,
                         )
                         receipts.append(receipt)
+                        if cleanup_status == "unresolved_cleanup":
+                            for d in marker_dirs:
+                                _persist_criterion_unresolved_cleanup(
+                                    d,
+                                    container_name=unresolved_container_name or "unknown",
+                                    criterion_id=cid,
+                                    candidate_sha=observed_head,
+                                    phase_id=phase_id,
+                                    task_id=task_id,
+                                    attempt=attempt,
+                                    detail=execution_log.strip(),
+                                )
+                            return tuple(receipts)
                         continue
                     test_path = execution_root / norm_test_file
                     boot_dir = iso_root / "boot"
@@ -4043,6 +4464,8 @@ class TrustedAcceptanceHarnessValidator:
         criterion_test_nodes: Mapping[str, str | Sequence[str]] | None = None,
         keyring: TrustedExecutionKeyring | None = None,
         require_source_bound_receipts: bool = False,
+        criterion_phase_id: str | None = None,
+        criterion_attempt: int | None = None,
     ) -> TrustedAcceptanceEvaluation:
         """Evaluate candidate changes and test evidence against TrustedHarnessManifest."""
         if manifest.milestone_id == BOOTSTRAP_MILESTONE and not isinstance(
@@ -4065,7 +4488,9 @@ class TrustedAcceptanceHarnessValidator:
             require_source_bound_receipts = True
         assert_milestone_c_scope_authorized(
             manifest.milestone_id,
-            phase_id=review_context.task.phase_id if review_context is not None else None,
+            phase_id=(
+                review_context.task.phase_id if review_context is not None else criterion_phase_id
+            ),
             task_id=task_id,
             approval_id=manifest.approval_id,
             approval_evidence_path=manifest.approval_evidence_path,
@@ -4094,6 +4519,39 @@ class TrustedAcceptanceHarnessValidator:
         if manifest_findings:
             findings.extend(manifest_findings)
             tamper_detected = True
+
+        cleanup_unresolved = any(
+            rec.cleanup_status == "unresolved_cleanup" or rec.unresolved_container_name is not None
+            for rec in criterion_execution_receipts
+        )
+        manifest_file_ref = (
+            Path(trusted_manifest_file).resolve()
+            if trusted_manifest_file is not None
+            else (
+                Path(manifest.trusted_manifest_path).resolve()
+                if manifest.trusted_manifest_path
+                else None
+            )
+        )
+        if any(
+            _criterion_unresolved_cleanup_marker(d).exists()
+            for d in _canonical_ptm3_cleanup_dirs(
+                manifest, (manifest_file_ref.parent,) if manifest_file_ref is not None else ()
+            )
+        ):
+            cleanup_unresolved = True
+        if cleanup_unresolved:
+            findings.append(
+                RewardHackingFinding(
+                    rule_id="CONTAINER_CLEANUP_UNRESOLVED",
+                    file_path="criteria",
+                    description=(
+                        "CONTAINER_CLEANUP_UNRESOLVED: unresolved Docker container cleanup "
+                        "requires Commander reconciliation"
+                    ),
+                )
+            )
+            reward_hacking_detected = True
 
         for fc in changed_files:
             norm_path = _normalize_rel_path(fc.path)
@@ -4154,7 +4612,9 @@ class TrustedAcceptanceHarnessValidator:
             norm_rel = _normalize_rel_path(rel_path)
             if norm_rel in manifest.controller_tests:
                 try:
-                    if not isinstance(review_context, BootstrapReviewContext):
+                    if manifest.milestone_id != PTM3_RELEASE_MILESTONE and not isinstance(
+                        review_context, BootstrapReviewContext
+                    ):
                         raise ValueError(
                             "Controller criterion inventory requires authenticated bootstrap"
                         )
@@ -4358,7 +4818,9 @@ class TrustedAcceptanceHarnessValidator:
                 ):
                     return None
                 if norm_test_file in manifest.controller_tests:
-                    if not isinstance(review_context, BootstrapReviewContext):
+                    if manifest.milestone_id != PTM3_RELEASE_MILESTONE and not isinstance(
+                        review_context, BootstrapReviewContext
+                    ):
                         return None
                     try:
                         source = _read_operator_test(
@@ -4383,6 +4845,13 @@ class TrustedAcceptanceHarnessValidator:
                 return norm_test_file
 
             def _context_bound() -> bool:
+                if (
+                    review_context is None
+                    and manifest.milestone_id == PTM3_RELEASE_MILESTONE
+                    and criterion_phase_id is not None
+                    and criterion_attempt is not None
+                ):
+                    return True
                 return (
                     review_context is not None
                     and review_context.task.task_id == task_id
@@ -4437,7 +4906,16 @@ class TrustedAcceptanceHarnessValidator:
                     or manifest.trusted_manifest_path is None
                 ):
                     return None
-                assert review_context is not None
+                eff_phase_id = (
+                    review_context.task.phase_id
+                    if review_context is not None
+                    else criterion_phase_id
+                )
+                eff_attempt = (
+                    review_context.task.attempt if review_context is not None else criterion_attempt
+                )
+                if eff_phase_id is None or eff_attempt is None:
+                    return None
                 cid_exec_receipts = [rec for rec in all_exec_receipts if rec.criterion_id == cid]
                 if cid_exec_receipts and any(
                     not rec.passed or rec.exit_code != 0 for rec in cid_exec_receipts
@@ -4452,12 +4930,15 @@ class TrustedAcceptanceHarnessValidator:
                             candidate_sha=candidate_sha,
                             criterion_id=cid,
                             task_id=task_id,
-                            phase_id=review_context.task.phase_id,
-                            attempt=review_context.task.attempt,
+                            phase_id=eff_phase_id,
+                            attempt=eff_attempt,
                             expected_node=exp_node,
                             keyring=keyring,
                             declared_changed_files=declared_changed_files,
-                            is_bootstrap=isinstance(review_context, BootstrapReviewContext),
+                            is_bootstrap=(
+                                isinstance(review_context, BootstrapReviewContext)
+                                or manifest.milestone_id == PTM3_RELEASE_MILESTONE
+                            ),
                             require_source_bound_receipts=require_source_bound_receipts,
                             observed_source_tree_sha256=_observed_source_tree_sha256()
                             if (require_source_bound_receipts)
@@ -4479,9 +4960,12 @@ class TrustedAcceptanceHarnessValidator:
                 required_test_node_id: str,
                 required_log_sha256: str,
             ) -> bool:
-                if not _context_bound() or manifest.manifest_digest is None:
+                if (
+                    not _context_bound()
+                    or review_context is None
+                    or manifest.manifest_digest is None
+                ):
                     return False
-                assert review_context is not None
                 ev_root = Path(review_context.evidence_root).resolve()
                 artifacts_by_path = {art.path: art for art in review_context.evidence.artifacts}
                 for item in review_context.evidence.items:
@@ -4545,7 +5029,6 @@ class TrustedAcceptanceHarnessValidator:
                 matched_list = _matched_retained_trusted_receipt(cid, exp_nodes)
                 if not matched_list:
                     return False
-                assert review_context is not None
                 assert verification_receipt is not None
                 assert manifest.manifest_digest is not None
                 expected_ev = (
@@ -4649,6 +5132,8 @@ class TrustedAcceptanceHarnessValidator:
         rejection_code: str | None = None
         if tamper_detected:
             rejection_code = TRUSTED_HARNESS_TAMPER_DETECTED
+        elif any(f.rule_id == "CONTAINER_CLEANUP_UNRESOLVED" for f in findings):
+            rejection_code = "CONTAINER_CLEANUP_UNRESOLVED"
         elif not passed:
             rejection_code = REWARD_HACKING_DETECTED
 
@@ -4665,7 +5150,11 @@ class TrustedAcceptanceHarnessValidator:
                 findings=tuple(findings),
                 rejection_code=rejection_code,
             ),
-            context={"milestone_trust_context": manifest.milestone_trust_context},
+            context={
+                "milestone_trust_context": manifest.milestone_trust_context,
+                "approval_id": manifest.approval_id,
+                "approval_evidence_path": manifest.approval_evidence_path,
+            },
         )
 
 
@@ -4826,6 +5315,283 @@ def _check_stable_git_integrity(s_root: Path, pinned_stable_sha: str) -> bool:
     except OSError:
         return True
     return False
+
+
+_PTM3_TEST_SUITE_CHECK_IDS: frozenset[str] = frozenset(
+    {
+        "functional_and_critical_regression_suite",
+        "native_supported_workflow_integration",
+        "docker_py312_verification",
+        "docker_py313_verification",
+        "windows_regression_verification",
+    }
+)
+_PTM3_CMD_CHECK_IDS: frozenset[str] = frozenset(
+    {
+        "exact_sha_github_ci",
+        "active_root_final04",
+        "isolated_backup_and_restore",
+    }
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _load_verified_json_dict(
+    raw_path: Any,
+    expected_sha: Any,
+    *,
+    relative_root: Path | None = None,
+    seen_paths: set[Path] | None = None,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Load and SHA-256-verify a non-symlink regular JSON dict; return (doc, obs_sha, err)."""
+    clean = raw_path.strip() if isinstance(raw_path, str) else ""
+    if not clean or not isinstance(expected_sha, str) or not expected_sha:
+        return None, None, "MISSING"
+    fp = Path(clean)
+    if not fp.is_absolute():
+        if relative_root is None:
+            return None, None, "MISSING"
+        fp = relative_root / fp
+    if fp.is_symlink() or not fp.is_file():
+        return None, None, "MISSING"
+    res_fp = fp.resolve()
+    if seen_paths is not None:
+        if res_fp in seen_paths:
+            return None, None, "DUPLICATE"
+        seen_paths.add(res_fp)
+    try:
+        raw_bytes = fp.read_bytes()
+        obs_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if not hmac.compare_digest(obs_sha, expected_sha):
+            return None, obs_sha, "DIGEST"
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, None, "INVALID"
+    return (doc, obs_sha, None) if isinstance(doc, dict) else (None, obs_sha, "INVALID")
+
+
+def _ptm3_json_passed(doc: Mapping[str, Any]) -> bool:
+    return doc.get("status") == "PASS" and (
+        doc.get("verified") is True
+        or (
+            type(doc.get("exit_code")) is int
+            and doc["exit_code"] == 0
+            and doc.get("failed", 0) == 0
+            and doc.get("errors", 0) == 0
+        )
+    )
+
+
+def _validate_ptm3_check_artifact(
+    rec: PTM3DeterministicCheckRecord,
+    doc: dict[str, Any],
+    *,
+    cand_sha: str,
+    contract: PTM3DeterministicReleaseContract,
+    manifest: TrustedHarnessManifest,
+) -> str | None:
+    """Validate structured passing content inside a PTM-3 mandatory check artifact."""
+    cid = rec.check_id
+    if not rec.exact_sha_bound or rec.candidate_sha != cand_sha:
+        return f"STALE_MANDATORY_CHECK:{cid}"
+    if doc.get("check_id") != cid or doc.get("candidate_sha") != cand_sha:
+        return f"INVALID_CHECK_ARTIFACT:{cid}"
+    if doc.get("status") != "PASS" or any(
+        key in doc and (type(doc[key]) is not int or doc[key] != 0)
+        for key in ("exit_code", "failed", "errors")
+    ):
+        return f"FAILED_MANDATORY_CHECK:{cid}"
+    if cid in _PTM3_TEST_SUITE_CHECK_IDS:
+        ok = all(type(doc.get(k)) is int for k in ("exit_code", "passed", "failed", "errors"))
+        return None if ok and doc["passed"] > 0 else f"FAILED_MANDATORY_CHECK:{cid}"
+    if cid in _PTM3_CMD_CHECK_IDS and type(doc.get("exit_code")) is not int:
+        return f"FAILED_MANDATORY_CHECK:{cid}"
+    if cid == "changed_file_inventory":
+        files_val = doc.get("changed_files")
+        ok = doc.get("verified") is True and isinstance(files_val, list)
+        ok = ok and tuple(str(x) for x in files_val) == contract.changed_files
+        return None if ok else f"INVALID_CHECK_ARTIFACT:{cid}"
+    if cid == "controller_authenticated_criteria":
+        crit_val = doc.get("verified_criterion_ids")
+        ok = doc.get("verified") is True and isinstance(crit_val, list)
+        ok = ok and set(manifest.required_criterion_ids) <= {str(x) for x in crit_val}
+        return None if ok else f"INVALID_CHECK_ARTIFACT:{cid}"
+    if cid == "historical_d03_and_delta_verification":
+        d03_sha, d03_raw_p = doc.get("d03_manifest_sha256"), doc.get("d03_manifest_path")
+        del_sha, del_raw_p = doc.get("delta_receipt_sha256"), doc.get("delta_receipt_path")
+        if (
+            doc.get("historical_d03_verified") is not True
+            or doc.get("delta_verified") is not True
+            or not isinstance(d03_sha, str)
+            or not _SHA256_RE.fullmatch(d03_sha)
+            or not isinstance(del_sha, str)
+            or not _SHA256_RE.fullmatch(del_sha)
+            or doc.get("delta_candidate_sha") != cand_sha
+        ):
+            return f"INVALID_CHECK_ARTIFACT:{cid}"
+        d03_doc, _, e0 = _load_verified_json_dict(d03_raw_p, d03_sha)
+        delta_doc, _, e1 = _load_verified_json_dict(del_raw_p, del_sha)
+        if e0 is not None or e1 is not None or d03_doc is None or delta_doc is None:
+            return f"INVALID_CHECK_ARTIFACT:{cid}"
+        archives = d03_doc.get("archives")
+        if (
+            d03_doc.get("restore_verified") is not True
+            or not isinstance(archives, list)
+            or not archives
+            or any(
+                not isinstance(a, dict)
+                or not isinstance(a.get("project"), str)
+                or not a["project"].strip()
+                or not isinstance(a.get("archive"), str)
+                or not a["archive"].strip()
+                or not isinstance(a.get("sha256"), str)
+                or not _SHA256_RE.fullmatch(a["sha256"])
+                for a in archives
+            )
+        ):
+            return f"INVALID_CHECK_ARTIFACT:{cid}"
+        if delta_doc.get("candidate_sha") != cand_sha or not _ptm3_json_passed(delta_doc):
+            return f"INVALID_CHECK_ARTIFACT:{cid}"
+        return None
+    return None if doc.get("verified") is True else f"INVALID_CHECK_ARTIFACT:{cid}"
+
+
+def _extract_int_or_nested(doc: Mapping[str, Any], key: str) -> int | None:
+    if type(doc.get(key)) is int:
+        return int(doc[key])
+    for section in ("bootstrap_claims", "claims", "ledger", "accounting", "closeout"):
+        sub = doc.get(section)
+        if isinstance(sub, Mapping) and type(sub.get(key)) is int:
+            return int(sub[key])
+    return None
+
+
+def _verify_ptm3_historical_reviews(
+    historical_review_records: Sequence[Mapping[str, Any]],
+    historical_review_pins: Sequence[PTM3HistoricalReviewPin],
+) -> list[str]:
+    """Verify distinct preserved Review #10/#11 files against contract-pinned identities."""
+    blockers: list[str] = []
+    pins_by_num = {pin.review_number: pin for pin in historical_review_pins}
+    if (
+        not {10, 11} <= pins_by_num.keys()
+        or len(pins_by_num) != len(historical_review_pins)
+        or pins_by_num[10].candidate_sha == pins_by_num[11].candidate_sha
+        or pins_by_num[10].receipt_sha256 == pins_by_num[11].receipt_sha256
+    ):
+        return ["MISSING_HISTORICAL_REVIEW_PINS"]
+    if not historical_review_records:
+        return ["MISSING_HISTORICAL_REVIEW_RECORDS"]
+    parsed_by_num: dict[int, tuple[dict[str, Any], dict[str, Any] | None]] = {}
+    seen_paths: set[Path] = set()
+    for entry in historical_review_records:
+        num = entry.get("review_number")
+        rec_path_raw, rec_sha = entry.get("receipt_path"), entry.get("receipt_sha256")
+        pin = pins_by_num.get(num) if type(num) is int else None
+        if (
+            pin is None
+            or num in parsed_by_num
+            or not isinstance(rec_path_raw, str)
+            or not isinstance(rec_sha, str)
+        ):
+            blockers.append("INVALID_HISTORICAL_REVIEW_RECORDS")
+            continue
+        err_map = {
+            "MISSING": f"MISSING_HISTORICAL_REVIEW_RECEIPT:{num}",
+            "DUPLICATE": "DUPLICATE_HISTORICAL_REVIEW_RECEIPT",
+            "DIGEST": f"HISTORICAL_REVIEW_DIGEST_MISMATCH:{num}",
+            "INVALID": f"INVALID_HISTORICAL_REVIEW_RECEIPT:{num}",
+        }
+        doc, obs_rec_sha, err = _load_verified_json_dict(
+            rec_path_raw, rec_sha, seen_paths=seen_paths
+        )
+        if err is not None or doc is None or obs_rec_sha is None:
+            blockers.append(err_map[err or "INVALID"])
+            continue
+        if not hmac.compare_digest(obs_rec_sha, pin.receipt_sha256):
+            blockers.append(f"HISTORICAL_REVIEW_IDENTITY_MISMATCH:{num}")
+            continue
+        doc_cand, entry_cand = doc.get("candidate_sha"), entry.get("candidate_sha")
+        if (
+            not isinstance(doc_cand, str)
+            or doc_cand != pin.candidate_sha
+            or (isinstance(entry_cand, str) and entry_cand != pin.candidate_sha)
+            or (type(doc.get("review_number")) is int and doc["review_number"] != num)
+        ):
+            blockers.append(f"HISTORICAL_REVIEW_IDENTITY_MISMATCH:{num}")
+            continue
+        ledger_doc: dict[str, Any] | None = None
+        if entry.get("ledger_path") is not None:
+            lp_raw, l_sha = entry.get("ledger_path"), entry.get("ledger_sha256")
+            if not isinstance(lp_raw, str) or not isinstance(l_sha, str):
+                blockers.append("INVALID_HISTORICAL_REVIEW_RECORDS")
+                continue
+            parsed_l, _, l_err = _load_verified_json_dict(lp_raw, l_sha, seen_paths=seen_paths)
+            if l_err is not None or parsed_l is None:
+                blockers.append(err_map[l_err or "INVALID"])
+                continue
+            if parsed_l.get("candidate_sha") != pin.candidate_sha or not hmac.compare_digest(
+                str(parsed_l.get("stage_c_sha256") or ""), rec_sha
+            ):
+                blockers.append(f"HISTORICAL_REVIEW_IDENTITY_MISMATCH:{num}")
+                continue
+            ledger_doc = parsed_l
+        anchor_candidates = [
+            str(x)
+            for x in (
+                doc.get("packet_sha256"),
+                (doc.get("integrity") or {}).get("ledger_sha256")
+                if isinstance(doc.get("integrity"), Mapping)
+                else None,
+                doc.get("audit_sha256"),
+                entry.get("ledger_sha256"),
+            )
+            if isinstance(x, str)
+        ]
+        if not any(hmac.compare_digest(cand, pin.anchor_sha256) for cand in anchor_candidates):
+            blockers.append(f"HISTORICAL_REVIEW_IDENTITY_MISMATCH:{num}")
+            continue
+        parsed_by_num[num] = (doc, ledger_doc)
+    for req_num, blocker_name in (
+        (10, "HISTORICAL_REVIEW_10_NOT_PRESERVED"),
+        (11, "HISTORICAL_REVIEW_11_NOT_PRESERVED"),
+    ):
+        pair = parsed_by_num.get(req_num)
+        if pair is None:
+            blockers.append(blocker_name)
+            continue
+        doc, ledger_doc = pair
+        verdict = (
+            doc.get("verdict")
+            or doc.get("review_verdict")
+            or doc.get("final_verdict")
+            or doc.get("native_cli_or_reviewer_verdict")
+            or (doc.get("review") or {}).get("verdict")
+        )
+        if verdict != "REVISE":
+            blockers.append(blocker_name)
+            continue
+        if req_num == 11:
+            acc_doc = ledger_doc if ledger_doc is not None else doc
+            consumed = _extract_int_or_nested(acc_doc, "claims_consumed")
+            if consumed is None:
+                consumed = _extract_int_or_nested(acc_doc, "cumulative_genuine_claims")
+            remaining = _extract_int_or_nested(acc_doc, "remaining_claims")
+            if remaining is None:
+                remaining = _extract_int_or_nested(acc_doc, "executable_reviewer_authority")
+            if consumed != 11 or remaining != 0:
+                blockers.append(blocker_name)
+    return blockers
+
+
+def _canonical_ptm3_cleanup_dirs(
+    manifest: TrustedHarnessManifest, extra_dirs: Sequence[Path] = ()
+) -> tuple[Path, ...]:
+    raw_dirs: list[Path] = list(extra_dirs)
+    for raw_p in (manifest.trusted_manifest_path, manifest.approval_evidence_path):
+        if raw_p:
+            raw_dirs.append(Path(raw_p).resolve().parent)
+    return canonical_cleanup_state_dirs(*raw_dirs)
 
 
 class SelfDevelopmentDogfoodingCoordinator:
@@ -5121,4 +5887,385 @@ class SelfDevelopmentDogfoodingCoordinator:
             human_merge_approval_required=True,
             next_authorized_action=next_action,
             blockers=tuple(blockers),
+        )
+
+    def evaluate_ptm3_deterministic_release(
+        self,
+        *,
+        stable_candidate_config: StableCandidateConfig,
+        manifest: TrustedHarnessManifest,
+        contract: PTM3DeterministicReleaseContract,
+        task_id: str,
+        tests_summary: TestSummary,
+        import_origin_report: CandidateImportOriginReport,
+        verification_receipt: CandidateVerificationReceipt,
+        criterion_execution_receipts: Sequence[CriterionExecutionReceipt],
+        criterion_phase_id: str = "ptm3-release",
+        criterion_attempt: int = 1,
+        keyring: TrustedExecutionKeyring | None = None,
+        verify_stable_git_integrity: bool = True,
+        state_dirs: Sequence[Path] = (),
+        signed_acceptance: SignedPTM3CommanderReleaseAcceptance | None = None,
+        commander_hmac_key_path: Path | None = None,
+        expected_commander_id: str | None = None,
+        extra_forbidden_roots: Sequence[Path] = (),
+        required_finding_ids: Sequence[str] = (),
+        historical_review_records: Sequence[Mapping[str, Any]] = (),
+        now: datetime | None = None,
+    ) -> PTM3ReleaseQualificationResult:
+        """Evaluate PTM-3 deterministic Engine release contract without whole-engine AI PASS."""
+        s_root = Path(stable_candidate_config.stable_root).resolve()
+        c_root = Path(stable_candidate_config.candidate_worktree_root).resolve()
+        if s_root == c_root or s_root.is_relative_to(c_root) or c_root.is_relative_to(s_root):
+            raise ValueError("Stable root and Candidate worktree root must be disjoint")
+        if stable_candidate_config.allow_auto_promote_stable is not False:
+            raise ValueError("allow_auto_promote_stable must be False")
+
+        blockers: list[str] = []
+        assert_milestone_c_scope_authorized(
+            manifest.milestone_id,
+            phase_id=criterion_phase_id,
+            task_id=task_id,
+            approval_id=manifest.approval_id,
+            approval_evidence_path=manifest.approval_evidence_path,
+            project_id=manifest.project_id,
+            in_scope_paths=contract.changed_files,
+            milestone_trust_context=manifest.milestone_trust_context,
+            key_failure_out=blockers,
+        )
+        cand_sha = contract.candidate_sha
+        if manifest.milestone_id.strip().lower() != PTM3_RELEASE_MILESTONE:
+            blockers.append("INVALID_PTM3_MILESTONE")
+        if manifest.project_id != contract.project_id:
+            blockers.append("MANIFEST_PROJECT_MISMATCH")
+        if manifest.execution_backend != "docker_container":
+            blockers.append("UNSUPPORTED_PTM3_EXECUTION_BACKEND")
+        if not manifest.required_criterion_ids:
+            blockers.append("EMPTY_REQUIRED_CRITERIA")
+        if (
+            stable_candidate_config.candidate_sha != cand_sha
+            or stable_candidate_config.pinned_stable_sha != contract.pinned_stable_sha
+        ):
+            blockers.append("CANDIDATE_OR_STABLE_PIN_MISMATCH")
+
+        try:
+            verify_clean_git_checkout(
+                c_root,
+                expected_sha=cand_sha,
+                expected_branch=contract.source_branch,
+            )
+        except ValueError:
+            blockers.append("CANDIDATE_WORKTREE_DIRTY_OR_SHA_MISMATCH")
+
+        if not verify_stable_git_integrity:
+            blockers.append("STABLE_GIT_INTEGRITY_UNVERIFIED")
+        else:
+            try:
+                verify_clean_git_checkout(s_root, expected_sha=contract.pinned_stable_sha)
+            except ValueError:
+                blockers.append("STABLE_WORKTREE_MUTATED_OR_SHA_MISMATCH")
+
+        changed_file_objs: list[FileChange] = []
+        try:
+            diff_raw = git_read(
+                c_root,
+                "diff",
+                "--name-status",
+                "--no-renames",
+                contract.pinned_stable_sha,
+                cand_sha,
+            ).decode("utf-8")
+            observed_pairs: list[tuple[str, ChangeType]] = []
+            for raw_line in diff_raw.splitlines():
+                if not raw_line.strip():
+                    continue
+                status_tok, rel_tok = raw_line.split("\t", 1)
+                ct = (
+                    ChangeType.ADDED
+                    if status_tok.startswith("A")
+                    else ChangeType.DELETED
+                    if status_tok.startswith("D")
+                    else ChangeType.MODIFIED
+                )
+                observed_pairs.append((rel_tok.strip(), ct))
+            observed_changed = tuple(sorted({p for p, _ in observed_pairs}))
+            if observed_changed != contract.changed_files:
+                blockers.append("CHANGED_FILE_INVENTORY_MISMATCH")
+            changed_file_objs = [FileChange(path=p, change_type=ct) for p, ct in observed_pairs]
+        except ValueError:
+            blockers.append("CHANGED_FILE_INVENTORY_UNVERIFIED")
+            changed_file_objs = [
+                FileChange(path=p, change_type=ChangeType.MODIFIED) for p in contract.changed_files
+            ]
+
+        marker_dirs = _canonical_ptm3_cleanup_dirs(manifest, state_dirs)
+        if any(_criterion_unresolved_cleanup_marker(d).exists() for d in marker_dirs) or any(
+            rec.cleanup_status == "unresolved_cleanup" or rec.unresolved_container_name is not None
+            for rec in criterion_execution_receipts
+        ):
+            blockers.append("CONTAINER_CLEANUP_UNRESOLVED")
+
+        cand_src_root = (c_root / "src").resolve()
+        expected_pkg_root = (c_root / "src" / "aipc").resolve()
+        expected_cand_src = Path(import_origin_report.expected_candidate_src).resolve()
+        actual_imported_ok = _verify_candidate_imported_file(
+            import_origin_report.actual_imported_file,
+            c_root,
+            verification_receipt.isolation_mode,
+        )
+        if not import_origin_report.verified:
+            blockers.append(f"IMPORT_ORIGIN_UNVERIFIED:{import_origin_report.status_code}")
+        if (
+            not verification_receipt.passed
+            or verification_receipt.exit_code != 0
+            or verification_receipt.isolation_mode == "blocked"
+            or not verification_receipt.sanitized_env_verified
+        ):
+            blockers.append(f"VERIFICATION_FAILED:{verification_receipt.status_code}")
+        if verification_receipt.candidate_sha != cand_sha:
+            blockers.append("VERIFICATION_RECEIPT_SHA_MISMATCH")
+        if (
+            not verification_receipt.import_origin_verified
+            or verification_receipt.import_origin_report != import_origin_report
+            or expected_cand_src not in (cand_src_root, expected_pkg_root)
+            or not actual_imported_ok
+            or len(import_origin_report.leaked_stable_paths) > 0
+        ):
+            blockers.append("IMPORT_ORIGIN_WORKSPACE_MISMATCH")
+
+        # Verify controller-authenticated criteria deterministically without whole-engine AI review
+        criterion_results: list[CriterionResult] = []
+        declared_changed_set = frozenset(contract.changed_files)
+        for cid in manifest.required_criterion_ids:
+            nodes = manifest.criterion_test_nodes.get(cid, ())
+            if not nodes:
+                blockers.append(f"CRITERION_MISSING_NODES:{cid}")
+                continue
+            cid_ok = True
+            verified_nodes: list[str] = []
+            for exp_node in nodes:
+                try:
+                    retained_rec, _ = verify_authenticated_criterion_execution(
+                        manifest=manifest,
+                        workspace_root=c_root,
+                        candidate_sha=cand_sha,
+                        criterion_id=cid,
+                        task_id=task_id,
+                        phase_id=criterion_phase_id,
+                        attempt=criterion_attempt,
+                        expected_node=exp_node,
+                        keyring=keyring,
+                        declared_changed_files=declared_changed_set,
+                        is_bootstrap=(
+                            manifest.milestone_id in (BOOTSTRAP_MILESTONE, PTM3_RELEASE_MILESTONE)
+                        ),
+                        require_source_bound_receipts=True,
+                    )
+                    if not any(rec == retained_rec for rec in criterion_execution_receipts):
+                        cid_ok = False
+                    else:
+                        verified_nodes.append(retained_rec.test_node_id)
+                except ValueError:
+                    cid_ok = False
+            if not cid_ok:
+                blockers.append(f"CRITERION_UNVERIFIED:{cid}")
+            criterion_results.append(
+                CriterionResult(
+                    criterion_id=cid,
+                    status=CriterionStatus.PASS if cid_ok else CriterionStatus.FAIL,
+                    evidence=verified_nodes if cid_ok else [],
+                    notes="Controller-authenticated PTM-3 deterministic criterion check",
+                )
+            )
+
+        if "INVALID_COMMANDER_GRANT_KEY" not in blockers:
+            trusted_eval = self._validator.evaluate_candidate(
+                manifest=manifest,
+                workspace=c_root,
+                task_id=task_id,
+                candidate_sha=cand_sha,
+                changed_files=tuple(changed_file_objs),
+                tests_summary=tests_summary,
+                criterion_results=tuple(criterion_results)
+                if manifest.required_criterion_ids
+                else None,
+                verification_receipt=verification_receipt,
+                criterion_execution_receipts=tuple(criterion_execution_receipts),
+                keyring=keyring,
+                require_source_bound_receipts=True,
+                criterion_phase_id=criterion_phase_id,
+                criterion_attempt=criterion_attempt,
+            )
+            if not trusted_eval.passed:
+                code = trusted_eval.rejection_code or REWARD_HACKING_DETECTED
+                if code not in blockers:
+                    blockers.append(code)
+
+        if not contract.historical_review_outcomes_preserved:
+            blockers.append("HISTORICAL_REVIEW_OUTCOMES_NOT_PRESERVED")
+        blockers.extend(
+            _verify_ptm3_historical_reviews(
+                historical_review_records, contract.historical_review_pins
+            )
+        )
+
+        expected_qual_digest = compute_ptm3_qualification_digest(contract)
+        if not hmac.compare_digest(expected_qual_digest, contract.release_qualification_digest):
+            blockers.append("PTM3_QUALIFICATION_DIGEST_MISMATCH")
+
+        check_map = {check.check_id: check for check in contract.mandatory_checks}
+        verified_check_ids: list[str] = []
+        for req_id in PTM3_MANDATORY_CHECK_IDS:
+            rec = check_map.get(req_id)
+            if rec is None:
+                blockers.append(f"MISSING_MANDATORY_CHECK:{req_id}")
+                continue
+            if rec.status != "PASS":
+                blockers.append(f"FAILED_MANDATORY_CHECK:{req_id}")
+                continue
+            if not rec.exact_sha_bound or rec.candidate_sha != cand_sha:
+                blockers.append(f"STALE_MANDATORY_CHECK:{req_id}")
+                continue
+            art_doc, _, art_err = _load_verified_json_dict(rec.artifact_path, rec.artifact_sha256)
+            if art_err == "MISSING":
+                blockers.append(f"MISSING_CHECK_ARTIFACT:{req_id}")
+                continue
+            if art_err == "DIGEST":
+                blockers.append(f"CHECK_ARTIFACT_DIGEST_MISMATCH:{req_id}")
+                continue
+            if art_err is not None or art_doc is None:
+                blockers.append(f"INVALID_CHECK_ARTIFACT:{req_id}")
+                continue
+            content_blocker = _validate_ptm3_check_artifact(
+                rec, art_doc, cand_sha=cand_sha, contract=contract, manifest=manifest
+            )
+            if content_blocker is not None:
+                blockers.append(content_blocker)
+                continue
+            verified_check_ids.append(req_id)
+
+        if len(contract.advisory_reviews) > 4 or len(
+            {rev.invocation_number for rev in contract.advisory_reviews}
+        ) != len(contract.advisory_reviews):
+            blockers.append("ADVISORY_REVIEW_BUDGET_EXCEEDED")
+        for extra_rec in contract.mandatory_checks:
+            if extra_rec.status != "PASS":
+                blockers.append(f"FAILED_MANDATORY_CHECK:{extra_rec.check_id}")
+
+        auth_fids = tuple(
+            dict.fromkeys(str(f).strip() for f in required_finding_ids if str(f).strip())
+        )
+        if not auth_fids or not contract.required_finding_ids:
+            blockers.append("MISSING_REQUIRED_FINDING_INVENTORY")
+        elif set(auth_fids) != set(contract.required_finding_ids):
+            blockers.append("FINDING_INVENTORY_MISMATCH")
+        seen_fids: set[str] = set()
+        for disp in contract.finding_dispositions:
+            if disp.finding_id in seen_fids:
+                blockers.append(f"DUPLICATE_FINDING_DISPOSITION:{disp.finding_id}")
+            seen_fids.add(disp.finding_id)
+            if disp.disposition in ("OPEN_BLOCKING", "DISPUTED") or (
+                disp.blocking
+                and disp.disposition
+                not in ("RESOLVED", "VERIFIED_APPLICABLE", "PRESERVED_CHRONOLOGY")
+            ):
+                blockers.append(f"UNRESOLVED_FINDING:{disp.finding_id}")
+            elif (
+                disp.blocking
+                and disp.classification
+                in (
+                    "OPERATIONAL_CREDENTIAL_BOUNDARY_DEFECT",
+                    "OPERATIONAL_PROCESS_OWNERSHIP_DEFECT",
+                )
+                and disp.disposition != "RESOLVED"
+            ):
+                blockers.append(f"UNRESOLVED_FINDING:{disp.finding_id}")
+            elif disp.blocking and disp.disposition == "RESOLVED":
+                ref_doc, _, ref_err = _load_verified_json_dict(
+                    disp.evidence_ref, disp.evidence_sha256, relative_root=c_root
+                )
+                if (
+                    ref_err is not None
+                    or ref_doc is None
+                    or ref_doc.get("finding_id") != disp.finding_id
+                    or ref_doc.get("candidate_sha") != cand_sha
+                    or not _ptm3_json_passed(ref_doc)
+                ):
+                    blockers.append(f"MISSING_FINDING_RESOLUTION_EVIDENCE:{disp.finding_id}")
+        for req_fid in dict.fromkeys((*auth_fids, *contract.required_finding_ids)):
+            if req_fid not in seen_fids:
+                blockers.append(f"MISSING_REQUIRED_FINDING_DISPOSITION:{req_fid}")
+
+        dedup_blockers = tuple(dict.fromkeys(blockers))
+        commander_verified = False
+        if dedup_blockers:
+            release_state: PTM3ReleaseState = "QUALIFICATION_FAILED"
+            deterministic_passed = False
+            next_action: PTM3NextAuthorizedAction = "HALT_ON_BLOCKER"
+        elif signed_acceptance is None:
+            release_state = "READY_FOR_COMMANDER_ACCEPTANCE"
+            deterministic_passed = True
+            next_action = "COMMANDER_RELEASE_ACCEPTANCE"
+        else:
+            trust_ctx = manifest.milestone_trust_context
+            effective_key_path = (
+                trust_ctx.hmac_key_path
+                if (trust_ctx is not None and trust_ctx.hmac_key_path is not None)
+                else commander_hmac_key_path
+            )
+            if trust_ctx is None or effective_key_path is None:
+                dedup_blockers = (*dedup_blockers, "MISSING_COMMANDER_VERIFICATION_KEY")
+                release_state = "QUALIFICATION_FAILED"
+                deterministic_passed = False
+                next_action = "HALT_ON_BLOCKER"
+            elif (
+                expected_commander_id is not None
+                and expected_commander_id != trust_ctx.expected_commander_id
+            ) or (
+                trust_ctx.hmac_key_path is not None
+                and commander_hmac_key_path is not None
+                and Path(commander_hmac_key_path).resolve() != trust_ctx.hmac_key_path.resolve()
+            ):
+                dedup_blockers = (*dedup_blockers, "COMMANDER_TRUST_MISMATCH")
+                release_state = "QUALIFICATION_FAILED"
+                deterministic_passed = False
+                next_action = "HALT_ON_BLOCKER"
+            else:
+                try:
+                    verify_ptm3_commander_acceptance(
+                        signed_acceptance,
+                        key_path=effective_key_path,
+                        forbidden_roots=(
+                            c_root,
+                            s_root,
+                            *trust_ctx.excluded_roots,
+                            *extra_forbidden_roots,
+                        ),
+                        expected_commander_id=trust_ctx.expected_commander_id,
+                        contract=contract,
+                        now=now,
+                    )
+                    commander_verified = True
+                    release_state = "RELEASE_ACCEPTED"
+                    deterministic_passed = True
+                    next_action = "HUMAN_MANUAL_STABLE_PROMOTION"
+                except ValueError:
+                    dedup_blockers = (*dedup_blockers, "INVALID_COMMANDER_ACCEPTANCE")
+                    release_state = "QUALIFICATION_FAILED"
+                    deterministic_passed = False
+                    next_action = "HALT_ON_BLOCKER"
+
+        return PTM3ReleaseQualificationResult(
+            project_id=contract.project_id,
+            release_id=contract.release_id,
+            candidate_sha=cand_sha,
+            pinned_stable_sha=contract.pinned_stable_sha,
+            release_state=release_state,
+            deterministic_qualification_passed=deterministic_passed,
+            commander_acceptance_verified=commander_verified,
+            historical_review_outcomes_preserved=contract.historical_review_outcomes_preserved,
+            release_qualification_digest=contract.release_qualification_digest,
+            next_authorized_action=next_action,
+            verified_check_ids=tuple(verified_check_ids),
+            blockers=dedup_blockers,
         )

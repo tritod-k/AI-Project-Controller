@@ -32,6 +32,9 @@ from aipc.review.models import (
     BootstrapReviewPreparation,
     BoundReview,
     Digest,
+    PTM3CommanderReleaseAcceptance,
+    PTM3DeterministicReleaseContract,
+    SignedPTM3CommanderReleaseAcceptance,
 )
 
 if TYPE_CHECKING:
@@ -918,3 +921,97 @@ def build_bootstrap_evidence(
         with (target / name).open("xb") as stream:
             stream.write(raw)
     return prepared
+
+
+PTM3_MANDATORY_CHECK_IDS: tuple[str, ...] = (
+    "clean_candidate_checkout_and_isolation",
+    "changed_file_inventory",
+    "functional_and_critical_regression_suite",
+    "native_supported_workflow_integration",
+    "exact_sha_github_ci",
+    "docker_py312_verification",
+    "docker_py313_verification",
+    "windows_regression_verification",
+    "controller_authenticated_criteria",
+    "historical_d03_and_delta_verification",
+    "persistent_queue_ledger_state_and_accounting",
+    "credential_and_signing_protection",
+    "process_cleanup_ownership",
+    "active_root_final04",
+    "isolated_backup_and_restore",
+)
+
+
+def compute_ptm3_qualification_digest(contract: PTM3DeterministicReleaseContract) -> str:
+    """Compute the canonical SHA-256 over the PTM-3 contract excluding the outer digest."""
+    payload = contract.model_dump(mode="json")
+    payload.pop("release_qualification_digest", None)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def sign_ptm3_commander_acceptance(
+    acceptance: PTM3CommanderReleaseAcceptance,
+    key_path: Path,
+    *,
+    forbidden_roots: tuple[Path, ...],
+) -> SignedPTM3CommanderReleaseAcceptance:
+    """Operator-owned HMAC signing function for final PTM-3 Commander release acceptance."""
+    from aipc.controller.milestone_authorization import load_operator_hmac_key
+
+    validated = PTM3CommanderReleaseAcceptance.model_validate(acceptance)
+    key = load_operator_hmac_key(key_path, forbidden_roots=forbidden_roots)
+    mac = hmac.digest(
+        key,
+        b"AIPC_PTM3_COMMANDER_RELEASE_ACCEPTANCE_V1\0" + _canonical(validated),
+        "sha256",
+    ).hex()
+    return SignedPTM3CommanderReleaseAcceptance(acceptance=validated, hmac_sha256=mac)
+
+
+def verify_ptm3_commander_acceptance(
+    signed: SignedPTM3CommanderReleaseAcceptance,
+    *,
+    key_path: Path,
+    forbidden_roots: tuple[Path, ...],
+    expected_commander_id: str,
+    contract: PTM3DeterministicReleaseContract,
+    now: datetime | None = None,
+) -> PTM3CommanderReleaseAcceptance:
+    """Verify Commander HMAC release acceptance against the exact PTM-3 contract."""
+    from aipc.controller.errors import ControllerError
+    from aipc.controller.milestone_authorization import load_operator_hmac_key
+    from aipc.domain.errors import StateError
+
+    parsed = SignedPTM3CommanderReleaseAcceptance.model_validate(signed)
+    acceptance = parsed.acceptance
+    expected_qual_digest = compute_ptm3_qualification_digest(contract)
+    if not hmac.compare_digest(expected_qual_digest, contract.release_qualification_digest):
+        raise ValueError("PTM-3 qualification digest does not match canonical contract")
+    try:
+        key = load_operator_hmac_key(key_path, forbidden_roots=forbidden_roots)
+    except (ControllerError, StateError) as exc:
+        raise ValueError("PTM-3 acceptance HMAC key rejected by key policy") from exc
+    expected_mac = hmac.digest(
+        key,
+        b"AIPC_PTM3_COMMANDER_RELEASE_ACCEPTANCE_V1\0" + _canonical(acceptance),
+        "sha256",
+    ).hex()
+    check_now = datetime.now(UTC) if now is None else now
+    if (
+        not hmac.compare_digest(parsed.hmac_sha256, expected_mac)
+        or acceptance.commander_id != expected_commander_id
+        or not acceptance.accepted_at <= check_now < acceptance.expires_at
+        or acceptance.project_id != contract.project_id
+        or acceptance.release_id != contract.release_id
+        or acceptance.candidate_sha != contract.candidate_sha
+        or acceptance.pinned_stable_sha != contract.pinned_stable_sha
+        or not hmac.compare_digest(
+            acceptance.release_qualification_digest, contract.release_qualification_digest
+        )
+        or acceptance.allow_auto_promote_stable is not False
+    ):
+        raise ValueError("invalid, expired, or mismatched PTM-3 Commander release acceptance")
+    return acceptance

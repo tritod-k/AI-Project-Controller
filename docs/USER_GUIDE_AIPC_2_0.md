@@ -211,3 +211,18 @@ git -C H:\AIPC_Workspace\stable_c rev-parse HEAD
 ```
 
 Then run a read-only smoke check (`--providers` and `--multi-status`) from `H:\AIPC_Workspace\stable_c`.
+
+---
+
+## 11. PTM-3 Engine Release Qualification vs. Runtime Task Review
+
+Under [PTM-3](AIPC_V1_4_1_PERSONAL_TRUSTED_MODE_ADDENDUM_PTM3.md):
+
+- **Engine Release Qualification vs. Runtime Task Review:** Engine release qualification uses deterministic verification (`SelfDevelopmentDogfoodingCoordinator.evaluate_ptm3_deterministic_release`) across 15 exact-source checks plus authenticated Commander HMAC acceptance (`sign_ptm3_commander_acceptance` / `verify_ptm3_commander_acceptance`). Runtime downstream projects executed via `--run-approved-plan` retain mandatory fresh independent Reviewer (`IndependentSubscriptionReviewerGate`), native `PhaseGate`, CISL container verification, and bounded correction budgets.
+- **Continuous Development Authorization & Impact-Based Testing:** Within one Commander-approved stabilization plan, Engine stabilization uses L1 Targeted, L2 Impact, and L3 Native Integration testing during development with up to 4 scoped advisory Development Reviews (cross-provider Codex preferred), followed by L4 Final Full Regression on the frozen Candidate SHA. Individual Bootstrap HMAC signing is not used for advisory development reviews; no new Bootstrap Review #12 is authorized.
+- **Supported & Unsupported Entry Points:**
+  - Supported runtime execution: `python -m aipc --run-approved-plan <SPEC_JSON>` (via `tools.sanitized_exec`), `--run-review-recovery`, `--multi-status --projects-root`, `--inspect-recovery`, and `python -m aipc.project.workspace_git_checkpoint`.
+  - Supported release qualification: `SelfDevelopmentDogfoodingCoordinator.evaluate_ptm3_deterministic_release(...)` (`v141-ptm3-release`).
+  - Unsupported: bypassing `tools.sanitized_exec`, invoking protected Bootstrap acceptance without Commander authority, or auto-promoting `stable_c/`.
+- **Process Cleanup Failure Handling (`CONTAINER_CLEANUP_UNRESOLVED`):** If Docker timeout cleanup (`rm -f` followed by `inspect`) fails or cannot confirm removal, AIPC writes `unresolved_container_cleanup.json` in project state, immediately halts CISL / criterion execution, marks Queue/ProjectState `BLOCKED`, and rejects conflicting execution or phase advancement until Commander reconciliation.
+- **Operating Restrictions & Residual Risks:** PTM-3 applies exclusively to Commander-approved private trusted repositories and personal projects; `docker_container` criteria emit `deterministic_isolated_execution_evidence` rather than adversarial in-process sandboxing against malicious Python code.
