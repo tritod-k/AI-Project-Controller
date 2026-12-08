@@ -952,6 +952,7 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
     ack["expected_commander_id"] = "K.TRITOD"
     accepted = coord.evaluate_ptm3_deterministic_release(contract=contract, **ack, **bk)
     assert accepted.release_state == "RELEASE_ACCEPTED" and accepted.commander_acceptance_verified
+    assert not accepted.auto_promote_stable_performed
     vk = {"key_path": fx.hmac_key, "forbidden_roots": (cand, stable)}
     vk["expected_commander_id"] = "K.TRITOD"
     with pytest.raises(ValueError, match="digest"):
@@ -964,12 +965,42 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
     assert "INVALID_COMMANDER_ACCEPTANCE" in _blk(
         contract, signed_acceptance=_up(signed, hmac_sha256="f" * 64)
     )
+    unrelated = rboot.sign_ptm3_commander_acceptance(
+        signed.acceptance, other_key, forbidden_roots=(cand, stable)
+    )
+    assert "INVALID_COMMANDER_ACCEPTANCE" in _blk(contract, signed_acceptance=unrelated)
+    assert "COMMANDER_TRUST_MISMATCH" in _blk(
+        contract, signed_acceptance=signed, expected_commander_id="fixture-other-commander"
+    )
+    assert "INVALID_COMMANDER_ACCEPTANCE" in _blk(
+        contract, signed_acceptance=signed, now=signed.acceptance.expires_at
+    )
     k_ctx = _up(fx.manifest.milestone_trust_context, hmac_key_path=None)
     k_rec = fx.run_crit(k_m := fx.mk_m(priv / "k-harness.json", k_ctx), cs)
-    for kp in (priv / "missing.key", cand / "src" / "aipc" / "sample.py"):
-        ka = {"manifest": k_m, "criterion_execution_receipts": k_rec}
-        ka.update(signed_acceptance=signed, commander_hmac_key_path=kp)
-        assert "INVALID_COMMANDER_ACCEPTANCE" in _blk(contract, **ka)
+    keyless = {"manifest": k_m, "criterion_execution_receipts": k_rec}
+    readiness = coord.evaluate_ptm3_deterministic_release(contract=contract, **{**bk, **keyless})
+    assert readiness.release_state == "READY_FOR_COMMANDER_ACCEPTANCE"
+    assert (
+        not readiness.commander_acceptance_verified and not readiness.auto_promote_stable_performed
+    )
+    with patch.object(tah, "verify_ptm3_commander_acceptance") as verifier:
+        blockers = _blk(contract, **keyless, **ack)
+        verifier.assert_not_called()
+    assert "MISSING_COMMANDER_VERIFICATION_KEY" in blockers
+    assert "MISSING_COMMANDER_VERIFICATION_KEY" in _blk(
+        contract, signed_acceptance=signed, **keyless
+    )
+    assert "MISSING_COMMANDER_VERIFICATION_KEY" in _blk(
+        contract, signed_acceptance=unrelated, commander_hmac_key_path=other_key, **keyless
+    )
+    forbidden_ctx = _up(
+        fx.manifest.milestone_trust_context, hmac_key_path=cand / "src" / "aipc" / "sample.py"
+    )
+    assert "INVALID_COMMANDER_GRANT_KEY" in _blk(
+        contract,
+        signed_acceptance=signed,
+        manifest=_up(fx.manifest, milestone_trust_context=forbidden_ctx),
+    )
 
     assert "CANDIDATE_WORKTREE_DIRTY_OR_SHA_MISMATCH" in _blk(
         _redigest(source_branch="wrong-branch")

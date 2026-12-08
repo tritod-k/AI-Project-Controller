@@ -6211,12 +6211,8 @@ class SelfDevelopmentDogfoodingCoordinator:
             next_action = "COMMANDER_RELEASE_ACCEPTANCE"
         else:
             trust_ctx = manifest.milestone_trust_context
-            effective_key_path = (
-                trust_ctx.hmac_key_path
-                if (trust_ctx is not None and trust_ctx.hmac_key_path is not None)
-                else commander_hmac_key_path
-            )
-            if trust_ctx is None or effective_key_path is None:
+            trusted_key_path = trust_ctx.hmac_key_path if trust_ctx is not None else None
+            if trust_ctx is None or trusted_key_path is None:
                 dedup_blockers = (*dedup_blockers, "MISSING_COMMANDER_VERIFICATION_KEY")
                 release_state = "QUALIFICATION_FAILED"
                 deterministic_passed = False
@@ -6225,9 +6221,8 @@ class SelfDevelopmentDogfoodingCoordinator:
                 expected_commander_id is not None
                 and expected_commander_id != trust_ctx.expected_commander_id
             ) or (
-                trust_ctx.hmac_key_path is not None
-                and commander_hmac_key_path is not None
-                and Path(commander_hmac_key_path).resolve() != trust_ctx.hmac_key_path.resolve()
+                commander_hmac_key_path is not None
+                and Path(commander_hmac_key_path).resolve() != trusted_key_path.resolve()
             ):
                 dedup_blockers = (*dedup_blockers, "COMMANDER_TRUST_MISMATCH")
                 release_state = "QUALIFICATION_FAILED"
@@ -6237,7 +6232,7 @@ class SelfDevelopmentDogfoodingCoordinator:
                 try:
                     verify_ptm3_commander_acceptance(
                         signed_acceptance,
-                        key_path=effective_key_path,
+                        key_path=trusted_key_path,
                         forbidden_roots=(
                             c_root,
                             s_root,
