@@ -806,6 +806,31 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
     def _blk(c2, **ex):
         return coord.evaluate_ptm3_deterministic_release(contract=c2, **{**bk, **ex}).blockers
 
+    # These records are test fixtures and never enter the operational review history.
+    reviews = tuple(
+        rmod.PTM3AdvisoryReviewRecord(
+            invocation_number=number,
+            provider="fixture-provider",
+            model="fixture-model",
+            session_id=f"fixture-session-{number}",
+            independence_level="reduced_independence",
+            reviewed_revision=cs,
+            review_scope="Fixture for the PTM-3 advisory ceiling",
+            outcome="FINDINGS_REPORTED",
+            receipt_sha256="a" * 64,
+        )
+        for number in range(1, 7)
+    )
+    five = _redigest(advisory_reviews=reviews[:5])
+    assert _blk(five) == ()
+    budget_error = "ADVISORY_REVIEW_BUDGET_EXCEEDED"
+    for unauthorized in (reviews, (*reviews[:4], reviews[0]), (reviews[5],)):
+        assert budget_error in _blk(_redigest(advisory_reviews=unauthorized))
+    updated_review = _up(reviews[4], session_id="different-fixture-session")
+    assert "PTM3_QUALIFICATION_DIGEST_MISMATCH" in _blk(
+        _up(five, advisory_reviews=(*reviews[:4], updated_review))
+    )
+
     def _art_c(cid: str, payload: dict[str, object]):
         sha_p = _jw(p := priv / f"bad_{cid}.json", payload)
         up = [

@@ -27,6 +27,10 @@ PTM-3 preserves all historical PTM-1/PTM-2 signed records, Review #10 (`REVISE`,
 
 ---
 
+### Commander amendment — 2026-12-08
+
+The original PTM-3 stabilization authorization covered four advisory Development Reviews. All four invocations and their findings remain in the release history. For this bounded v1.4.1 Engine closeout, Commander K.TRITOD ratified a cumulative ceiling of five and authorized one additional scoped re-review, Review #5. The final qualification binds the genuine records for invocations 1 through 5 into the existing digest and Commander acceptance. Runtime Reviewer authority, Worker budgets, PhaseGate, and CISL retain their existing rules. Historical Bootstrap authority remains exhausted.
+
 ## 3. Separation of Three Review & Qualification Functions
 
 1. **Development Review (Advisory):** Scoped to approved development changes, defect fixes, regressions, and operational risks. Uses fresh isolated read-only sessions (preferring cross-provider Codex when available; `reduced_independence` recorded if same-provider). Advisory only — reviewers have zero authority to edit files, dispatch Workers, mutate Queue/Ledger/ProjectState, advance phases, accept the release, merge, or promote Stable.

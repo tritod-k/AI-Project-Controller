@@ -6144,9 +6144,12 @@ class SelfDevelopmentDogfoodingCoordinator:
                 continue
             verified_check_ids.append(req_id)
 
-        if len(contract.advisory_reviews) > 4 or len(
-            {rev.invocation_number for rev in contract.advisory_reviews}
-        ) != len(contract.advisory_reviews):
+        advisory_invocations = {review.invocation_number for review in contract.advisory_reviews}
+        if (
+            len(contract.advisory_reviews) > 5
+            or len(advisory_invocations) != len(contract.advisory_reviews)
+            or any(number > 5 for number in advisory_invocations)
+        ):
             blockers.append("ADVISORY_REVIEW_BUDGET_EXCEEDED")
         for extra_rec in contract.mandatory_checks:
             if extra_rec.status != "PASS":
