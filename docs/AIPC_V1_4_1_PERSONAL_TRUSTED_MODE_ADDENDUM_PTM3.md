@@ -31,6 +31,19 @@ PTM-3 preserves all historical PTM-1/PTM-2 signed records, Review #10 (`REVISE`,
 
 The original PTM-3 stabilization authorization covered four advisory Development Reviews. All four invocations and their findings remain in the release history. For this bounded v1.4.1 Engine closeout, Commander K.TRITOD ratified a cumulative ceiling of five and authorized one additional scoped re-review, Review #5. The final qualification binds the genuine records for invocations 1 through 5 into the existing digest and Commander acceptance. Runtime Reviewer authority, Worker budgets, PhaseGate, and CISL retain their existing rules. Historical Bootstrap authority remains exhausted.
 
+### Commander decision — practical single-owner release, 2026-12-08
+
+K.TRITOD approved a narrower assurance scope for the existing v1.4.1 PTM-3 release. Actual operational defects still require correction, particularly shared cleanup ownership and recurring Windows Git observation failures. Mandatory functional verification, the independent Runtime Task Reviewer, PhaseGate, CISL, runtime authorization, credential protection, recovery, and manual promotion retain their existing rules.
+
+| Finding group | Release handling |
+|---|---|
+| A · Mandatory receipt provenance | Retain the native integrity checks and actual CI results, execution logs and verification records. The Commander inspects those sources for acceptance. Generalized provenance infrastructure is deferred. |
+| B · Approved criterion inventory | The Commander inspects the exact criterion inventory for the final Candidate and uses the existing authenticated grant and manifest. Missing approval or unsupported criteria block execution. |
+| C · Shared cleanup ownership | Operational defect. Correct and verify the shared lock and marker lifecycle for single-phase and multi-phase execution. |
+| D · Finding inventory | Maintain all 37 historical findings, their original severities, their current dispositions and their evidence. The Commander inspects the inventory. Generalized automated finding assurance is deferred. |
+
+Deferred work is an explicit residual assurance limitation and does not count as an implemented correction. Qualification still requires actual exact-source execution evidence, native verification, the single remaining scoped advisory review, and authenticated Commander acceptance.
+
 ## 3. Separation of Three Review & Qualification Functions
 
 1. **Development Review (Advisory):** Scoped to approved development changes, defect fixes, regressions, and operational risks. Uses fresh isolated read-only sessions (preferring cross-provider Codex when available; `reduced_independence` recorded if same-provider). Advisory only — reviewers have zero authority to edit files, dispatch Workers, mutate Queue/Ledger/ProjectState, advance phases, accept the release, merge, or promote Stable.

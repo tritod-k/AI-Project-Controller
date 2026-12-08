@@ -1057,7 +1057,8 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
         nonlocal crit_seen
         if argv and argv[0] == "docker" and argv[1] == "run":
             crit_seen = True
-            ck = {"turn_id": "t-overlap", "state_root": rt_cisl}
+            phase_root = rt_cisl / "phases" / "phase-01"
+            ck = {"turn_id": "t-overlap", "state_root": phase_root}
             ck.update(docker_checker=lambda **_: {"qualified": True})
             ck["subprocess_runner"] = _docker_stub("ok", ok_out="1 passed\n")
             res_c = at.run_cisl_container_snapshot_verifier(cand, ["python3 -m pytest -q"], **ck)

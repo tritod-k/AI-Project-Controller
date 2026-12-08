@@ -19,6 +19,7 @@ from aipc.agents.models import AgentCapabilities, RawAgentResult, RunStatus
 from aipc.domain.errors import EvidencePathError
 from aipc.domain.models import AgentResult, TestSummary
 from aipc.evidence.models import ContainerSnapshotVerificationReceipt
+from aipc.evidence.native_verification import canonical_cleanup_state_dirs
 from aipc.evidence.paths import authorized_root
 from aipc.evidence.test_parser import PytestResultParser
 from aipc.hardening.env_isolation import (
@@ -681,7 +682,9 @@ def run_cisl_container_snapshot_verifier(
 ) -> ContainerSnapshotVerificationReceipt:
     """Execute the 5-step CISL01 immutable snapshot & tmpfs Linux Docker verification flow."""
     ws_real = workspace.resolve()
-    if state_root is not None and _unresolved_cleanup_marker_path(state_root).exists():
+    ownership_dirs = canonical_cleanup_state_dirs(state_root) if state_root is not None else ()
+    ownership_root = ownership_dirs[0] if ownership_dirs else None
+    if any(_unresolved_cleanup_marker_path(path).exists() for path in ownership_dirs):
         return _cisl_fail_receipt(
             error_code="CONTAINER_CLEANUP_UNRESOLVED",
             container_image=container_image,
@@ -1006,7 +1009,7 @@ def run_cisl_container_snapshot_verifier(
 
         def _cleanup_fail(prefix: str = "") -> tuple[bool, str]:
             return _cleanup_or_mark_cisl_failure(
-                state_root=state_root,
+                state_root=ownership_root,
                 runtime_bin=runtime_bin,
                 container_name=container_name,
                 sanitized_env=sanitized_env,
@@ -1019,7 +1022,7 @@ def run_cisl_container_snapshot_verifier(
 
         try:
             with contextlib.ExitStack() as lock_stack:
-                if state_root is not None:
+                if ownership_root is not None:
                     from aipc.project.workspace_git_checkpoint import (
                         WorkspaceGitQuiescenceError,
                         acquire_controller_lock,
@@ -1028,21 +1031,24 @@ def run_cisl_container_snapshot_verifier(
                     try:
                         lock_stack.enter_context(
                             acquire_controller_lock(
-                                state_root / "unresolved_container_cleanup.lock"
+                                ownership_root / "unresolved_container_cleanup.lock"
                             )
                         )
                     except WorkspaceGitQuiescenceError as exc:
                         return _fail_cisl(
                             "CONTAINER_CLEANUP_UNRESOLVED", f"CONTAINER_CLEANUP_UNRESOLVED: {exc}"
                         )
-                    if _unresolved_cleanup_marker_path(state_root).exists():
+                    if any(
+                        _unresolved_cleanup_marker_path(path).exists()
+                        for path in canonical_cleanup_state_dirs(ownership_root)
+                    ):
                         return _fail_cisl(
                             "CONTAINER_CLEANUP_UNRESOLVED",
                             "CONTAINER_CLEANUP_UNRESOLVED: existing unresolved container cleanup "
                             "marker requires Commander reconciliation",
                         )
                     _persist_unresolved_cleanup_marker(
-                        state_root,
+                        ownership_root,
                         container_name=container_name,
                         turn_id=safe_turn_id,
                         container_runtime=container_runtime,
@@ -1078,7 +1084,7 @@ def run_cisl_container_snapshot_verifier(
                 except OSError as exc:
                     cleanup_ok, cleanup_detail = _cleanup_fail(f"oserror={exc}")
                     post_hashes = _hash_workspace_files(ws_real)
-                    if state_root is not None and not cleanup_ok:
+                    if ownership_root is not None and not cleanup_ok:
                         return _fail_cisl(
                             "CONTAINER_CLEANUP_UNRESOLVED",
                             f"CONTAINER_CLEANUP_UNRESOLVED: container={container_name}; "
@@ -1093,7 +1099,7 @@ def run_cisl_container_snapshot_verifier(
                 except BaseException as exc:
                     _cleanup_fail(f"interrupted={exc}")
                     raise
-                if state_root is not None:
+                if ownership_root is not None:
                     if res.returncode < 0 or res.returncode in (125, 126, 127):
                         cleanup_ok, cleanup_detail = _cleanup_fail(f"rc={res.returncode}")
                         if not cleanup_ok:
@@ -1104,7 +1110,7 @@ def run_cisl_container_snapshot_verifier(
                                 _hash_workspace_files(ws_real),
                             )
                     else:
-                        _unresolved_cleanup_marker_path(state_root).unlink(missing_ok=True)
+                        _unresolved_cleanup_marker_path(ownership_root).unlink(missing_ok=True)
         except OSError as exc:
             return _fail_cisl(
                 CONTAINER_VERIFIER_UNAVAILABLE,
