@@ -1,6 +1,5 @@
 """Fixed read-only Git commands. Never run worker-provided command strings."""
 
-import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -9,6 +8,7 @@ from pathlib import Path
 from aipc.domain.errors import EvidencePathError, GitEvidenceError
 from aipc.domain.models import FileChange
 from aipc.evidence.models import GitEvidence
+from aipc.evidence.native_verification import build_git_child_env
 from aipc.evidence.paths import relative_path
 
 
@@ -45,7 +45,7 @@ def _run(
             capture_output=True,
             timeout=15,
             check=False,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"},
+            env=build_git_child_env(read_standard_config=True),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitEvidenceError("Git command unavailable or timed out") from exc

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from aipc.domain.models import AgentResult, TaskRequest
+from aipc.evidence.native_verification import build_git_child_env
 
 
 def api():
@@ -55,7 +56,12 @@ def update(inputs, **changes):
 
 
 def git(root, *args):
-    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True)
+    result = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        check=True,
+        env=build_git_child_env(read_standard_config=True),
+    )
     return result.stdout
 
 
@@ -219,6 +225,18 @@ def test_clean_git(inputs, tmp_path, repo):
     assert bundle.git.head == git(repo, "rev-parse", "HEAD").decode().strip()
     assert bundle.git.branch == "fixture" and bundle.git.changes == ()
     assert (directory(tmp_path) / "git.diff").read_bytes() == b""
+
+
+def test_git_observation_ignores_incomplete_ambient_git_config(inputs, tmp_path, repo, monkeypatch):
+    expected_head = git(repo, "rev-parse", "HEAD").decode().strip()
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+    monkeypatch.delenv("GIT_CONFIG_VALUE_0", raising=False)
+
+    bundle = collect(inputs, tmp_path)
+
+    assert bundle.git.status == "collected"
+    assert bundle.git.head == expected_head
 
 
 def test_git_changes_and_read_only_index(inputs, tmp_path, repo):

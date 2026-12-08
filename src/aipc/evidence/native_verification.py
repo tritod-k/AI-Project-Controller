@@ -47,20 +47,22 @@ _ALLOWED_GIT_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
-def build_git_child_env() -> dict[str, str]:
-    """Return a minimal allowlisted Git env free of credentials and GIT_* overrides."""
+def build_git_child_env(*, read_standard_config: bool = False) -> dict[str, str]:
+    """Allowlist the child environment and optionally keep ordinary Git config files."""
     from aipc.hardening.env_isolation import assert_child_env_isolated, build_sanitized_child_env
 
     sanitized = build_sanitized_child_env(os.environ)
     env = {key: value for key, value in sanitized.items() if key.upper() in _ALLOWED_GIT_ENV_KEYS}
     env.update(
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_SYSTEM=os.devnull,
         GIT_OPTIONAL_LOCKS="0",
         GIT_NO_LAZY_FETCH="1",
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_TERMINAL_PROMPT="0",
     )
+    if not read_standard_config:
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+    elif "XDG_CONFIG_HOME" in sanitized:
+        env["XDG_CONFIG_HOME"] = sanitized["XDG_CONFIG_HOME"]
     assert_child_env_isolated(env)
     return env
 
