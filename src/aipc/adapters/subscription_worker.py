@@ -40,6 +40,8 @@ from aipc.adapters.gemini.antigravity_transport import (
     DEFAULT_CISL_VERIFIER_IMAGE,
     DENY_RULES,
     ContainerSnapshotVerificationReceipt,
+    _CISLCleanupLease,
+    _reserve_cisl_cleanup,
     check_build_config_mutations,
     find_agy_executable,
     run_cisl_container_snapshot_verifier,
@@ -1080,18 +1082,17 @@ def _cleanup_owner_turn(authority_sha: str, task_id: str, attempt: Any) -> str:
 
 
 def _guard_cleanup_marker_writes(writer: Callable[..., None]) -> Callable[..., None]:
-    from aipc.project.workspace_git_checkpoint import (
-        WorkspaceGitQuiescenceError,
-        acquire_controller_lock,
-    )
+    from aipc.project.workspace_git_checkpoint import WorkspaceGitQuiescenceError
 
     @functools.wraps(writer)
-    def guarded(dirs: Sequence[Path], **kwargs: Any) -> None:
+    def guarded(
+        dirs: Sequence[Path], *, cleanup_lease: _CISLCleanupLease | None = None, **kwargs: Any
+    ) -> None:
         roots = canonical_cleanup_state_dirs(*dirs)
         if not roots:
             return
         try:
-            with acquire_controller_lock(roots[0] / "unresolved_container_cleanup.lock"):
+            with _reserve_cisl_cleanup(roots[0], cleanup_lease):
                 if not any((p / "unresolved_container_cleanup.json").exists() for p in roots):
                     writer(dirs, **kwargs)
         except WorkspaceGitQuiescenceError:
@@ -1147,6 +1148,7 @@ class AntigravitySubscriptionWorkerAutomation:
         worker_invoker: WorkerInvokerCallable | None = None,
         command_runner: ValidationCommandCallable | None = None,
         cisl_verifier: Callable[..., ContainerSnapshotVerificationReceipt] | None = None,
+        cleanup_lease: _CISLCleanupLease | None = None,
         base_env: Mapping[str, str] | None = None,
     ) -> None:
         self._config = SubscriptionWorkerConfig.model_validate(config)
@@ -1154,6 +1156,7 @@ class AntigravitySubscriptionWorkerAutomation:
         self._worker_invoker = worker_invoker
         self._command_runner = command_runner or _default_validation_command_runner
         self._cisl_verifier = cisl_verifier or run_cisl_container_snapshot_verifier
+        self._cleanup_lease = cleanup_lease
         self._base_env = base_env
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancelled_task_ids: set[str] = set()
@@ -2874,6 +2877,7 @@ class AntigravitySubscriptionWorkerAutomation:
                             _canonical_cleanup_state_dirs_for_config(self._config),
                             task=task,
                             detail=cisl_receipt.log_text or err_msg,
+                            cleanup_lease=self._cleanup_lease,
                         )
                     return self._build_outcome(
                         task=task,

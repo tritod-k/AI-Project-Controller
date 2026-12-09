@@ -10,8 +10,9 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
+from threading import get_ident
 from typing import Literal
 from uuid import uuid4
 
@@ -31,6 +32,10 @@ from aipc.hardening.errors import SecretExposureError
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.normalization.context import NormalizationContext
 from aipc.normalization.validation import validate_agent_result
+from aipc.project.workspace_git_checkpoint import (
+    WorkspaceGitQuiescenceError,
+    acquire_controller_lock,
+)
 from aipc.storage.json_store import _unique_object
 
 from .config import GeminiAdapterConfig
@@ -548,6 +553,41 @@ def _cleanup_and_verify_cisl_container(
     return False, detail
 
 
+class _CISLCleanupLease:
+    __slots__ = ()
+
+
+_ACTIVE_CISL_LEASES: dict[_CISLCleanupLease, tuple[Path, int, int]] = {}
+
+
+def _valid_cisl_cleanup_lease(lease: _CISLCleanupLease, root: Path | None) -> bool:
+    return type(lease) is _CISLCleanupLease and _ACTIVE_CISL_LEASES.get(lease) == (
+        root,
+        os.getpid(),
+        get_ident(),
+    )
+
+
+@contextlib.contextmanager
+def _reserve_cisl_cleanup(
+    state_root: Path, lease: _CISLCleanupLease | None = None
+) -> Iterator[_CISLCleanupLease]:
+    """Claim the canonical lock or use its verified, live, in-process owner."""
+    root = canonical_cleanup_state_dirs(state_root)[0]
+    if lease is not None:
+        if not _valid_cisl_cleanup_lease(lease, root):
+            raise WorkspaceGitQuiescenceError("Cleanup lease is not active for the canonical root")
+        yield lease
+        return
+    with acquire_controller_lock(root / "unresolved_container_cleanup.lock"):
+        owner = _CISLCleanupLease()
+        _ACTIVE_CISL_LEASES[owner] = (root, os.getpid(), get_ident())
+        try:
+            yield owner
+        finally:
+            del _ACTIVE_CISL_LEASES[owner]
+
+
 def _unresolved_cleanup_marker_path(state_root: Path) -> Path:
     return state_root / "unresolved_container_cleanup.json"
 
@@ -666,6 +706,7 @@ def run_cisl_container_snapshot_verifier(
     *,
     turn_id: str | None = None,
     state_root: Path | None = None,
+    cleanup_lease: _CISLCleanupLease | None = None,
     container_image: str = DEFAULT_CISL_VERIFIER_IMAGE,
     container_runtime: str = "docker",
     timeout_seconds: int = 120,
@@ -684,6 +725,13 @@ def run_cisl_container_snapshot_verifier(
     ws_real = workspace.resolve()
     ownership_dirs = canonical_cleanup_state_dirs(state_root) if state_root is not None else ()
     ownership_root = ownership_dirs[0] if ownership_dirs else None
+    if cleanup_lease is not None and not _valid_cisl_cleanup_lease(cleanup_lease, ownership_root):
+        return _cisl_fail_receipt(
+            error_code="CONTAINER_CLEANUP_NOT_OWNER",
+            container_image=container_image,
+            container_runtime=container_runtime,
+            log_text="Invalid or expired cleanup lease",
+        )
     if any(_unresolved_cleanup_marker_path(path).exists() for path in ownership_dirs):
         return _cisl_fail_receipt(
             error_code="CONTAINER_CLEANUP_NOT_OWNER",
@@ -1023,16 +1071,9 @@ def run_cisl_container_snapshot_verifier(
         try:
             with contextlib.ExitStack() as lock_stack:
                 if ownership_root is not None:
-                    from aipc.project.workspace_git_checkpoint import (
-                        WorkspaceGitQuiescenceError,
-                        acquire_controller_lock,
-                    )
-
                     try:
                         lock_stack.enter_context(
-                            acquire_controller_lock(
-                                ownership_root / "unresolved_container_cleanup.lock"
-                            )
+                            _reserve_cisl_cleanup(ownership_root, cleanup_lease)
                         )
                     except WorkspaceGitQuiescenceError as exc:
                         return _fail_cisl(

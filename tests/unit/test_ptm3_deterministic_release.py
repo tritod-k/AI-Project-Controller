@@ -578,10 +578,12 @@ def _sign_external_grant(
     )
 
 
-@pytest.mark.parametrize("cleanup_not_owner", [False, True])
+@pytest.mark.parametrize(
+    "cleanup_not_owner", [False, True, None], ids=["failure", "not-owner", "busy"]
+)
 def test_ptm2_11_02_outer_controller_and_restart_block_conflicting_redispatch(
     tmp_path: Path,
-    cleanup_not_owner: bool,
+    cleanup_not_owner: bool | None,
 ) -> None:
     ws_root, repo, st = tmp_path / "workspace", tmp_path / "app_repo", tmp_path / "stable_c"
     st.mkdir(parents=True, exist_ok=True)
@@ -699,6 +701,16 @@ def test_ptm2_11_02_outer_controller_and_restart_block_conflicting_redispatch(
         rk.update(cisl_verifier=fake_cisl, reviewer_transport_factory=lambda *_a, **_k: _FailRev())
         return pr.run_approved_plan_lifecycle(spec_p, **rk)
 
+    if cleanup_not_owner is None:
+        paths = (lay.queue_path, lay.budget_ledger_path, lay.project_state_path)
+        before = tuple(p.read_bytes() if p.exists() else None for p in paths)
+        with at._reserve_cisl_cleanup(lay.state_dir):
+            with pytest.raises(ControllerError, match="CONTAINER_CLEANUP_ADMISSION_UNAVAILABLE"):
+                _run()
+        assert tuple(p.read_bytes() if p.exists() else None for p in paths) == before
+        assert w_calls == r_calls == 0
+        assert not (lay.state_dir / "unresolved_container_cleanup.json").exists()
+        return
     rep = _run()
     assert w_calls == 1 and r_calls == 0
     got = (rep["gate_outcome"], rep["terminal_blocker"], rep["queue_status"], rep["project_status"])

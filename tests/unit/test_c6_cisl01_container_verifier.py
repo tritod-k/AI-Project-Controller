@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from aipc.adapters.gemini import antigravity_transport as transport
 from aipc.adapters.gemini.antigravity_transport import (
     CONTAINER_VERIFIER_UNAVAILABLE,
     DEFAULT_CISL_VERIFIER_IMAGE,
@@ -19,6 +21,46 @@ from aipc.adapters.gemini.antigravity_transport import (
 )
 from aipc.adapters.gemini.config import GeminiAdapterConfig
 from aipc.adapters.gemini.doctor import check_docker, require_qualified_docker_verifier
+from aipc.project.workspace_git_checkpoint import WorkspaceGitQuiescenceError
+
+
+def test_cleanup_lease_cross_process_canonical_root_and_cancellation(tmp_path: Path) -> None:
+    state = tmp_path / "project" / "state"
+    phase = state / "phases" / "p1"
+    other = tmp_path / "other" / "state"
+    child = (
+        "import sys; from pathlib import Path; "
+        "from aipc.project.workspace_git_checkpoint import acquire_controller_lock; "
+        "guard=acquire_controller_lock(Path(sys.argv[1])); "
+        "guard.__enter__(); guard.__exit__(None,None,None)"
+    )
+
+    def child_can_lock(root: Path) -> bool:
+        lock = root / "unresolved_container_cleanup.lock"
+        return (
+            subprocess.run(
+                [sys.executable, "-B", "-c", child, str(lock)],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            ).returncode
+            == 0
+        )
+
+    with pytest.raises(KeyboardInterrupt), transport._reserve_cisl_cleanup(phase) as lease:
+        assert not child_can_lock(state)
+        assert child_can_lock(other)
+        with (
+            pytest.raises(WorkspaceGitQuiescenceError),
+            transport._reserve_cisl_cleanup(other, lease),
+        ):
+            pytest.fail("lease accepted for a different project")
+        with transport._reserve_cisl_cleanup(state, lease):
+            assert not child_can_lock(state)
+        raise KeyboardInterrupt
+    assert child_can_lock(state)
+    with pytest.raises(WorkspaceGitQuiescenceError), transport._reserve_cisl_cleanup(state, lease):
+        pytest.fail("expired lease accepted")
 
 
 def _make_config(tmp_path: Path) -> GeminiAdapterConfig:
@@ -211,8 +253,9 @@ def test_cisl_host_prechecks_block_before_container_launch(tmp_path: Path) -> No
     assert docker_called is False
 
 
+@pytest.mark.parametrize("with_lease", [False, True])
 def test_cisl_docker_flags_git_masking_and_sanitized_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_lease: bool
 ) -> None:
     """Verify exact docker run flags, zero .git metadata mounted, and sanitized child env."""
     cfg = _make_config(tmp_path)
@@ -236,17 +279,24 @@ def test_cisl_docker_flags_git_masking_and_sanitized_env(
             stderr="",
         )
 
-    transport = AntigravityCliTransport(cfg)
-    receipt = transport.run_cisl_snapshot_verification(
-        turn_id="cisl-flags-01",
-        workspace=ws,
-        commands=[(r".venv\Scripts\python.exe", "-m", "pytest", "-q")],
-        docker_checker=lambda runtime="docker", image="": {
+    params = {
+        "turn_id": "cisl-flags-01",
+        "workspace": ws,
+        "commands": [(r".venv\Scripts\python.exe", "-m", "pytest", "-q")],
+        "docker_checker": lambda runtime="docker", image="": {
             "qualified": True,
             "executable": "/usr/bin/docker",
         },
-        subprocess_runner=_fake_runner,
-    )
+        "subprocess_runner": _fake_runner,
+    }
+    if with_lease:
+        with transport._reserve_cisl_cleanup(cfg.state_root) as lease:
+            receipt = run_cisl_container_snapshot_verifier(
+                **params, state_root=cfg.state_root, cleanup_lease=lease
+            )
+    else:
+        receipt = AntigravityCliTransport(cfg).run_cisl_snapshot_verification(**params)
+    assert not (cfg.state_root / "unresolved_container_cleanup.json").exists()
 
     assert receipt.passed is True
     assert receipt.error_code is None

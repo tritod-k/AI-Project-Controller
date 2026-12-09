@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -36,6 +37,7 @@ from aipc.acceptance_checks import (
 from aipc.adapters.gemini.antigravity_transport import (
     VERIFIED_ENV_TEMPLATE_SHA256,
     ContainerSnapshotVerificationReceipt,
+    _reserve_cisl_cleanup,
     normalize_cisl_container_command,
     run_cisl_container_snapshot_verifier,
 )
@@ -92,7 +94,10 @@ from aipc.project.scaffolding import (
 )
 from aipc.project.state_manager import StateManager
 from aipc.project.state_models import ProjectStatus, RetryKind
-from aipc.project.workspace_git_checkpoint import acquire_controller_lock
+from aipc.project.workspace_git_checkpoint import (
+    WorkspaceGitQuiescenceError,
+    acquire_controller_lock,
+)
 from aipc.review.governance_policy import PolicyTrustContext
 from aipc.review.models import CriterionRule, PhaseReviewStage, ReviewContext
 from aipc.review.subscription_reviewer_gate import (
@@ -350,15 +355,17 @@ def run_approved_plan_lifecycle(
             raise ControllerError("External execution Projects Root differs from signed plan")
         lock_path = projects_root.parent / "controller.lock"
         require_external_path(lock_path, label="lock")
-        with acquire_controller_lock(lock_path):
-            return _run_approved_plan(spec, auth, **callbacks)
-    return _run_approved_plan(spec, auth, **callbacks)
+        with acquire_controller_lock(lock_path), ExitStack() as cleanup_stack:
+            return _run_approved_plan(spec, auth, cleanup_stack=cleanup_stack, **callbacks)
+    with ExitStack() as cleanup_stack:
+        return _run_approved_plan(spec, auth, cleanup_stack=cleanup_stack, **callbacks)
 
 
 def _run_approved_plan(
     spec: dict[str, Any],
     auth_ctx: MilestoneAuthorizationTrustContext,
     *,
+    cleanup_stack: ExitStack,
     qualification_report: ProviderRuntimeQualificationReport | None,
     worker_invoker: Callable[..., Any] | None,
     cisl_verifier: Callable[..., Any] | None,
@@ -376,7 +383,6 @@ def _run_approved_plan(
         candidate_root=repo_path,
         stable_root=stable_root,
     )
-    _assert_no_unresolved_container_cleanup(layout.state_dir)
     proj_dir = layout.project_root
 
     policy_ctx = PolicyTrustContext.model_validate(spec["policy_trust_context"])
@@ -435,7 +441,6 @@ def _run_approved_plan(
                 "budget_ledger_path": phase_state / "repair_budget_ledger.json",
             }
         )
-        _assert_no_unresolved_container_cleanup(layout.state_dir, layout.queue_path.parent)
 
     loaded_policy = load_policy_trust_context(policy_ctx)
     ledger = DurableRepairBudgetLedger(layout.budget_ledger_path)
@@ -445,9 +450,16 @@ def _run_approved_plan(
         policy_trust_context=policy_ctx,
         milestone_trust_context=auth_ctx,
     )
-    _assert_no_unresolved_container_cleanup(
+    cleanup_dirs = canonical_cleanup_state_dirs(
         layout.state_dir, layout.queue_path.parent, layout.budget_ledger_path.parent
     )
+    cleanup_lease = None
+    if bool(spec.get("enable_cisl", True)):
+        try:
+            cleanup_lease = cleanup_stack.enter_context(_reserve_cisl_cleanup(cleanup_dirs[0]))
+        except (WorkspaceGitQuiescenceError, OSError) as exc:
+            raise ControllerError("CONTAINER_CLEANUP_ADMISSION_UNAVAILABLE") from exc
+    _assert_no_unresolved_container_cleanup(*cleanup_dirs)
 
     queued_task = next(
         (t for t in queue.load().tasks if t.contract.task_id == task_id),
@@ -557,6 +569,7 @@ def _run_approved_plan(
         cisl_verifier = partial(
             run_cisl_container_snapshot_verifier,
             state_root=layout.queue_path.parent,
+            cleanup_lease=cleanup_lease,
             approved_template_sha256=template,
             require_copy_integrity=bool(docker_criteria),
         )
@@ -750,6 +763,7 @@ def _run_approved_plan(
             qualification_report=qual_report,
             worker_invoker=worker_invoker or invoke_antigravity_cli_worker,
             cisl_verifier=cisl_verifier,
+            cleanup_lease=cleanup_lease,
         )
         outcome = asyncio.run(worker.execute_worker_task(task_req))
         receipt = outcome.receipt
@@ -801,6 +815,7 @@ def _run_approved_plan(
                     attempt=attempt_num,
                     candidate_sha=candidate_sha,
                     detail=detail,
+                    cleanup_lease=cleanup_lease,
                 )
             stop_code = (
                 "CONTAINER_CLEANUP_NOT_OWNER"

@@ -1597,8 +1597,27 @@ def test_dispatch_recovery_settles_unresolved_cleanup_to_blocked(tmp_path, monke
     )
 
     def _fail_marker(*_a, **_k):
-        _m = queue.path.parent / "unresolved_container_cleanup.json"
-        _m.write_text(_owned_cleanup_marker(worker, queue), encoding="utf-8")
+        from aipc.adapters.gemini import antigravity_transport as transport
+
+        state_root = queue.path.parent
+        turn = json.loads(_owned_cleanup_marker(worker, queue))["turn_id"]
+
+        def fake_runtime(argv, **_):
+            if argv[1] == "run":
+                raise subprocess.TimeoutExpired(argv, 1)
+            return subprocess.CompletedProcess(argv, 1, "", "unconfirmed")
+
+        with transport._reserve_cisl_cleanup(state_root) as lease:
+            receipt = transport.run_cisl_container_snapshot_verifier(
+                Path(job["worker_config"]["candidate_worktree"]),
+                ["python3 -m pytest -q"],
+                state_root=state_root,
+                cleanup_lease=lease,
+                turn_id=turn,
+                docker_checker=lambda **_: {"qualified": True, "executable": "docker"},
+                subprocess_runner=fake_runtime,
+            )
+        assert receipt.error_code == "CONTAINER_CLEANUP_UNRESOLVED"
         if raise_exc:
             raise RuntimeError("cli aborted")
         return 1
