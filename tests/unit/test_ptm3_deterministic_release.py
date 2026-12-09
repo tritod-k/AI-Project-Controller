@@ -50,6 +50,42 @@ def test_cleanup_owner_is_stable_for_the_admitted_attempt() -> None:
     assert owner != sw._cleanup_owner_turn("approval-02", "task-01", first)
 
 
+def test_ptm3_execution_nodes_match_the_complete_manifest() -> None:
+    first, second = "tests/unit/check.py::test_first", "tests/unit/check.py::test_second"
+    approved = {"AC-first": (first,), "AC-second": (second,)}
+    assert tah._ptm3_criterion_execution_nodes(approved, None) == approved
+    assert (
+        tah._ptm3_criterion_execution_nodes(approved, {"AC-second": [second], "AC-first": first})
+        == approved
+    )
+    for selected in (
+        {},
+        {"AC-first": first},
+        {"AC-first": second, "AC-second": second},
+        {**approved, "AC-other": (first,)},
+    ):
+        with pytest.raises(ValueError, match="criterion_test_nodes"):
+            tah._ptm3_criterion_execution_nodes(approved, selected)
+
+
+@pytest.mark.parametrize(
+    ("execution", "expected"),
+    [
+        ({}, True),
+        ({"exit_code": 0, "failed": 0, "errors": 0}, True),
+        ({"exit_code": 1}, False),
+        ({"failed": 1}, False),
+        ({"errors": 1}, False),
+        ({"exit_code": False}, False),
+        ({"failed": "0"}, False),
+    ],
+)
+def test_ptm3_delta_execution_fields_must_be_consistent(execution, expected) -> None:
+    assert (
+        tah._ptm3_delta_json_passed({"status": "PASS", "verified": True, **execution}) is expected
+    )
+
+
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_TERMINAL_PROMPT="0")

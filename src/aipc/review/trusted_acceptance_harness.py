@@ -224,6 +224,17 @@ def _normalize_criterion_test_nodes(
     return normalized
 
 
+def _ptm3_criterion_execution_nodes(
+    approved: Mapping[str, tuple[str, ...]],
+    requested: Mapping[str, str | Sequence[str]] | None,
+) -> dict[str, tuple[str, ...]]:
+    """PTM-3 may run only the whole criterion map pinned by the verified manifest."""
+    selected = _normalize_criterion_test_nodes(approved if requested is None else requested)
+    if not approved or selected != approved:
+        raise ValueError(f"{TRUSTED_HARNESS_TAMPER_DETECTED}: PTM-3 criterion_test_nodes mismatch")
+    return selected
+
+
 def _contains_unauthorized_prefix(
     value: str,
     *,
@@ -2974,7 +2985,8 @@ class TrustedAcceptanceHarnessValidator:
         manifest_findings = _verify_manifest_integrity(manifest, workspace_root)
         if manifest_findings:
             raise ValueError(manifest_findings[0].description)
-        if manifest.milestone_id.strip().lower() == PTM3_RELEASE_MILESTONE:
+        is_ptm3 = manifest.milestone_id.strip().lower() == PTM3_RELEASE_MILESTONE
+        if is_ptm3:
             if not phase_id or not task_id:
                 raise ValueError("PTM-3 criterion execution requires phase_id and task_id")
             assert_milestone_c_scope_authorized(
@@ -3002,8 +3014,12 @@ class TrustedAcceptanceHarnessValidator:
         )
         if not effective_nodes:
             raise ValueError("criterion_test_nodes must not be empty")
-        norm_nodes_map = _normalize_criterion_test_nodes(effective_nodes)
-        if manifest.criterion_test_nodes:
+        norm_nodes_map = (
+            _ptm3_criterion_execution_nodes(manifest.criterion_test_nodes, criterion_test_nodes)
+            if is_ptm3
+            else _normalize_criterion_test_nodes(effective_nodes)
+        )
+        if not is_ptm3 and manifest.criterion_test_nodes:
             for cid, nodes in norm_nodes_map.items():
                 if (
                     cid in manifest.criterion_test_nodes
@@ -5382,6 +5398,17 @@ def _ptm3_json_passed(doc: Mapping[str, Any]) -> bool:
     )
 
 
+def _ptm3_execution_fields_clear(doc: Mapping[str, Any]) -> bool:
+    return all(
+        key not in doc or (type(doc[key]) is int and doc[key] == 0)
+        for key in ("exit_code", "failed", "errors")
+    )
+
+
+def _ptm3_delta_json_passed(doc: Mapping[str, Any]) -> bool:
+    return _ptm3_execution_fields_clear(doc) and _ptm3_json_passed(doc)
+
+
 def _validate_ptm3_check_artifact(
     rec: PTM3DeterministicCheckRecord,
     doc: dict[str, Any],
@@ -5396,10 +5423,7 @@ def _validate_ptm3_check_artifact(
         return f"STALE_MANDATORY_CHECK:{cid}"
     if doc.get("check_id") != cid or doc.get("candidate_sha") != cand_sha:
         return f"INVALID_CHECK_ARTIFACT:{cid}"
-    if doc.get("status") != "PASS" or any(
-        key in doc and (type(doc[key]) is not int or doc[key] != 0)
-        for key in ("exit_code", "failed", "errors")
-    ):
+    if doc.get("status") != "PASS" or not _ptm3_execution_fields_clear(doc):
         return f"FAILED_MANDATORY_CHECK:{cid}"
     if cid in _PTM3_TEST_SUITE_CHECK_IDS:
         ok = all(type(doc.get(k)) is int for k in ("exit_code", "passed", "failed", "errors"))
@@ -5450,7 +5474,7 @@ def _validate_ptm3_check_artifact(
             )
         ):
             return f"INVALID_CHECK_ARTIFACT:{cid}"
-        if delta_doc.get("candidate_sha") != cand_sha or not _ptm3_json_passed(delta_doc):
+        if delta_doc.get("candidate_sha") != cand_sha or not _ptm3_delta_json_passed(delta_doc):
             return f"INVALID_CHECK_ARTIFACT:{cid}"
         return None
     return None if doc.get("verified") is True else f"INVALID_CHECK_ARTIFACT:{cid}"
