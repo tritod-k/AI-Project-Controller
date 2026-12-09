@@ -41,6 +41,15 @@ from aipc.review import reviewer as rrev
 from aipc.review import trusted_acceptance_harness as tah
 
 
+def test_cleanup_owner_is_stable_for_the_admitted_attempt() -> None:
+    first = SimpleNamespace(attempt_id="attempt-01", operation_id="repair-01")
+    second = SimpleNamespace(attempt_id="attempt-02", operation_id="repair-02")
+    owner = sw._cleanup_owner_turn("approval-01", "task-01", first)
+    assert owner == sw._cleanup_owner_turn("approval-01", "task-01", first)
+    assert owner != sw._cleanup_owner_turn("approval-01", "task-01", second)
+    assert owner != sw._cleanup_owner_turn("approval-02", "task-01", first)
+
+
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_TERMINAL_PROMPT="0")
@@ -494,8 +503,10 @@ def _sign_external_grant(
     )
 
 
+@pytest.mark.parametrize("cleanup_not_owner", [False, True])
 def test_ptm2_11_02_outer_controller_and_restart_block_conflicting_redispatch(
     tmp_path: Path,
+    cleanup_not_owner: bool,
 ) -> None:
     ws_root, repo, st = tmp_path / "workspace", tmp_path / "app_repo", tmp_path / "stable_c"
     st.mkdir(parents=True, exist_ok=True)
@@ -581,6 +592,9 @@ def test_ptm2_11_02_outer_controller_and_restart_block_conflicting_redispatch(
     sp.update(policy_trust_context=pol_c.model_dump(mode="json"))
     _jw(spec_p := tmp_path / "execution_spec.json", sp)
     w_calls, r_calls = 0, 0
+    cleanup_code = (
+        "CONTAINER_CLEANUP_NOT_OWNER" if cleanup_not_owner else "CONTAINER_CLEANUP_UNRESOLVED"
+    )
 
     async def fake_w(_t, _c, _e, model):
         nonlocal w_calls
@@ -591,7 +605,9 @@ def test_ptm2_11_02_outer_controller_and_restart_block_conflicting_redispatch(
 
     def fake_cisl(_ws, cmds, **_kw):
         msg = "CONTAINER_CLEANUP_UNRESOLVED: container=aipc-cisl-verify-outer-99; detail=rm failed"
-        cd = {"passed": False, "error_code": "CONTAINER_CLEANUP_UNRESOLVED"}
+        if cleanup_not_owner:
+            msg = "Cleanup was not owned by this verification."
+        cd = {"passed": False, "error_code": cleanup_code}
         cd.update(pre_snapshot_hashes={}, post_snapshot_hashes={}, snapshot_immutable=True)
         cd.update(host_git_diff_check_passed=True, container_image=gdoc.DEFAULT_CISL_VERIFIER_IMAGE)
         cd.update(exit_codes=(125,), commands_executed=tuple(str(c) for c in cmds), log_text=msg)
@@ -611,10 +627,14 @@ def test_ptm2_11_02_outer_controller_and_restart_block_conflicting_redispatch(
     rep = _run()
     assert w_calls == 1 and r_calls == 0
     got = (rep["gate_outcome"], rep["terminal_blocker"], rep["queue_status"], rep["project_status"])
-    assert got == ("BLOCKED", "CONTAINER_CLEANUP_UNRESOLVED", "BLOCKED", "FAILED")
-    assert (lay.queue_path.parent / "unresolved_container_cleanup.json").is_file()
-    with pytest.raises(ControllerError, match="CONTAINER_CLEANUP_UNRESOLVED"):
-        _run()
+    assert got == ("BLOCKED", cleanup_code, "BLOCKED", "FAILED")
+    assert (
+        lay.queue_path.parent / "unresolved_container_cleanup.json"
+    ).is_file() is not cleanup_not_owner
+    assert (lay.state_dir / "unresolved_container_cleanup.json").is_file() is not cleanup_not_owner
+    if not cleanup_not_owner:
+        with pytest.raises(ControllerError, match="CONTAINER_CLEANUP_UNRESOLVED"):
+            _run()
     assert w_calls == 1
     (lay.queue_path.parent / "unresolved_container_cleanup.json").unlink(missing_ok=True)
     (lay.state_dir / "unresolved_container_cleanup.json").unlink(missing_ok=True)
@@ -1057,12 +1077,14 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
         nonlocal crit_seen
         if argv and argv[0] == "docker" and argv[1] == "run":
             crit_seen = True
-            phase_root = rt_cisl / "phases" / "phase-01"
-            ck = {"turn_id": "t-overlap", "state_root": phase_root}
-            ck.update(docker_checker=lambda **_: {"qualified": True})
-            ck["subprocess_runner"] = _docker_stub("ok", ok_out="1 passed\n")
-            res_c = at.run_cisl_container_snapshot_verifier(cand, ["python3 -m pytest -q"], **ck)
-            assert res_c.error_code == "CONTAINER_CLEANUP_UNRESOLVED" and cisl_m.is_file()
+            for root in (rt_cisl, rt_cisl / "phases" / "phase-01"):
+                ck = {"turn_id": "t-overlap", "state_root": root}
+                ck.update(docker_checker=lambda **_: {"qualified": True})
+                ck["subprocess_runner"] = _docker_stub("ok", ok_out="1 passed\n")
+                res_c = at.run_cisl_container_snapshot_verifier(
+                    cand, ["python3 -m pytest -q"], **ck
+                )
+                assert res_c.error_code == "CONTAINER_CLEANUP_NOT_OWNER" and cisl_m.is_file()
         return fx.fake_docker(argv, *a, **kw)
 
     ek = {"manifest": rt_m, "workspace": cand, "candidate_sha": cs, "phase_id": "ptm3-release"}

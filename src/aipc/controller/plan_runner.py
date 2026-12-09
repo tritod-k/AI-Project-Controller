@@ -49,6 +49,7 @@ from aipc.adapters.subscription_worker import (
     AntigravitySubscriptionWorkerAutomation,
     SubscriptionWorkerConfig,
     WorkerAutomationReceipt,
+    _guard_cleanup_marker_writes,
     invoke_antigravity_cli_worker,
 )
 from aipc.agents.role_registry import (
@@ -119,6 +120,7 @@ def _assert_no_unresolved_container_cleanup(*state_dirs: Path) -> None:
             )
 
 
+@_guard_cleanup_marker_writes
 def _persist_unresolved_cleanup_markers(
     state_dirs: tuple[Path, ...],
     *,
@@ -771,9 +773,13 @@ def _run_approved_plan(
             for vr in receipt.inner_verifier_receipts
             if isinstance(vr, dict) and vr.get("error_code") == "CONTAINER_CLEANUP_UNRESOLVED"
         ]
+        not_cleanup_owner = receipt.inner_halt_reason == "CONTAINER_CLEANUP_NOT_OWNER"
+        confirmed_unresolved = receipt.inner_halt_reason == "CONTAINER_CLEANUP_UNRESOLVED" or bool(
+            unresolved_cleanup_receipts
+        )
         if (
-            receipt.inner_halt_reason == "CONTAINER_CLEANUP_UNRESOLVED"
-            or unresolved_cleanup_receipts
+            not_cleanup_owner
+            or confirmed_unresolved
             or any(
                 (d / "unresolved_container_cleanup.json").exists()
                 for d in canonical_cleanup_state_dirs(
@@ -786,14 +792,20 @@ def _run_approved_plan(
                 if unresolved_cleanup_receipts
                 else receipt.inner_halt_reason or "CONTAINER_CLEANUP_UNRESOLVED"
             )
-            _persist_unresolved_cleanup_markers(
-                (layout.state_dir, layout.queue_path.parent),
-                project_id=project_id,
-                phase_id=phase_id,
-                task_id=task_id,
-                attempt=attempt_num,
-                candidate_sha=candidate_sha,
-                detail=detail,
+            if confirmed_unresolved and not not_cleanup_owner:
+                _persist_unresolved_cleanup_markers(
+                    (layout.state_dir, layout.queue_path.parent),
+                    project_id=project_id,
+                    phase_id=phase_id,
+                    task_id=task_id,
+                    attempt=attempt_num,
+                    candidate_sha=candidate_sha,
+                    detail=detail,
+                )
+            stop_code = (
+                "CONTAINER_CLEANUP_NOT_OWNER"
+                if not_cleanup_owner
+                else "CONTAINER_CLEANUP_UNRESOLVED"
             )
             queue.record_attempt_outcome(
                 task_id,
@@ -803,7 +815,7 @@ def _run_approved_plan(
                 review_id=f"rev-skip-{task_id}-att-{attempt_num:02d}",
                 review_verdict="BLOCKED",
                 gate_verdict="BLOCKED",
-                failure_reason="CONTAINER_CLEANUP_UNRESOLVED",
+                failure_reason=stop_code,
             )
             proj_status = _transition_project_terminal(state_mgr, project_def, outcome="BLOCKED")
             status_md_path = render_current_status_md(
@@ -828,8 +840,8 @@ def _run_approved_plan(
                 "cisl_halt_reason": receipt.inner_halt_reason or "CONTAINER_CLEANUP_UNRESOLVED",
                 "review_verdict": "BLOCKED",
                 "gate_outcome": "BLOCKED",
-                "terminal_blocker": "CONTAINER_CLEANUP_UNRESOLVED",
-                "unresolved_cleanup": True,
+                "terminal_blocker": stop_code,
+                "unresolved_cleanup": not not_cleanup_owner,
                 "queue_status": queue.load().tasks[0].status.value,
                 "project_status": proj_status,
                 "status_md_path": str(status_md_path),

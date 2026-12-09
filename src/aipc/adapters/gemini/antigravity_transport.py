@@ -686,7 +686,7 @@ def run_cisl_container_snapshot_verifier(
     ownership_root = ownership_dirs[0] if ownership_dirs else None
     if any(_unresolved_cleanup_marker_path(path).exists() for path in ownership_dirs):
         return _cisl_fail_receipt(
-            error_code="CONTAINER_CLEANUP_UNRESOLVED",
+            error_code="CONTAINER_CLEANUP_NOT_OWNER",
             container_image=container_image,
             container_runtime=container_runtime,
             log_text=(
@@ -1036,14 +1036,14 @@ def run_cisl_container_snapshot_verifier(
                         )
                     except WorkspaceGitQuiescenceError as exc:
                         return _fail_cisl(
-                            "CONTAINER_CLEANUP_UNRESOLVED", f"CONTAINER_CLEANUP_UNRESOLVED: {exc}"
+                            "CONTAINER_CLEANUP_NOT_OWNER", f"Cleanup ownership not acquired: {exc}"
                         )
                     if any(
                         _unresolved_cleanup_marker_path(path).exists()
                         for path in canonical_cleanup_state_dirs(ownership_root)
                     ):
                         return _fail_cisl(
-                            "CONTAINER_CLEANUP_UNRESOLVED",
+                            "CONTAINER_CLEANUP_NOT_OWNER",
                             "CONTAINER_CLEANUP_UNRESOLVED: existing unresolved container cleanup "
                             "marker requires Commander reconciliation",
                         )

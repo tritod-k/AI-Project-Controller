@@ -1074,6 +1074,33 @@ def _assert_no_unresolved_cleanup_in_dirs(dirs: Sequence[Path]) -> None:
             )
 
 
+def _cleanup_owner_turn(authority_sha: str, task_id: str, attempt: Any) -> str:
+    binding = (authority_sha, task_id, attempt.attempt_id, attempt.operation_id)
+    return hashlib.sha256(json.dumps(binding).encode("utf-8")).hexdigest()
+
+
+def _guard_cleanup_marker_writes(writer: Callable[..., None]) -> Callable[..., None]:
+    from aipc.project.workspace_git_checkpoint import (
+        WorkspaceGitQuiescenceError,
+        acquire_controller_lock,
+    )
+
+    @functools.wraps(writer)
+    def guarded(dirs: Sequence[Path], **kwargs: Any) -> None:
+        roots = canonical_cleanup_state_dirs(*dirs)
+        if not roots:
+            return
+        try:
+            with acquire_controller_lock(roots[0] / "unresolved_container_cleanup.lock"):
+                if not any((p / "unresolved_container_cleanup.json").exists() for p in roots):
+                    writer(dirs, **kwargs)
+        except WorkspaceGitQuiescenceError:
+            return  # The invocation still stops; another owner cannot be overwritten.
+
+    return guarded
+
+
+@_guard_cleanup_marker_writes
 def _persist_worker_unresolved_cleanup_markers(
     dirs: Sequence[Path],
     *,
@@ -1816,7 +1843,7 @@ class AntigravitySubscriptionWorkerAutomation:
         terminal = self._replay_cisl_terminal(task, worktree, sanitized_env)
         if external and terminal is not None:
             raise MilestoneAuthorizationError("External Worker terminal replay is forbidden")
-        admitted_sha = None
+        admitted_sha = owner_turn = None
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
                 raise MilestoneAuthorizationError(
@@ -1967,6 +1994,7 @@ class AntigravitySubscriptionWorkerAutomation:
                     or set(self._config.in_scope_paths) != set(queued.contract.in_scope)
                 ):
                     raise MilestoneAuthorizationError("Runtime Queue dispatch reservation mismatch")
+                owner_turn = _cleanup_owner_turn(verified_auth.record_sha256, task.task_id, attempt)
 
         if terminal is not None:
             return terminal
@@ -2779,6 +2807,9 @@ class AntigravitySubscriptionWorkerAutomation:
                         accepts_state = False
                     if accepts_state:
                         cisl_kwargs["state_root"] = cleanup_dirs[0]
+                verifier = getattr(self._cisl_verifier, "func", self._cisl_verifier)
+                if owner_turn and verifier is run_cisl_container_snapshot_verifier:
+                    cisl_kwargs["turn_id"] = owner_turn
                 cisl_receipt = self._cisl_verifier(worktree, cisl_cmds, **cisl_kwargs)
                 inner_verifier_receipts.append(cisl_receipt.model_dump(mode="json"))
 
@@ -2833,6 +2864,7 @@ class AntigravitySubscriptionWorkerAutomation:
 
                 if cisl_receipt.error_code in (
                     CONTAINER_VERIFIER_UNAVAILABLE,
+                    "CONTAINER_CLEANUP_NOT_OWNER",
                     "CONTAINER_CLEANUP_UNRESOLVED",
                 ):
                     halt_code = cisl_receipt.error_code
@@ -3263,7 +3295,11 @@ def _run_native_recovery_operation(
         load_and_verify_milestone_authorization,
     )
     from aipc.controller.repair_budget import DurableRepairBudgetLedger
-    from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
+    from aipc.controller.task_queue import (
+        PersistentTaskQueue,
+        QueuedTaskStatus,
+        _acquire_queue_ledger_lock,
+    )
     from aipc.project.workspace_git_checkpoint import acquire_controller_lock
     from aipc.review.context import digest
 
@@ -3358,16 +3394,40 @@ def _run_native_recovery_operation(
             )
         )
 
+        marker_path = cleanup_check_dirs[0] / "unresolved_container_cleanup.json"
+        marker_lock = marker_path.with_suffix(".lock")
+        recovery = plan.get("recovery_admission") or {}
+
         def _settle_cleanup_blocked(tid: str | None) -> bool:
-            if not tid or not any(
-                (Path(d).resolve() / "unresolved_container_cleanup.json").exists()
-                for d in cleanup_check_dirs
-            ):
+            if job["operation"] != "dispatch_recovery" or not tid or not marker_path.is_file():
                 return False
+            with acquire_controller_lock(marker_lock), _acquire_queue_ledger_lock(queue, ledger):
+                return _settle_owned_cleanup(tid)
+
+        def _settle_owned_cleanup(tid: str) -> bool:
             cur_task = next((t for t in queue.load().tasks if t.contract.task_id == tid), None)
-            if cur_task is not None and cur_task.status == QueuedTaskStatus.RUNNING:
-                last_att = cur_task.attempts[-1] if cur_task.attempts else None
-                att_num = last_att.attempt if last_att is not None else cur_task.current_attempt
+            if cur_task and cur_task.status == QueuedTaskStatus.RUNNING and cur_task.attempts:
+                last_att = cur_task.attempts[-1]
+                if (
+                    not last_att.operation_id
+                    or marker_path.is_symlink()
+                    or cur_task.recovery_authority_sha256 != verified.record_sha256
+                    or last_att.attempt_id != cur_task.active_attempt_id
+                    or tid != recovery.get("task_id")
+                    or last_att.operation_id != recovery.get("dispatch_operation_id")
+                ):
+                    return False
+                try:
+                    marker = json.loads(marker_path.read_bytes())
+                except (OSError, ValueError):
+                    return False
+                if not isinstance(marker, dict) or marker.get("status") != "unresolved_cleanup":
+                    return False
+                if marker.get("turn_id") != _cleanup_owner_turn(
+                    verified.record_sha256, tid, last_att
+                ):
+                    return False
+                att_num = last_att.attempt
                 att_tag = f"{att_num:02d}"
                 cand_sha = (
                     last_att.candidate_sha if last_att is not None else None
@@ -3473,6 +3533,7 @@ def _run_native_recovery_operation(
                 from aipc.controller.task_queue import reconcile_queue_and_budget_consistency
 
                 if not _settle_cleanup_blocked(task.contract.task_id):
+                    _assert_no_unresolved_cleanup_in_dirs(cleanup_check_dirs)
                     reconcile_queue_and_budget_consistency(queue, ledger)
                 raise
     if result is not None:

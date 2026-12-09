@@ -1574,6 +1574,12 @@ def _rec_cleanup_ctx(tmp_path: Path):
     return worker, queue, ledger, job, ctrl
 
 
+def _owned_cleanup_marker(worker, queue):
+    task = queue.load().tasks[0]
+    turn = worker._cleanup_owner_turn(task.recovery_authority_sha256, "task", task.attempts[-1])
+    return json.dumps({"status": "unresolved_cleanup", "turn_id": turn})
+
+
 @pytest.mark.parametrize("raise_exc", [False, True])
 def test_dispatch_recovery_settles_unresolved_cleanup_to_blocked(tmp_path, monkeypatch, raise_exc):
     """Recovery dispatch settles RUNNING task to BLOCKED on CONTAINER_CLEANUP_UNRESOLVED."""
@@ -1592,7 +1598,7 @@ def test_dispatch_recovery_settles_unresolved_cleanup_to_blocked(tmp_path, monke
 
     def _fail_marker(*_a, **_k):
         _m = queue.path.parent / "unresolved_container_cleanup.json"
-        _m.write_text('{"container_name":"aipc-rec"}\n', encoding="utf-8")
+        _m.write_text(_owned_cleanup_marker(worker, queue), encoding="utf-8")
         if raise_exc:
             raise RuntimeError("cli aborted")
         return 1
@@ -1617,16 +1623,19 @@ def test_dispatch_recovery_settles_unresolved_cleanup_to_blocked(tmp_path, monke
         )
 
 
-def test_dispatch_recovery_replay_from_running_settles_dirty_checkout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("owned", [True, False])
+def test_dispatch_recovery_replay_from_running_settles_dirty_checkout(tmp_path, monkeypatch, owned):
     """Hard-crash replay from RUNNING settles cleanup even if attempt matches or checkout dirty."""
     worker, queue, ledger, job, ctrl = _rec_cleanup_ctx(tmp_path)
     dk = {"ledger": ledger, "worker_id": "worker", "provider": "gemini-antigravity"}
     dk.update(operation_id="recovery", candidate_sha="b" * 40)
     dk.update(route="VERIFICATION_FAILURE", target_paths=("src/native.py",))
     queue.reserve_and_begin_dispatch("task", **dk)
-    (queue.path.parent / "unresolved_container_cleanup.json").write_text(
-        '{"container_name":"aipc-crashed"}\n', encoding="utf-8"
+    contents = (
+        _owned_cleanup_marker(worker, queue) if owned else '{"container_name":"aipc-crashed"}'
     )
+    (queue.path.parent / "unresolved_container_cleanup.json").write_text(contents, encoding="utf-8")
+    before = queue.path.read_bytes(), ledger.path.read_bytes()
     monkeypatch.setattr(
         worker,
         "_run_git",
@@ -1646,6 +1655,9 @@ def test_dispatch_recovery_replay_from_running_settles_dirty_checkout(tmp_path, 
     with pytest.raises(ControllerError, match="CONTAINER_CLEANUP_UNRESOLVED"):
         worker._run_native_recovery_operation(job, controller_context=ctrl)
     assert dispatches == 0 and len(ledger.load().reservations) == len(res_before)
+    if not owned:
+        assert (queue.path.read_bytes(), ledger.path.read_bytes()) == before
+        return
     settled = queue.load().tasks[0]
     assert settled.status == "BLOCKED" and settled.blocker_reason == "CONTAINER_CLEANUP_UNRESOLVED"
     assert settled.attempts[-1].checkpoint_id == "phase-d03-att-02"
