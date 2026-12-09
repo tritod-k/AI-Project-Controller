@@ -86,6 +86,45 @@ def test_ptm3_delta_execution_fields_must_be_consistent(execution, expected) -> 
     )
 
 
+def _fixture_advisory_records(revision: str) -> tuple[rmod.PTM3AdvisoryReviewRecord, ...]:
+    return tuple(
+        rmod.PTM3AdvisoryReviewRecord(
+            invocation_number=number,
+            provider="fixture-provider",
+            model="fixture-model",
+            session_id=f"fixture-session-{number}",
+            independence_level="reduced_independence",
+            reviewed_revision=revision,
+            review_scope="Synthetic PTM-3 advisory evidence",
+            outcome="FINDINGS_REPORTED",
+            receipt_sha256=hashlib.sha256(f"fixture-review-{number}".encode()).hexdigest(),
+        )
+        for number in range(1, 6)
+    )
+
+
+def test_ptm3_advisory_record_coverage_requires_one_through_five() -> None:
+    reviews = _fixture_advisory_records("a" * 40)
+    assert tah._ptm3_advisory_review_blocker(reviews) is None
+    assert tah._ptm3_advisory_review_blocker(tuple(reversed(reviews))) is None
+    for incomplete in ((), reviews[:-1], (*reviews[:2], *reviews[3:])):
+        assert tah._ptm3_advisory_review_blocker(incomplete) == "ADVISORY_REVIEW_RECORDS_INCOMPLETE"
+    assert (
+        tah._ptm3_advisory_review_blocker((*reviews, reviews[0]))
+        == "ADVISORY_REVIEW_BUDGET_EXCEEDED"
+    )
+
+
+@pytest.mark.parametrize("field", ["receipt_sha256", "session_id"])
+def test_ptm3_advisory_record_coverage_rejects_reused_identity(field: str) -> None:
+    reviews = _fixture_advisory_records("a" * 40)
+    reused = _up(reviews[-1], **{field: getattr(reviews[0], field)})
+    assert (
+        tah._ptm3_advisory_review_blocker((*reviews[:-1], reused))
+        == "ADVISORY_REVIEW_IDENTITY_DUPLICATE"
+    )
+
+
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull, GIT_TERMINAL_PROMPT="0")
@@ -812,6 +851,7 @@ def _build_ptm3_fixture(tmp_path: Path) -> SimpleNamespace:
         required_finding_ids=("PTM2-11-01", "PTM2-11-02"), changed_files=("src/aipc/sample.py",)
     )
     dc.update(mandatory_checks=tuple(checks), finding_dispositions=tuple(disps))
+    dc["advisory_reviews"] = _fixture_advisory_records(cs)
     dc.update(release_qualification_digest="0" * 64, operating_restrictions=("Owner.",))
     draft = rmod.PTM3DeterministicReleaseContract(residual_risks=("Docker.",), **dc)
     contract = _up(
@@ -863,24 +903,16 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
         return coord.evaluate_ptm3_deterministic_release(contract=c2, **{**bk, **ex}).blockers
 
     # These records are test fixtures and never enter the operational review history.
-    reviews = tuple(
-        rmod.PTM3AdvisoryReviewRecord(
-            invocation_number=number,
-            provider="fixture-provider",
-            model="fixture-model",
-            session_id=f"fixture-session-{number}",
-            independence_level="reduced_independence",
-            reviewed_revision=cs,
-            review_scope="Fixture for the PTM-3 advisory ceiling",
-            outcome="FINDINGS_REPORTED",
-            receipt_sha256="a" * 64,
-        )
-        for number in range(1, 7)
-    )
-    five = _redigest(advisory_reviews=reviews[:5])
+    reviews = contract.advisory_reviews
+    outside_ceiling = _up(reviews[-1], invocation_number=6)
+    five = _redigest(advisory_reviews=reviews)
     assert _blk(five) == ()
     budget_error = "ADVISORY_REVIEW_BUDGET_EXCEEDED"
-    for unauthorized in (reviews, (*reviews[:4], reviews[0]), (reviews[5],)):
+    for unauthorized in (
+        (*reviews, outside_ceiling),
+        (*reviews[:4], reviews[0]),
+        (outside_ceiling,),
+    ):
         assert budget_error in _blk(_redigest(advisory_reviews=unauthorized))
     updated_review = _up(reviews[4], session_id="different-fixture-session")
     assert "PTM3_QUALIFICATION_DIGEST_MISMATCH" in _blk(

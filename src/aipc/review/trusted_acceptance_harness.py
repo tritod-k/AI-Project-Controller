@@ -85,6 +85,7 @@ from aipc.review.gate import PhaseGate
 from aipc.review.models import (
     BootstrapReviewContext,
     Digest,
+    PTM3AdvisoryReviewRecord,
     PTM3DeterministicCheckRecord,
     PTM3DeterministicReleaseContract,
     PTM3HistoricalReviewPin,
@@ -5409,6 +5410,21 @@ def _ptm3_delta_json_passed(doc: Mapping[str, Any]) -> bool:
     return _ptm3_execution_fields_clear(doc) and _ptm3_json_passed(doc)
 
 
+def _ptm3_advisory_review_blocker(reviews: Sequence[PTM3AdvisoryReviewRecord]) -> str | None:
+    """Enforce the ratified five-review inventory, not external receipt provenance."""
+    required = {1, 2, 3, 4, 5}
+    invocations = {review.invocation_number for review in reviews}
+    if len(invocations) != len(reviews) or not invocations <= required:
+        return "ADVISORY_REVIEW_BUDGET_EXCEEDED"
+    if invocations != required:
+        return "ADVISORY_REVIEW_RECORDS_INCOMPLETE"
+    sessions = {(review.provider.casefold(), review.session_id) for review in reviews}
+    receipts = {review.receipt_sha256.casefold() for review in reviews}
+    if len(sessions) != len(reviews) or len(receipts) != len(reviews):
+        return "ADVISORY_REVIEW_IDENTITY_DUPLICATE"
+    return None
+
+
 def _validate_ptm3_check_artifact(
     rec: PTM3DeterministicCheckRecord,
     doc: dict[str, Any],
@@ -6168,13 +6184,9 @@ class SelfDevelopmentDogfoodingCoordinator:
                 continue
             verified_check_ids.append(req_id)
 
-        advisory_invocations = {review.invocation_number for review in contract.advisory_reviews}
-        if (
-            len(contract.advisory_reviews) > 5
-            or len(advisory_invocations) != len(contract.advisory_reviews)
-            or any(number > 5 for number in advisory_invocations)
-        ):
-            blockers.append("ADVISORY_REVIEW_BUDGET_EXCEEDED")
+        advisory_blocker = _ptm3_advisory_review_blocker(contract.advisory_reviews)
+        if advisory_blocker is not None:
+            blockers.append(advisory_blocker)
         for extra_rec in contract.mandatory_checks:
             if extra_rec.status != "PASS":
                 blockers.append(f"FAILED_MANDATORY_CHECK:{extra_rec.check_id}")
