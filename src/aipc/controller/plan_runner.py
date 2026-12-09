@@ -26,6 +26,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from functools import partial
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ from aipc.acceptance_checks import (
 from aipc.adapters.gemini.antigravity_transport import (
     VERIFIED_ENV_TEMPLATE_SHA256,
     ContainerSnapshotVerificationReceipt,
+    _CISLCleanupLease,
     _reserve_cisl_cleanup,
     normalize_cisl_container_command,
     run_cisl_container_snapshot_verifier,
@@ -319,6 +321,54 @@ def _external_completion_authority(
     return path, key, evidence
 
 
+def _bind_approved_cisl_callback(
+    callback: Callable[..., Any] | None,
+    *,
+    state_root: Path,
+    canonical_root: Path,
+    cleanup_lease: _CISLCleanupLease | None,
+    approved_template_sha256: str | None,
+    require_copy_integrity: bool,
+) -> Callable[..., Any]:
+    """Bind the controller's cleanup lease to the known native entry point only."""
+    native = run_cisl_container_snapshot_verifier
+    pins = {
+        "approved_template_sha256": approved_template_sha256,
+        "require_copy_integrity": require_copy_integrity,
+    }
+    unsupported = "CISL_CALLBACK_INCOMPATIBLE"
+    native_callback = callback is native or callback is None
+    options: dict[str, Any] = {}
+    if isinstance(callback, partial) and partial.func.__get__(callback) is native:
+        if type(callback) is not partial or callback.args or "cleanup_lease" in callback.keywords:
+            raise ControllerError(f"{unsupported}: native partial owns no input or lease")
+        options = dict(callback.keywords)
+        try:
+            signature(native).bind_partial(None, None, **options)
+        except (TypeError, ValueError) as exc:
+            raise ControllerError(f"{unsupported}: native partial input binding") from exc
+        bound_root = options.get("state_root")
+        if bound_root is not None and (
+            not isinstance(bound_root, Path)
+            or bound_root.resolve() not in (state_root.resolve(), canonical_root)
+        ):
+            raise ControllerError(f"{unsupported}: native partial cleanup root differs from plan")
+        if any(key in options and options[key] != value for key, value in pins.items()):
+            raise ControllerError(f"{unsupported}: native partial conflicts with signed settings")
+        native_callback = True
+
+    if native_callback:
+        options.update(pins, state_root=state_root, cleanup_lease=cleanup_lease)
+        return partial(native, **options)
+    if not callable(callback):
+        raise ControllerError(f"{unsupported}: verifier is not callable")
+    return (
+        partial(callback, **pins)
+        if approved_template_sha256 is not None or require_copy_integrity
+        else callback
+    )
+
+
 def run_approved_plan_lifecycle(
     spec_path: Path | str,
     *,
@@ -565,20 +615,14 @@ def _run_approved_plan(
     template = external_plan.environment_template_sha256 if external_plan is not None else None
     if template is not None and template != VERIFIED_ENV_TEMPLATE_SHA256:
         raise ControllerError("unapproved environment template digest")
-    if cisl_verifier is None:
-        cisl_verifier = partial(
-            run_cisl_container_snapshot_verifier,
-            state_root=layout.queue_path.parent,
-            cleanup_lease=cleanup_lease,
-            approved_template_sha256=template,
-            require_copy_integrity=bool(docker_criteria),
-        )
-    elif template is not None or docker_criteria:
-        cisl_verifier = partial(
-            cisl_verifier,
-            approved_template_sha256=template,
-            require_copy_integrity=bool(docker_criteria),
-        )
+    cisl_verifier = _bind_approved_cisl_callback(
+        cisl_verifier,
+        state_root=layout.queue_path.parent,
+        canonical_root=cleanup_dirs[0],
+        cleanup_lease=cleanup_lease,
+        approved_template_sha256=template,
+        require_copy_integrity=bool(docker_criteria),
+    )
     milestone_id = str(plan_obj.get("milestone_id", grant.milestone_id))
 
     qual_report = qualification_report

@@ -8,11 +8,13 @@ import os
 import secrets
 import subprocess
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
 import yaml
 
+from aipc.adapters.gemini import antigravity_transport as cisl_transport
 from aipc.adapters.gemini.antigravity_transport import VERIFIED_ENV_TEMPLATE_SHA256
 from aipc.adapters.gemini.doctor import DEFAULT_CISL_VERIFIER_IMAGE, check_docker
 from aipc.adapters.subscription_qualification import (
@@ -442,16 +444,22 @@ _EXTERNAL_IDENTITIES = (
         "strict_docker",
         "interrupt_completion",
         "multi_phase",
+        "callback_mode",
     ),
     [
-        (None, False, False, False, False, False),
-        *((identity, False, False, False, False, False) for identity in _EXTERNAL_IDENTITIES),
-        (_EXTERNAL_IDENTITIES[0], True, False, False, False, False),
-        (_EXTERNAL_IDENTITIES[0], False, True, False, False, False),
-        (_EXTERNAL_IDENTITIES[1], True, False, True, False, False),
-        (_EXTERNAL_IDENTITIES[0], False, False, False, True, False),
-        (_EXTERNAL_IDENTITIES[0], False, False, False, True, True),
-        (_EXTERNAL_IDENTITIES[0], False, False, False, False, True),
+        (None, False, False, False, False, False, "custom"),
+        *(
+            (identity, False, False, False, False, False, "custom")
+            for identity in _EXTERNAL_IDENTITIES
+        ),
+        (_EXTERNAL_IDENTITIES[0], True, False, False, False, False, "custom"),
+        (_EXTERNAL_IDENTITIES[0], False, True, False, False, False, "custom"),
+        (_EXTERNAL_IDENTITIES[1], True, False, True, False, False, "custom"),
+        (_EXTERNAL_IDENTITIES[0], False, False, False, True, False, "custom"),
+        (_EXTERNAL_IDENTITIES[0], False, False, False, True, True, "custom"),
+        (_EXTERNAL_IDENTITIES[0], False, False, False, False, True, "custom"),
+        (_EXTERNAL_IDENTITIES[0], False, False, False, False, False, "native-partial"),
+        (_EXTERNAL_IDENTITIES[1], False, False, False, False, True, "native-direct"),
     ],
 )
 def test_run_approved_plan_end_to_end_and_replay_rejection(
@@ -464,6 +472,7 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     strict_docker: bool,
     interrupt_completion: bool,
     multi_phase: bool,
+    callback_mode: str,
 ) -> None:
     """Native approved-plan lifecycle with simulated provider transports."""
     if real_docker:
@@ -512,6 +521,7 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         )
 
     def _fake_cisl(*_args, **kwargs):
+        assert "cleanup_lease" not in kwargs
         return ContainerSnapshotVerificationReceipt(
             container_image=kwargs.get("container_image", "aipc-cisl-verify:py313-v1"),
             container_runtime=kwargs.get("container_runtime", "docker"),
@@ -585,15 +595,50 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
     import aipc.controller.plan_runner as pr_mod
 
     orig_run = pr_mod.run_approved_plan_lifecycle
+    native_calls, outcomes = [], []
+    callback = None if real_docker else _fake_cisl
+    if callback_mode.startswith("native-"):
+        native = cisl_transport.run_cisl_container_snapshot_verifier
+        real_run = subprocess.run
+        fake_docker = "package-e-fake-docker"
+
+        def _native_docker_check(**_kwargs):
+            return {"qualified": True, "executable": fake_docker}
+
+        def _native_runner(argv, *args, **kwargs):
+            if argv and argv[0] == fake_docker:
+                assert argv[1] == "run"
+                native_calls.append(kwargs["timeout"])
+                return subprocess.CompletedProcess(
+                    argv, 0, "2 passed in 0.05s\n__AIPC_EXIT_CODES__=[0]\n", ""
+                )
+            return real_run(argv, *args, **kwargs)
+
+        if callback_mode == "native-partial":
+            original = json.loads(spec_path.read_bytes())["milestone_trust_context"]
+            state_root = Path(original["trusted_external_root"]) / "runtime" / "state"
+            callback = partial(
+                native,
+                state_root=state_root,
+                timeout_seconds=43,
+                docker_checker=_native_docker_check,
+                subprocess_runner=_native_runner,
+            )
+        else:
+            monkeypatch.setattr(cisl_transport, "check_docker", _native_docker_check)
+            monkeypatch.setattr(cisl_transport.subprocess, "run", _native_runner)
+            callback = native
 
     def _bound_run(path):
-        return orig_run(
+        report = orig_run(
             path,
             qualification_report=_make_fake_qual_report(),
             worker_invoker=_fake_worker,
-            cisl_verifier=None if real_docker else _fake_cisl,
+            cisl_verifier=callback,
             reviewer_transport_factory=_fake_transport_factory,
         )
+        outcomes.append(report)
+        return report
 
     monkeypatch.setattr(pr_mod, "run_approved_plan_lifecycle", _bound_run)
 
@@ -620,6 +665,11 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         return
 
     rc = cli_main(["--run-approved-plan", str(spec_path)])
+    if callback_mode.startswith("native-"):
+        assert outcomes and outcomes[0]["gate_outcome"] == "PASS", (
+            outcomes[0].get("terminal_blocker") if outcomes else "no lifecycle outcome"
+        )
+        assert native_calls == ([43] if callback_mode == "native-partial" else [120])
     if stale_review:
         assert rc == 1
         assert "clean authorized Candidate" in capsys.readouterr().err
@@ -828,6 +878,51 @@ def test_external_admission_rejects_without_dispatch(
         )
     assert (queue_path.read_bytes(), ledger_path.read_bytes()) == before
     assert not state_path.exists()
+
+
+@pytest.mark.parametrize(
+    "binding", ["position", "workspace", "wrong-root", "lease", "subclass", "noncallable"]
+)
+def test_native_cisl_callback_rejects_conflict_before_dispatch(tmp_path, monkeypatch, binding):
+    spec_path, repo, _ = _setup_fixture(
+        tmp_path, external_identity=_EXTERNAL_IDENTITIES[0], monkeypatch=monkeypatch
+    )
+    native = cisl_transport.run_cisl_container_snapshot_verifier
+
+    class NativePartial(partial):
+        pass
+
+    callbacks = {
+        "position": partial(native, repo),
+        "workspace": partial(native, workspace=repo),
+        "wrong-root": partial(native, state_root=tmp_path / "other-project"),
+        "lease": partial(native, cleanup_lease=object()),
+        "subclass": NativePartial(native),
+        "noncallable": "not-a-verifier",
+    }
+    auth = json.loads(spec_path.read_bytes())["milestone_trust_context"]
+    state = Path(auth["trusted_external_root"]) / "runtime" / "state"
+    paths = tuple(
+        state / n
+        for n in ("canonical_queue.json", "repair_budget_ledger.json", "project_state.json")
+    )
+
+    def snapshot():
+        return tuple(path.read_bytes() if path.exists() else None for path in paths)
+
+    before = snapshot()
+
+    async def no_invocation(*_args, **_kwargs):
+        pytest.fail("Invalid callback reached Worker transport")
+
+    with pytest.raises(ControllerError, match="CISL_CALLBACK_INCOMPATIBLE"):
+        run_approved_plan_lifecycle(
+            spec_path,
+            qualification_report=_make_fake_qual_report(),
+            worker_invoker=no_invocation,
+            cisl_verifier=callbacks[binding],
+        )
+    assert snapshot() == before
 
 
 def test_run_approved_plan_rejects_tampered_plan_bytes(tmp_path: Path) -> None:
