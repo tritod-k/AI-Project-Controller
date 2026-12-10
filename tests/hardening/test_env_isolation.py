@@ -10,19 +10,7 @@ import sys
 
 import pytest
 
-from aipc.hardening import (
-    CHILD_ENVIRONMENT_ISOLATION_BLOCKED,
-    ChildEnvironmentIsolationError,
-    EnvironmentIsolationReport,
-    SubscriptionBoundaryError,
-    assert_argv_no_credentials,
-    assert_child_env_isolated,
-    assert_subscription_only_mode,
-    build_sanitized_child_env,
-    inspect_credential_var_names,
-    is_prohibited_child_env_var,
-    prepare_isolated_child_invocation,
-)
+from aipc._env_var_policy import is_prohibited_child_env_var
 
 SYNTHETIC_GEMINI_MARKER = "SYNTHETIC_DUMMY_GEMINI_MARKER_NOT_REAL_000"
 SYNTHETIC_AIZA_TOKEN = "AIza" + "X" * 35
@@ -45,6 +33,8 @@ def test_prohibited_var_name_detection_is_case_insensitive() -> None:
 
 
 def test_inspect_credential_var_names_never_exposes_values() -> None:
+    from aipc.hardening import inspect_credential_var_names
+
     fake_outer_env = {
         "PATH": "/usr/bin",
         "gemini_api_key": SYNTHETIC_GEMINI_MARKER,
@@ -61,6 +51,8 @@ def test_inspect_credential_var_names_never_exposes_values() -> None:
 
 
 def test_build_sanitized_child_env_strips_outer_credentials_case_insensitively() -> None:
+    from aipc.hardening import assert_child_env_isolated, build_sanitized_child_env
+
     fake_outer_env = {
         "Path": r"C:\Windows\System32",
         "SystemRoot": r"C:\Windows",
@@ -91,6 +83,12 @@ def test_build_sanitized_child_env_strips_outer_credentials_case_insensitively()
 
 
 def test_build_sanitized_child_env_fails_closed_on_extra_env_injection() -> None:
+    from aipc.hardening import (
+        CHILD_ENVIRONMENT_ISOLATION_BLOCKED,
+        ChildEnvironmentIsolationError,
+        build_sanitized_child_env,
+    )
+
     base = {"PATH": r"C:\Windows\System32"}
     with pytest.raises(ChildEnvironmentIsolationError, match=CHILD_ENVIRONMENT_ISOLATION_BLOCKED):
         build_sanitized_child_env(base, extra_env={"gemini_api_key": SYNTHETIC_GEMINI_MARKER})
@@ -100,6 +98,12 @@ def test_build_sanitized_child_env_fails_closed_on_extra_env_injection() -> None
 
 
 def test_assert_argv_no_credentials_blocks_cli_flag_leakage() -> None:
+    from aipc.hardening import (
+        CHILD_ENVIRONMENT_ISOLATION_BLOCKED,
+        ChildEnvironmentIsolationError,
+        assert_argv_no_credentials,
+    )
+
     safe_argv = ("python", "-m", "pytest", "-q")
     assert assert_argv_no_credentials(safe_argv) == safe_argv
 
@@ -121,6 +125,8 @@ def test_assert_argv_no_credentials_blocks_cli_flag_leakage() -> None:
 
 
 def test_prepare_isolated_child_invocation_produces_secret_free_report() -> None:
+    from aipc.hardening import EnvironmentIsolationReport, prepare_isolated_child_invocation
+
     fake_outer_env = {
         "SystemRoot": r"C:\Windows",
         "GEMINI_API_KEY": SYNTHETIC_GEMINI_MARKER,
@@ -139,6 +145,8 @@ def test_prepare_isolated_child_invocation_produces_secret_free_report() -> None
 
 
 def test_child_subprocess_does_not_receive_synthetic_outer_gemini_api_key() -> None:
+    from aipc.hardening import build_sanitized_child_env, prepare_isolated_child_invocation
+
     fake_outer_env = {
         **build_sanitized_child_env(),
         "GEMINI_API_KEY": SYNTHETIC_GEMINI_MARKER,
@@ -179,6 +187,8 @@ def test_child_subprocess_does_not_receive_synthetic_outer_gemini_api_key() -> N
 
 
 def test_assert_subscription_only_mode_rejects_api_key_billing() -> None:
+    from aipc.hardening import SubscriptionBoundaryError, assert_subscription_only_mode
+
     assert_subscription_only_mode("subscription_oauth", component="AntigravityWorker")
     assert_subscription_only_mode("codex_subscription_cli", component="CodexReviewer")
 
@@ -200,3 +210,25 @@ def test_assert_subscription_only_mode_rejects_api_key_billing() -> None:
             component="InnerRouter",
             allow_api_key_fallback=True,
         )
+
+
+def test_env_name_test_collects_without_importing_model_packages() -> None:
+    probe = (
+        "import runpy,sys; "
+        "blocked=('pydantic','aipc.domain.models','aipc.hardening'); "
+        "assert not any(n in sys.modules for n in blocked); "
+        "runpy.run_path(sys.argv[1]); "
+        "assert not any(n in sys.modules for n in blocked)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", probe, __file__], capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_env_name_policy_public_aliases_are_the_same_callable() -> None:
+    from aipc import hardening
+    from aipc.hardening import env_isolation
+
+    assert hardening.is_prohibited_child_env_var is is_prohibited_child_env_var
+    assert env_isolation.is_prohibited_child_env_var is is_prohibited_child_env_var
