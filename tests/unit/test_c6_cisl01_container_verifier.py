@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -47,19 +48,29 @@ def test_cleanup_lease_cross_process_canonical_root_and_cancellation(tmp_path: P
             == 0
         )
 
-    with pytest.raises(KeyboardInterrupt), transport._reserve_cisl_cleanup(phase) as lease:
-        assert not child_can_lock(state)
-        assert child_can_lock(other)
-        with (
-            pytest.raises(WorkspaceGitQuiescenceError),
-            transport._reserve_cisl_cleanup(other, lease),
-        ):
-            pytest.fail("lease accepted for a different project")
-        with transport._reserve_cisl_cleanup(state, lease):
+    observed_leases = []
+
+    def cancel_owner() -> None:
+        with transport._reserve_cisl_cleanup(phase) as lease:
+            observed_leases.append(lease)
             assert not child_can_lock(state)
-        raise KeyboardInterrupt
+            assert child_can_lock(other)
+            with (
+                pytest.raises(WorkspaceGitQuiescenceError),
+                transport._reserve_cisl_cleanup(other, lease),
+            ):
+                pytest.fail("lease accepted for a different project")
+            with transport._reserve_cisl_cleanup(state, lease):
+                assert not child_can_lock(state)
+            raise KeyboardInterrupt
+
+    pytest.raises(KeyboardInterrupt, cancel_owner)
+    assert len(observed_leases) == 1
     assert child_can_lock(state)
-    with pytest.raises(WorkspaceGitQuiescenceError), transport._reserve_cisl_cleanup(state, lease):
+    with (
+        pytest.raises(WorkspaceGitQuiescenceError),
+        transport._reserve_cisl_cleanup(state, observed_leases[0]),
+    ):
         pytest.fail("expired lease accepted")
 
 
@@ -363,11 +374,13 @@ def test_cisl_detects_snapshot_immutability_violation(tmp_path: Path) -> None:
     assert receipt.pre_snapshot_hashes["mod.py"] != receipt.post_snapshot_hashes["mod.py"]
 
 
+@pytest.mark.capability_real_docker
 def test_cisl_live_docker_tmpfs_snapshot_verifier(tmp_path: Path) -> None:
     """Live Docker test against aipc-cisl-verify:py313-v1 on tmpfs /tmp/work."""
     docker_info = check_docker(runtime="docker", image=DEFAULT_CISL_VERIFIER_IMAGE)
-    if not docker_info.get("qualified"):
-        pytest.skip(f"Docker or {DEFAULT_CISL_VERIFIER_IMAGE} not available: {docker_info}")
+    pin = os.environ.get("AIPC_TEST_CISL_IMAGE_ID")
+    assert docker_info.get("qualified"), f"Required real Docker profile failed: {docker_info}"
+    assert pin and pin.startswith("sha256:") and docker_info["image_id"] == pin
 
     ws = tmp_path / "workspace"
     src_dir = ws / "src" / "sample_pkg"
@@ -399,7 +412,7 @@ def test_cisl_live_docker_tmpfs_snapshot_verifier(tmp_path: Path) -> None:
             (r".venv\Scripts\python.exe", "-m", "pytest", "-q", "tests"),
         ],
         turn_id="live-cisl01",
-        container_image=DEFAULT_CISL_VERIFIER_IMAGE,
+        container_image=pin,
     )
 
     assert receipt.passed is True, receipt.log_text

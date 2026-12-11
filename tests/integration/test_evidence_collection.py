@@ -304,9 +304,9 @@ def test_atomic_manifest_failure_leaves_no_completed_manifest(inputs, tmp_path, 
         collect(inputs, tmp_path)
 
 
+@pytest.mark.capability_ntfs
 def test_junction_escape_is_unavailable(inputs, tmp_path):
-    if os.name != "nt":
-        pytest.skip("Windows junction test")
+    assert os.name == "nt", "Required NTFS junction profile is unavailable"
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "data").write_text("outside")
@@ -376,6 +376,7 @@ def test_unreadable_artifact_is_explicit_failure(inputs, tmp_path, monkeypatch):
 def test_manifest_written_last_using_existing_atomic_writer(inputs, tmp_path, monkeypatch):
     storage = importlib.import_module("aipc.storage.json_store")
     replace = storage.os.replace
+    renames = []
 
     def inspect(source, target):
         if Path(target).name == "manifest.json":
@@ -384,20 +385,21 @@ def test_manifest_written_last_using_existing_atomic_writer(inputs, tmp_path, mo
                 data = (Path(target).parent / artifact["path"]).read_bytes()
                 assert hashlib.sha256(data).hexdigest() == artifact["sha256"]
             assert not Path(target).exists()
+            renames.append(Path(target))
         return replace(source, target)
 
     monkeypatch.setattr(storage.os, "replace", inspect)
     collect(inputs, tmp_path)
+    assert renames == [directory(tmp_path) / "manifest.json"]
+    assert renames[0].is_file()
 
 
+@pytest.mark.capability_symlink
 def test_destination_symlink_rejected_before_collection(inputs, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     link = tmp_path / "runs"
-    try:
-        link.symlink_to(outside, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"symlink creation unavailable: {exc}")
+    link.symlink_to(outside, target_is_directory=True)
     with pytest.raises(importlib.import_module("aipc.domain.errors").EvidencePathError):
         collect(inputs, tmp_path)
     assert list(outside.iterdir()) == []

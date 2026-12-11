@@ -81,4 +81,22 @@ jobs:
         run: |
           git config --global user.name "AIPC CI"
           git config --global user.email "ci@aipc.local"
-          python -m pytest tests/unit tests/contract tests/gemini tests/integration/test_cli.py tests/integration/test_run_approved_plan_cli.py tests/routing/test_router.py tests/routing/test_structure.py tests/consensus/test_consensus.py tests/observability/test_metrics.py tests/dashboard/test_dashboard.py tests/mcp/test_mcp_tools.py tests/hardening/test_production_hardening.py tests/hardening/test_env_isolation.py tests/controller/test_task_queue.py tests/review/test_subscription_reviewer.py tests/controller/test_repair_and_rereview.py tests/controller/test_self_dev_runner.py tests/plugins/test_plugin_extension_model.py tests/e2e/test_full_mock_e2e.py tests/e2e/test_provider_qualification_and_fallback.py -q -m "not live"
+          python -m pytest tests/unit tests/contract tests/gemini tests/integration/test_cli.py tests/integration/test_evidence_collection.py tests/integration/test_run_approved_plan_cli.py tests/routing/test_router.py tests/routing/test_structure.py tests/consensus/test_consensus.py tests/observability/test_metrics.py tests/dashboard/test_dashboard.py tests/mcp/test_mcp_tools.py tests/hardening/test_production_hardening.py tests/hardening/test_env_isolation.py tests/controller/test_task_queue.py tests/review/test_subscription_reviewer.py tests/controller/test_repair_and_rereview.py tests/controller/test_self_dev_runner.py tests/plugins/test_plugin_extension_model.py tests/e2e/test_full_mock_e2e.py tests/e2e/test_provider_qualification_and_fallback.py -q -m "not live and not capability_ntfs and not capability_symlink and not capability_real_docker"
+
+      - name: Required real Docker and symlink capabilities
+        run: |
+          python -m pytest -q tests/unit/test_c6_cisl01_container_verifier.py::test_cisl_live_docker_tmpfs_snapshot_verifier tests/integration/test_evidence_collection.py::test_destination_symlink_rejected_before_collection --junitxml=capability.xml
+          python -c 'import sys, xml.etree.ElementTree as e; a=list(e.parse(sys.argv[1]).iter("testcase")); assert sorted(c.get("name") for c in a)==sorted(sys.argv[2:]) and all(not any(c.find(k) is not None for k in ("skipped","error","failure")) for c in a)' capability.xml test_cisl_live_docker_tmpfs_snapshot_verifier test_destination_symlink_rejected_before_collection
+
+  required-ntfs-junction:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[dev]"
+      - shell: bash
+        run: |
+          python -m pytest -q tests/integration/test_evidence_collection.py::test_junction_escape_is_unavailable --junitxml=ntfs.xml
+          python -c 'import sys, xml.etree.ElementTree as e; a=list(e.parse(sys.argv[1]).iter("testcase")); assert sorted(c.get("name") for c in a)==sorted(sys.argv[2:]) and all(not any(c.find(k) is not None for k in ("skipped","error","failure")) for c in a)' ntfs.xml test_junction_escape_is_unavailable

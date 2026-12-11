@@ -25,6 +25,11 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "capability_ntfs: requires working NTFS junction creation",
+    "capability_symlink: requires directory symlink creation",
+    "capability_real_docker: requires real Docker and the approved CISL image",
+]
 
 [tool.ruff]
 target-version = "py311"
