@@ -951,11 +951,70 @@ async def invoke_antigravity_cli_worker(
         "-p",
         task.prompt,
     ]
+    return await _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir)
+
+
+async def invoke_codex_cli_worker(
+    task: TaskRequest,
+    config: SubscriptionWorkerConfig,
+    env: Mapping[str, str],
+    resolved_model: str,
+) -> WorkerInvocationResponse:
+    import importlib.util
+
+    from aipc.hardening.env_isolation import assert_argv_no_credentials
+
+    binary = importlib.util.find_spec("codex_cli_bin")
+    if binary is None or not binary.origin:
+        raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
+    exe = Path(binary.origin).parent / "bin" / ("codex.exe" if os.name == "nt" else "codex")
+    if not exe.is_file() or config.auth_mode != "codex_subscription":
+        raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
+    ev_dir = Path(config.evidence_output_dir).resolve() / task.task_id
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    argv = [
+        str(exe),
+        "exec",
+        "--ephemeral",
+        "--json",
+        "-s",
+        "workspace-write",
+        "-C",
+        str(Path(config.candidate_worktree).resolve()),
+    ]
+    # Keep the command bound to subscription login and the current checkout.
+    for option in (
+        'forced_login_method="chatgpt"',
+        'model_provider="openai"',
+        'approval_policy="never"',
+        'web_search="disabled"',
+        "sandbox_workspace_write.network_access=false",
+        "sandbox_workspace_write.writable_roots=[]",
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        "sandbox_workspace_write.exclude_slash_tmp=true",
+        "features.multi_agent=false",
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        "features.js_repl=false",
+        "features.plugins=false",
+        "features.computer_use=false",
+        "features.remote_control=false",
+        "features.memories=false",
+    ):
+        argv.extend(["-c", option])
+    if resolved_model != "codex-subscription-default":
+        argv.extend(["-m", resolved_model])
+    argv.append("-")
+    assert_argv_no_credentials(argv)
+    return await _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, codex=True)
+
+
+async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, codex=False):
     job_obj = _WindowsKillOnCloseJob(strict=(os.name == "nt"))
     exec_kwargs: dict[str, Any] = {
         "cwd": str(Path(config.candidate_worktree).resolve()),
         "env": dict(env),
-        "stdin": asyncio.subprocess.DEVNULL,
+        "stdin": asyncio.subprocess.PIPE if codex else asyncio.subprocess.DEVNULL,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
         "start_new_session": (os.name != "nt"),
@@ -997,12 +1056,17 @@ async def invoke_antigravity_cli_worker(
         if isinstance(exc, ControllerError):
             raise
         raise ControllerError(str(exc)) from exc
+    io = asyncio.create_task(
+        proc.communicate(task.prompt.encode("utf-8")) if codex else proc.communicate()
+    )
+    interrupted = False
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(),
+            asyncio.shield(io),
             timeout=float(max(1, int(task.timeout_seconds))),
         )
     except (asyncio.CancelledError, TimeoutError):
+        interrupted = True
         try:
             if os.name == "nt":
                 _terminate_worker_process_tree(proc, env, job_obj=job_obj)
@@ -1018,9 +1082,12 @@ async def invoke_antigravity_cli_worker(
                         pass
         finally:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                stdout_b, stderr_b = await asyncio.wait_for(io, timeout=2.0)
+                for suffix, raw in (("stdout", stdout_b), ("stderr", stderr_b)):
+                    with (ev_dir / f"interrupted-{suffix}.bin").open("xb") as stream:
+                        stream.write(raw)
             except TimeoutError:
-                pass
+                interrupted = False
             finally:
                 transport = getattr(proc, "_transport", None)
                 if transport is not None and hasattr(transport, "close"):
@@ -1032,6 +1099,26 @@ async def invoke_antigravity_cli_worker(
                 _terminate_pid_tree(proc.pid, env, require_tree_kill=True, job_obj=job_obj)
         finally:
             job_obj.close()
+        if interrupted and proc.returncode is not None:
+            owner = asyncio.current_task()
+            if owner is not None:
+                owner.aipc_reaped_pid = proc.pid
+    if codex:
+        events = [json.loads(line) for line in stdout_b.splitlines() if line.strip()]
+        threads = [e["thread_id"] for e in events if e.get("type") == "thread.started"]
+        if (
+            proc.returncode != 0
+            or len(threads) != 1
+            or not events
+            or events[-1].get("type") != "turn.completed"
+            or any(e.get("type") in ("error", "turn.failed") for e in events)
+        ):
+            raise RuntimeError("Codex subscription Worker did not complete")
+        raw_file = ev_dir / "codex_output.jsonl"
+        raw_file.write_bytes(stdout_b)
+        return WorkerInvocationResponse(
+            session_id=threads[0], model_used=resolved_model, raw_output_ref=str(raw_file)
+        )
     stdout_text = stdout_b.decode("utf-8", errors="replace")
     stderr_text = stderr_b.decode("utf-8", errors="replace")
     lines = [ln for ln in stdout_text.splitlines() if ln.strip().startswith("{")]
@@ -1705,7 +1792,9 @@ class AntigravitySubscriptionWorkerAutomation:
             )
             kind, reason = classify_subscription_operational_error(exc)
             if kind == "TIMEOUT":
-                raise AgentTimeoutError(reason) from None
+                timeout = AgentTimeoutError(reason)
+                timeout.reaped_pid = getattr(fut, "aipc_reaped_pid", None)
+                raise timeout from None
             if isinstance(kind, ProviderCondition):
                 raise ProviderInterruption(
                     kind,
@@ -1846,7 +1935,7 @@ class AntigravitySubscriptionWorkerAutomation:
         terminal = self._replay_cisl_terminal(task, worktree, sanitized_env)
         if external and terminal is not None:
             raise MilestoneAuthorizationError("External Worker terminal replay is forbidden")
-        admitted_sha = owner_turn = None
+        admitted_sha = owner_turn = recovery_plan = None
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
                 raise MilestoneAuthorizationError(
@@ -1965,7 +2054,7 @@ class AntigravitySubscriptionWorkerAutomation:
                         )
                     expected_sha = (
                         plan.base_commit_sha
-                        if task.attempt == 1
+                        if task.attempt == 1 or plan.timeout_recovery is not None
                         else queued.attempts[-2].candidate_sha
                     )
                     if (
@@ -1984,6 +2073,22 @@ class AntigravitySubscriptionWorkerAutomation:
                             "External Worker differs from signed scope or prior Candidate"
                         )
                 attempt = queued.attempts[-1]
+                recovery = plan.timeout_recovery
+                if recovery is not None:
+                    if (
+                        recovery.action != "recover"
+                        or task.attempt != 2
+                        or queued.recovery_cleared_for_attempt != 2
+                        or task.timeout_seconds != recovery.worker_timeout_seconds
+                        or self._config.provider_id != recovery.worker_provider
+                        or self._config.model_requested != recovery.worker_model
+                        or attempt.operation_id != f"{task.task_id}-recovery-02"
+                        or not state.authority_history
+                        or state.authority_history[-1]["recovery_authority_sha256"]
+                        != verified_auth.record_sha256
+                    ):
+                        raise MilestoneAuthorizationError("Unbound recovery invocation")
+                    recovery_plan = plan
                 reservation = state.reservations.get(attempt.reservation_id or "")
                 if (
                     reservation is None
@@ -2004,8 +2109,13 @@ class AntigravitySubscriptionWorkerAutomation:
         pre_changes, _ = self._collect_git_changes_and_diff(worktree, sanitized_env)
         worktree_is_clean = not bool(pre_changes)
         base_sha = self._read_head_sha(worktree, sanitized_env)
+        if recovery_plan is not None:
+            from aipc.recovery.external_timeout import verify_partial
+
+            verify_partial(recovery_plan)
         if runtime_signed and (
-            (task.attempt == 1 and base_sha != admitted_sha) or not worktree_is_clean
+            (task.attempt == 1 and base_sha != admitted_sha)
+            or (not worktree_is_clean and recovery_plan is None)
         ):
             raise MilestoneAuthorizationError("Runtime checkout drifted from the approved baseline")
         resolved_model = self._verify_runtime_qualification(worktree_is_clean=worktree_is_clean)

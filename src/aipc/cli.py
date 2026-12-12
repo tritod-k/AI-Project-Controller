@@ -1075,6 +1075,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(f"Native plan execution error: {exc}\n")
             return 1
         print(json.dumps(report, indent=2))
+        if report.get("settlement") == "SETTLED":
+            return 0
         return 0 if report.get("gate_outcome") == "PASS" else 1
 
     # 0. --multi-status read-only multi-project dashboard snapshot

@@ -334,7 +334,7 @@ class SubscriptionReviewerGateConfig(CanonicalRecord):
     require_cross_provider_for_high_risk: StrictBool = True
     require_deterministic_objective_check: StrictBool = True
     reviewer_authority: NonBlank = "milestone-b-independent-subscription-reviewer"
-    timeout_seconds: StrictInt = Field(default=60, ge=1, le=1200)
+    timeout_seconds: StrictInt = Field(default=1800, ge=1, le=1800)
     max_prompt_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_output_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_provider_invocations: Literal[1] | None = None

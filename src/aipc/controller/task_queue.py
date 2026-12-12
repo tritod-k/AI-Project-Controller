@@ -1514,17 +1514,31 @@ class PersistentTaskQueue:
             if external:
                 from aipc.controller.plan_runner import verify_external_checkout
                 from aipc.controller.repair_budget import DurableRepairBudgetLedger
+                from aipc.recovery.external_timeout import recovery_route
 
                 plan = self._verify_external_snapshot(snap)
+                recovering = recovery_route(plan, target, route, operation_id)
+                if recovering and (
+                    provider != plan.timeout_recovery.worker_provider
+                    or worker_id != target.attempts[0].worker_id
+                ):
+                    raise ControllerError("Recovery actor differs from approval")
                 verify_external_checkout(plan, target.last_candidate_sha or plan.base_commit_sha)
                 if (
                     type(ledger) is not DurableRepairBudgetLedger
                     or ledger.path != self._repair_budget_path
                     or candidate_sha != plan.base_commit_sha
                     or target.current_attempt >= target.contract.max_attempts
-                    or route
-                    != ("REVIEW_COORDINATOR" if target.attempts else "INITIAL_WORKER_DISPATCH")
-                    or (target.attempts and target.attempts[-1].review_verdict != "REVISE")
+                    or (
+                        not recovering
+                        and route
+                        != ("REVIEW_COORDINATOR" if target.attempts else "INITIAL_WORKER_DISPATCH")
+                    )
+                    or (
+                        not recovering
+                        and target.attempts
+                        and target.attempts[-1].review_verdict != "REVISE"
+                    )
                     or tuple(target_paths or ()) != plan.in_scope
                 ):
                     raise ControllerError(
@@ -2233,6 +2247,66 @@ class PersistentTaskQueue:
             return prior
         except (RepairBudgetError, KeyError, TypeError, ValueError, IndexError, OSError) as exc:
             raise ControllerError("Invalid original consumption provenance") from exc
+
+    def _timeout_postimage(self, snap, grant, interruption, *, settled):
+        """Close the interrupted attempt without a fabricated Worker or review result."""
+        task = snap.tasks[0]
+        plan = grant.external_plan
+        recovery = plan.timeout_recovery
+        attempt = task.attempts[0]
+        resume = recovery.action == "recover"
+        if (
+            task.current_attempt != 1
+            or task.contract.task_id != plan.task_id
+            or task.contract.phase_id != plan.phase_id
+            or task.status != (QueuedTaskStatus.BLOCKED if settled else QueuedTaskStatus.RUNNING)
+            or task.active_attempt_id != (None if settled else recovery.attempt_id)
+            or attempt.attempt_id != recovery.attempt_id
+            or attempt.operation_id != interruption["operation_id"]
+            or attempt.reservation_id != interruption["reservation_id"]
+            or attempt.provider != interruption["provider"]
+            or attempt.worker_receipt_sha256
+            or attempt.review_id
+            or attempt.gate_verdict
+            or attempt.dispatch_stage != ("INTERRUPTED" if settled else "DISPATCHED")
+            or (resume and task.contract.max_attempts < 2)
+            or snap.reconciliation_required
+            or task.reconciliation_required
+        ):
+            raise ControllerError("Timeout Queue identity or attempt budget conflict")
+        if not settled:
+            attempt = attempt.model_copy(
+                update={
+                    "dispatch_stage": "INTERRUPTED",
+                    "failure_reason": "TIMEOUT",
+                    "completed_at": grant.record.issued_at,
+                }
+            )
+        identity = {
+            "approval_id": grant.approval_id,
+            "approval_evidence_path": str(grant.record_path),
+        }
+        replacement = task.model_copy(
+            update={
+                "attempts": (attempt,),
+                "status": QueuedTaskStatus.ELIGIBLE if resume else QueuedTaskStatus.BLOCKED,
+                "active_attempt_id": None,
+                "interruption_reason": "TIMEOUT",
+                "recovery_cleared_for_attempt": 2 if resume else None,
+                "contract_history": (*task.contract_history, task.contract),
+                "contract": task.contract.model_copy(update=identity),
+            }
+        )
+        updated = snap.model_copy(
+            update={
+                **identity,
+                "tasks": (replacement,),
+                "updated_at": grant.record.issued_at,
+            }
+        )
+        checked = TaskQueueSnapshot.model_validate(updated.model_dump(mode="json"))
+        self._verify_external_snapshot(checked)
+        return checked
 
     def admit_authenticated_recovery(self, *, ledger, authority, policy_trust_context):
         """Revise one failed contract under HMAC authority, preserving its lineage."""
@@ -3554,7 +3628,7 @@ def reconcile_queue_and_budget_consistency(
                         reasons.append(missing_reason)
                 elif _task_never_dispatched(latest_task):
                     if (
-                        res.bucket in ("OUTER_REPAIR", "INITIAL_DISPATCH")
+                        res.bucket in ("OUTER_REPAIR", "INITIAL_DISPATCH", "RECOVERY_DISPATCH")
                         and res_id not in latest_snap.unresolved_reservation_ids
                     ):
                         ledger.release_attempt_budget(  # type: ignore[attr-defined]

@@ -55,6 +55,7 @@ from aipc.adapters.subscription_worker import (
     WorkerAutomationReceipt,
     _guard_cleanup_marker_writes,
     invoke_antigravity_cli_worker,
+    invoke_codex_cli_worker,
 )
 from aipc.agents.role_registry import (
     RoleBasedModelRegistry,
@@ -167,10 +168,32 @@ def _persist_unresolved_cleanup_markers(
         tmp_path.replace(marker)
 
 
+def operational_timeouts(spec: dict[str, Any]) -> tuple[int, int]:
+    """Resolve independently pinned external specs without changing legacy signed defaults."""
+    roles = ("worker_timeout_seconds", "reviewer_timeout_seconds")
+    if "timeout_policy" not in spec:
+        if any(role in spec for role in roles):
+            raise ControllerError("Role overrides require a versioned execution specification")
+        common = int(spec.get("timeout_seconds", 180))
+        return common, common
+    if spec["timeout_policy"] != "v1.4.2":
+        raise ControllerError("Unknown timeout policy")
+    for key in ("timeout_seconds", *roles):
+        if key in spec and (type(spec[key]) is not int or not 1 <= spec[key] <= 1800):
+            raise ControllerError("Invalid authenticated operational timeout")
+    common = spec.get("timeout_seconds", 1800)
+    return spec.get(roles[0], common), spec.get(roles[1], common)
+
+
 def verify_external_checkout(plan: ExternalProjectPlan, expected_sha: str) -> None:
     from aipc.evidence.native_verification import verify_clean_git_checkout
 
     binding = plan.external_project
+    if plan.timeout_recovery is not None and expected_sha == plan.base_commit_sha:
+        from aipc.recovery.external_timeout import verify_partial
+
+        verify_partial(plan)
+        return
     try:
         verify_clean_git_checkout(
             binding.candidate_root,
@@ -511,6 +534,29 @@ def _run_approved_plan(
             raise ControllerError("CONTAINER_CLEANUP_ADMISSION_UNAVAILABLE") from exc
     _assert_no_unresolved_container_cleanup(*cleanup_dirs)
 
+    recovery = external_plan.timeout_recovery if external_plan is not None else None
+    if recovery is not None:
+        from aipc.recovery.external_timeout import reconcile_timeout
+
+        action = reconcile_timeout(
+            grant,
+            auth_ctx,
+            spec,
+            layout,
+            project_def,
+            queue,
+            ledger,
+            loaded_policy,
+            operational_timeouts(spec),
+        )
+        if action == "settle":
+            return {
+                "settlement": "SETTLED",
+                "gate_outcome": "NOT_RUN",
+                "worker_invocations": 0,
+                "reviewer_invocations": 0,
+            }
+
     queued_task = next(
         (t for t in queue.load().tasks if t.contract.task_id == task_id),
         None,
@@ -561,7 +607,7 @@ def _run_approved_plan(
                     "worker_invocations": 0,
                     "reviewer_invocations": 0,
                 }
-        if (
+        if recovery is None and (
             queued_task.status != QueuedTaskStatus.ELIGIBLE
             or queued_task.attempts
             or budget.reservations
@@ -569,7 +615,16 @@ def _run_approved_plan(
         ):
             raise ControllerError("External execution replay or unresolved recovery rejected")
         verify_external_checkout(external_plan, external_plan.base_commit_sha)
-        if layout.project_state_path.is_file():
+        if recovery is not None:
+            if (
+                max_outer_attempts < 2
+                or queued_task.current_attempt != 1
+                or queued_task.recovery_cleared_for_attempt != 2
+                or any(r.status == "RESERVED" for r in budget.reservations.values())
+            ):
+                raise ControllerError("Invalid recovery attempt or duplicate dispatch")
+            max_outer_attempts = 2
+        elif layout.project_state_path.is_file():
             state = StateManager(layout.project_state_path).load(project_def)
             phase = next(phase for phase in project_def.phases if phase.id == phase_id)
             if (
@@ -595,7 +650,7 @@ def _run_approved_plan(
     reviewer_provider = str(spec.get("reviewer_provider", "gemini-antigravity"))
     reviewer_model = str(spec.get("reviewer_model", "gemini-4-hydrogen-medium"))
     independence_policy = str(spec.get("reviewer_independence_policy", "prefer_cross_provider"))
-    timeout_seconds = int(spec.get("timeout_seconds", 180))
+    worker_seconds, reviewer_seconds = operational_timeouts(spec)
     enable_cisl = bool(spec.get("enable_cisl", True))
     inner_default = external_limits.cisl_corrections if external_limits is not None else 1
     inner_limit = spec.get("max_inner_correction_passes", inner_default)
@@ -647,6 +702,15 @@ def _run_approved_plan(
         ).providers.get(reviewer_provider)
     if rev_report is None:
         raise ControllerError("No observed qualification for the requested Reviewer provider")
+    if recovery is not None and (
+        not qual_report.available
+        or not qual_report.subscription_auth_present
+        or not evaluate_runtime_eligibility(
+            qual_report, role="worker", requested_model=worker_model
+        ).eligible
+        or worker_provider != qual_report.provider_id
+    ):
+        raise ControllerError("Recovery provider unavailable or not qualified")
     if external_plan is not None and (
         auth_mode != qual_report.auth_mode
         or worker_family != qual_report.provider_family
@@ -720,7 +784,7 @@ def _run_approved_plan(
     last_review_id: str | None = None
     last_report: dict[str, Any] = {}
 
-    for attempt_num in range(1, max_outer_attempts + 1):
+    for attempt_num in range(2 if recovery else 1, max_outer_attempts + 1):
         _assert_no_unresolved_container_cleanup(
             layout.state_dir, layout.queue_path.parent, layout.budget_ledger_path.parent
         )
@@ -747,7 +811,7 @@ def _run_approved_plan(
             workspace=str(repo_path),
             allowed_tools=["filesystem"],
             forbidden_actions=["shell", "git", "network", "mcp"],
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=worker_seconds,
             metadata={"milestone_id": milestone_id},
         )
 
@@ -759,7 +823,10 @@ def _run_approved_plan(
         # For outer correction attempts (attempt > 1), verify against the current commit SHA
         # by keeping runtime_source_sha aligned to the base SHA on attempt 1 and reserving
         # against the pinned grant baseline on bounded correction retries.
-        dispatch_sha = initial_base_sha if attempt_num == 1 else initial_base_sha
+        if recovery:
+            op_id = f"{task_id}-recovery-02"
+            route = "RECOVERY_WORKER_DISPATCH"
+        dispatch_sha = initial_base_sha
         reservation, dispatch_entry = queue.reserve_and_begin_dispatch(
             task_id,
             ledger=ledger,
@@ -805,11 +872,27 @@ def _run_approved_plan(
         worker = AntigravitySubscriptionWorkerAutomation(
             worker_cfg,
             qualification_report=qual_report,
-            worker_invoker=worker_invoker or invoke_antigravity_cli_worker,
+            worker_invoker=worker_invoker
+            or (
+                invoke_codex_cli_worker
+                if worker_provider == "codex"
+                else invoke_antigravity_cli_worker
+            ),
             cisl_verifier=cisl_verifier,
             cleanup_lease=cleanup_lease,
         )
-        outcome = asyncio.run(worker.execute_worker_task(task_req))
+        from aipc.domain.errors import AgentTimeoutError
+
+        try:
+            outcome = asyncio.run(worker.execute_worker_task(task_req))
+        except AgentTimeoutError as error:
+            if external_plan is not None:
+                from aipc.recovery.external_timeout import retain_interruption
+
+                retain_interruption(
+                    grant, auth_ctx, spec, layout, dispatch_entry, error, worker_evidence_dir
+                )
+            raise
         receipt = outcome.receipt
         total_worker_invocations += receipt.worker_invocations_count
         candidate_sha = receipt.candidate_commit_sha
@@ -1086,7 +1169,7 @@ def _run_approved_plan(
             require_cross_provider_for_high_risk=False,
             require_deterministic_objective_check=True,
             reviewer_authority="aipc-native-fresh-readonly-reviewer",
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=reviewer_seconds,
             max_prompt_bytes=131072,
             max_output_bytes=65536,
             # One transport call per external attempt. Admission has already bounded

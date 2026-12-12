@@ -74,6 +74,7 @@ _ATTEMPT_BUDGET_ROUTES: tuple[str, ...] = (
     "VERIFICATION_FAILURE",
     "INNER_SELF_CORRECTION",
     "INITIAL_WORKER_DISPATCH",
+    "RECOVERY_WORKER_DISPATCH",
 )
 
 
@@ -262,9 +263,15 @@ class BudgetReservationRecord(CanonicalRecord):
         "VERIFICATION_FAILURE",
         "INNER_SELF_CORRECTION",
         "INITIAL_WORKER_DISPATCH",
+        "RECOVERY_WORKER_DISPATCH",
     ]
     bucket: Literal[
-        "OUTER_REPAIR", "INNER_CORRECTION", "INITIAL_INVOCATION", "INITIAL_DISPATCH"
+        "OUTER_REPAIR",
+        "INNER_CORRECTION",
+        "INITIAL_INVOCATION",
+        "INITIAL_DISPATCH",
+        "RECOVERY_DISPATCH",
+        "RECOVERY_INVOCATION",
     ] = "OUTER_REPAIR"
     inner_pass_index: NonNegativeInt = 0
     dispatch_claim_id: str | None = None
@@ -453,7 +460,11 @@ class RepairBudgetLedgerState(CanonicalRecord):
                     f"Legacy reservation '{res.reservation_id}' missing funding_source"
                 )
             if res.status == "INTERRUPTED":
-                if res.bucket not in ("INITIAL_INVOCATION", "INNER_CORRECTION"):
+                if res.bucket not in (
+                    "INITIAL_INVOCATION",
+                    "INNER_CORRECTION",
+                    "RECOVERY_INVOCATION",
+                ):
                     raise ValueError(
                         f"INTERRUPTED reservation '{res.reservation_id}' must be a worker "
                         "invocation"
@@ -1946,12 +1957,12 @@ class DurableRepairBudgetLedger:
             if "target_paths" in str(exc):
                 raise
             raise RepairBudgetError(f"target_paths invalid: {exc}") from exc
-        bucket: Literal["INITIAL_INVOCATION", "INNER_CORRECTION"] = (
+        bucket: Literal["INITIAL_INVOCATION", "INNER_CORRECTION", "RECOVERY_INVOCATION"] = (
             "INITIAL_INVOCATION" if inner_pass_index == 0 else "INNER_CORRECTION"
         )
-        route: Literal["INITIAL_WORKER_DISPATCH", "INNER_SELF_CORRECTION"] = (
-            "INITIAL_WORKER_DISPATCH" if inner_pass_index == 0 else "INNER_SELF_CORRECTION"
-        )
+        route: Literal[
+            "INITIAL_WORKER_DISPATCH", "INNER_SELF_CORRECTION", "RECOVERY_WORKER_DISPATCH"
+        ] = "INITIAL_WORKER_DISPATCH" if inner_pass_index == 0 else "INNER_SELF_CORRECTION"
 
         with _acquire_ledger_lock(self._path):
             state = self.load(loaded_policy=loaded_policy, trust_context=trust_context)
@@ -1979,6 +1990,12 @@ class DurableRepairBudgetLedger:
                     or task_id != plan.task_id
                     or norm_paths != plan.in_scope
                     or inner_pass_index > limits.cisl_corrections
+                    or (
+                        inner_pass_index > 0
+                        and sum(r.bucket == "INNER_CORRECTION" for r in state.reservations.values())
+                        >= limits.cisl_corrections
+                        and event_id not in state.event_to_reservation
+                    )
                     or event_id
                     != f"cisl-inv-{task_id}-att-{outer_attempt:02d}-pass-{inner_pass_index:02d}"
                 ):
@@ -1986,6 +2003,20 @@ class DurableRepairBudgetLedger:
                         "External Worker invocation lacks matching Queue authority"
                     )
                 dispatch = state.reservations.get(task.attempts[-1].reservation_id or "")
+                if plan.timeout_recovery is not None:
+                    if (
+                        dispatch is None
+                        or dispatch.bucket != "RECOVERY_DISPATCH"
+                        or plan.timeout_recovery.action != "recover"
+                        or outer_attempt != 2
+                        or not state.authority_history
+                        or state.authority_history[-1]["recovery_authority_sha256"]
+                        != grant.record_sha256
+                    ):
+                        raise RepairBudgetError("Recovery invocation lacks a settled dispatch")
+                    if inner_pass_index == 0:
+                        bucket = "RECOVERY_INVOCATION"
+                        route = "RECOVERY_WORKER_DISPATCH"
                 if dispatch is None or dispatch.status != "RESERVED":
                     raise RepairBudgetError(
                         "External Worker invocation lacks its reserved dispatch"
@@ -2362,6 +2393,7 @@ class DurableRepairBudgetLedger:
             "VERIFICATION_FAILURE",
             "INNER_SELF_CORRECTION",
             "INITIAL_WORKER_DISPATCH",
+            "RECOVERY_WORKER_DISPATCH",
         ] = "REVIEW_COORDINATOR",
         explicit_root_task: str | None = None,
         loaded_policy: LoadedReviewGovernancePolicy | None = None,
@@ -2422,19 +2454,29 @@ class DurableRepairBudgetLedger:
                 ).load()
                 task = queue.tasks[0]
                 verify_external_checkout(plan, task.last_candidate_sha or plan.base_commit_sha)
+                from aipc.recovery.external_timeout import recovery_route
+
+                recovering = recovery_route(plan, task, clean_route, clean_op)
                 if (
                     task.status not in (QueuedTaskStatus.ELIGIBLE, QueuedTaskStatus.REPAIR_REQUIRED)
                     or task.current_attempt + 1 != attempt
                     or state.milestone_worker_invocations_consumed
                     >= limits.aggregate_worker_invocations
-                    or (task.attempts and task.attempts[-1].review_verdict != "REVISE")
+                    or (
+                        not recovering
+                        and task.attempts
+                        and task.attempts[-1].review_verdict != "REVISE"
+                    )
                     or task_id != plan.task_id
                     or candidate_sha != plan.base_commit_sha
                     or norm_paths != plan.in_scope
                     or attempt
                     > min(1 + limits.automatic_outer_repairs, limits.independent_task_reviews)
-                    or clean_route
-                    != ("INITIAL_WORKER_DISPATCH" if attempt == 1 else "REVIEW_COORDINATOR")
+                    or (
+                        not recovering
+                        and clean_route
+                        != ("INITIAL_WORKER_DISPATCH" if attempt == 1 else "REVIEW_COORDINATOR")
+                    )
                     or clean_grant_id is not None
                     or any(
                         r.attempt == attempt and r.operation_id is not None
@@ -2450,6 +2492,9 @@ class DurableRepairBudgetLedger:
                 and auth is not None
                 and auth.expected_revision is not None
             )
+            recovery_dispatch = clean_route == "RECOVERY_WORKER_DISPATCH"
+            if recovery_dispatch and (grant is None or not recovering):
+                raise RepairBudgetError("Authenticated recovery route required")
             # Queue claims bind dispatch identity; the Worker separately charges CISL pass zero.
             bucket = "INITIAL_DISPATCH" if initial_dispatch else "OUTER_REPAIR"
             if initial_dispatch:
@@ -2540,6 +2585,9 @@ class DurableRepairBudgetLedger:
                     f"Operation '{clean_op}' already transitioned to '{existing.status}'"
                 )
 
+            if recovery_dispatch:
+                bucket = "RECOVERY_DISPATCH"
+                initial_dispatch = True  # Dispatch itself never charges the repair pool.
             if not initial_dispatch and state.milestone_consumed >= state.milestone_limit:
                 raise RepairBudgetError(
                     f"Milestone '{state.milestone_id}' aggregate repair budget exhausted "
@@ -3182,6 +3230,83 @@ class DurableRepairBudgetLedger:
             self._verify_policy_binding(updated, policy)
             write_json_atomic(self._path, updated.model_dump(mode="json"))
             return updated
+
+    def _timeout_postimage(self, state, grant, interruption, policy, *, settled):
+        """Settle only the operation. The interrupted invocation was already charged."""
+        plan = grant.external_plan
+        rec = plan.timeout_recovery
+        operation = state.reservations.get(interruption["reservation_id"])
+        calls = [r for r in state.reservations.values() if r.bucket == "INITIAL_INVOCATION"]
+        root = state.registered_roots[plan.task_id]
+        if (
+            len(state.reservations) != 2
+            or len(calls) != 1
+            or operation is None
+            or operation.bucket != "INITIAL_DISPATCH"
+            or operation.status != ("CONSUMED" if settled else "RESERVED")
+            or operation.attempt_id != rec.attempt_id
+            or operation.operation_id != interruption["operation_id"]
+            or calls[0].status != "INTERRUPTED"
+            or not calls[0].dispatch_claim_id
+            or any(
+                r.task_id != plan.task_id
+                or r.attempt != 1
+                or r.candidate_sha != plan.base_commit_sha
+                or r.approval_id != interruption["approval"]
+                for r in (operation, calls[0])
+            )
+            or root.worker_invocations_consumed != 1
+            or state.milestone_worker_invocations_consumed != 1
+            or state.global_worker_invocations_consumed < 1
+            or state.milestone_consumed != 0
+            or (
+                rec.action == "recover"
+                and (
+                    state.milestone_worker_invocations_limit <= 1
+                    or root.worker_invocations_limit <= 1
+                    or state.global_worker_invocations_consumed
+                    >= state.global_worker_invocations_limit
+                )
+            )
+        ):
+            raise RepairBudgetError("Interrupted operation or retained charge conflict")
+        if not settled:
+            operation = operation.model_copy(
+                update={
+                    "status": "CONSUMED",
+                    "consumed_at": grant.record.issued_at,
+                    "consumed_attempt_id": rec.attempt_id,
+                    "consumed_worker_id": calls[0].consumed_worker_id,
+                    "consumed_provider": interruption["provider"],
+                }
+            )
+        history = {
+            "original_grant_sha256": rec.original_grant_sha256,
+            "incident_sha256": rec.incident_sha256,
+            "recovery_authority_sha256": grant.record_sha256,
+            "previous_approval_id": state.approval_id,
+        }
+        bounded = root.model_copy(
+            update={
+                "worker_invocations_limit": min(
+                    root.worker_invocations_limit, state.milestone_worker_invocations_limit
+                )
+            }
+        )
+        result = _with_digest(
+            state.model_copy(
+                update={
+                    "approval_id": grant.approval_id,
+                    "registered_roots": {**state.registered_roots, plan.task_id: bounded},
+                    "authority_history": (*state.authority_history, history),
+                    "reservations": {**state.reservations, operation.reservation_id: operation},
+                    "updated_at": grant.record.issued_at,
+                }
+            )
+        )
+        checked = RepairBudgetLedgerState.model_validate(result.model_dump(mode="json"))
+        self._verify_policy_binding(checked, policy)
+        return checked
 
     def finalize_attempt_budget(
         self,

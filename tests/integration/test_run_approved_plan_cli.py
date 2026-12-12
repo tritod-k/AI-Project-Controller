@@ -460,6 +460,8 @@ _EXTERNAL_IDENTITIES = (
         (_EXTERNAL_IDENTITIES[0], False, False, False, False, True, "custom"),
         (_EXTERNAL_IDENTITIES[0], False, False, False, False, False, "native-partial"),
         (_EXTERNAL_IDENTITIES[1], False, False, False, False, True, "native-direct"),
+        (_EXTERNAL_IDENTITIES[1], False, False, False, False, True, "v142-recovery"),
+        (_EXTERNAL_IDENTITIES[1], True, False, False, False, True, "v142-docker"),
     ],
 )
 def test_run_approved_plan_end_to_end_and_replay_rejection(
@@ -486,6 +488,7 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         external_identity=external_identity,
         monkeypatch=monkeypatch,
         strict_docker_image=image_id if strict_docker else None,
+        max_attempts=2 if callback_mode.startswith("v142") else 1,
         multi_phase=multi_phase,
     )
     if real_docker:
@@ -497,6 +500,9 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         )
 
     async def _fake_worker(task, config, env, resolved_model):
+        if recovered and task.phase_id != "phase-next":
+            assert config.provider_id == "codex" and task.timeout_seconds == 1800
+            assert (repo / "src/app.py").read_bytes() == b"# pending\n"
         _write_lf(
             repo / "src" / "app.py",
             "def add(a: int, b: int) -> int:\n    return a + b\n\n"
@@ -629,10 +635,32 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
             monkeypatch.setattr(cisl_transport.subprocess, "run", _native_runner)
             callback = native
 
+    recovered = callback_mode.startswith("v142")
+    if recovered:
+        spec_path, original_slot = _interrupt_owned(spec_path, monkeypatch)
+        workspace = tmp_path / "workspace"
+        _git(workspace, "init", "-b", "main")
+        _git(workspace, "config", "user.name", "Offline")
+        _git(workspace, "config", "user.email", "offline@local")
+        _write_lf(workspace / ".gitattributes", "* text=auto eol=lf\n")
+        _write_lf(workspace / ".gitignore", "stable_c/\nworktrees/\nlogs/\n*.lock\n*.key\n.env*\n")
+        before = verify_workspace_git_quiescence(workspace)
+        assert not before.passed and not before.checks["queue_quiescence"]
+        if real_docker:
+            spec_path = _recovery_revision(spec_path, original_slot, monkeypatch, action="settle")
+            settled = orig_run(spec_path)
+            assert settled["settlement"] == "SETTLED"
+            intent = original_slot / "timeout-recovery/operations/settle-01.json"
+            extra = {"previous_settlement_sha256": hashlib.sha256(intent.read_bytes()).hexdigest()}
+        else:
+            extra = {}
+        spec_path = _recovery_revision(spec_path, original_slot, monkeypatch, changes=extra)
+        _synthetic_providers(monkeypatch)
+
     def _bound_run(path):
         report = orig_run(
             path,
-            qualification_report=_make_fake_qual_report(),
+            qualification_report=None if recovered else _make_fake_qual_report(),
             worker_invoker=_fake_worker,
             cisl_verifier=callback,
             reviewer_transport_factory=_fake_transport_factory,
@@ -694,6 +722,20 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         prior_ledger = prior_queue.with_name("repair_budget_ledger.json")
         prior = (prior_queue.read_bytes(), prior_ledger.read_bytes())
         assert json.loads(first_state)["completed_phases"] == [first_phase]
+        if recovered:
+            _assert_recovered(original_slot, spec_path, monkeypatch)
+            assert report["attempt"] == 2
+            assert report["reviewer_invocations"] == 1
+            from aipc.project.workspace_git_checkpoint import acquire_controller_lock
+
+            checkpoint = verify_workspace_git_quiescence(workspace)
+            assert checkpoint.passed, checkpoint.violations
+            with acquire_controller_lock(workspace / "controller.lock"):
+                for filename in (prior_queue, prior_ledger, state_path):
+                    _git(workspace, "add", "--", filename.relative_to(workspace).as_posix())
+                _git(workspace, "commit", "-m", "Isolated recovered phase")
+                assert _git(workspace, "rev-parse", "HEAD")
+            assert verify_workspace_git_quiescence(workspace).passed
         next_spec, _, _ = _setup_fixture(
             tmp_path,
             external_identity=(project_id, milestone_id, "phase-next", "task-next-01"),
@@ -1188,3 +1230,362 @@ def test_run_approved_plan_fails_closed_when_real_verification_log_missing(
     assert report["reviewer_invocations"] == 0
     assert report["queue_status"] == "BLOCKED"
     assert report["project_status"] == "FAILED"
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({}, (180, 180)),
+        ({"timeout_seconds": 73}, (73, 73)),
+        ({"timeout_policy": "v1.4.2"}, (1800, 1800)),
+        ({"timeout_policy": "v1.4.2", "worker_timeout_seconds": 11}, (11, 1800)),
+        (
+            {"timeout_policy": "v1.4.2", "timeout_seconds": 75, "reviewer_timeout_seconds": 92},
+            (75, 92),
+        ),
+    ],
+)
+def test_v142_role_deadlines(settings, expected):
+    from aipc.controller import plan_runner
+    from aipc.review.llm.models import LLMReviewerConfig
+    from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateConfig
+
+    before = json.dumps(settings)
+    assert plan_runner.operational_timeouts(settings) == expected
+    assert json.dumps(settings) == before
+    assert SubscriptionReviewerGateConfig.model_fields["timeout_seconds"].default == 1800
+    cfg = LLMReviewerConfig(reviewer_id="review", provider="codex", model="m", timeout_seconds=1800)
+    assert cfg.timeout_seconds == 1800
+
+
+@pytest.mark.parametrize("value", [0, 1801, -1, True, 1.5, "1800", None])
+def test_v142_invalid_deadlines(value):
+    from aipc.controller import plan_runner
+
+    with pytest.raises(ControllerError):
+        plan_runner.operational_timeouts({"timeout_policy": "v1.4.2", "timeout_seconds": value})
+
+
+def _pin_v142(path, data, monkeypatch):
+    raw = _write_lf(path, json.dumps(data, sort_keys=True) + "\n")
+    monkeypatch.setenv("AIPC_APPROVED_PLAN_TRUST_SHA256", hashlib.sha256(raw).hexdigest())
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_v142_timeout_interruption(tmp_path, monkeypatch, partial):
+    from aipc.domain.errors import AgentTimeoutError
+
+    path, repo, _ = _setup_fixture(
+        tmp_path, external_identity=_EXTERNAL_IDENTITIES[1], max_attempts=2, monkeypatch=monkeypatch
+    )
+    spec = json.loads(path.read_bytes())
+    spec.update(timeout_policy="v1.4.2", worker_timeout_seconds=1)
+    _pin_v142(path, spec, monkeypatch)
+    root = Path(spec["milestone_trust_context"]["trusted_external_root"])
+    state = root / "runtime/state"
+
+    async def stall(task, *_args):
+        import asyncio
+
+        assert task.timeout_seconds == 1
+        if partial:
+            (repo / "src/app.py").write_bytes(b"# retained\n")
+        await asyncio.sleep(5)
+        pytest.fail("watchdog did not fire")
+
+    with pytest.raises(AgentTimeoutError):
+        run_approved_plan_lifecycle(
+            path, qualification_report=_make_fake_qual_report(), worker_invoker=stall
+        )
+    ledger = json.loads((state / "repair_budget_ledger.json").read_bytes())
+    assert ledger["milestone_worker_invocations_consumed"] == 1
+    assert {r["status"] for r in ledger["reservations"].values()} == {"RESERVED", "INTERRUPTED"}
+    incident = json.loads((state / "interruption-01.json").read_bytes())
+    assert incident["cause"] == "TIMEOUT"
+    assert incident["termination"] == "UNKNOWN"
+    assert bool(incident["partial"]) == partial
+    with pytest.raises(ControllerError, match="replay"):
+        run_approved_plan_lifecycle(path, worker_invoker=stall)
+
+
+def _synthetic_providers(monkeypatch):
+    from types import SimpleNamespace
+
+    import aipc.controller.plan_runner as runner
+
+    primary = _make_fake_qual_report()
+    name = "codex-subscription-default"
+    replacement = primary.model_copy(
+        update={
+            "provider_id": "codex",
+            "provider_family": "openai_codex",
+            "auth_mode": "codex_subscription",
+            "supported_model_ids": (name,),
+            "model_eligibility": {name: "QUALIFIED"},
+        }
+    )
+    suite = SimpleNamespace(providers={"gemini-antigravity": primary, "codex": replacement})
+    monkeypatch.setattr(runner, "qualify_all_subscription_runtimes", lambda **_: suite)
+
+
+def _interrupt_owned(path, monkeypatch, *, write=True):
+    import sys
+
+    from aipc.adapters.subscription_worker import _owned_worker_cli
+    from aipc.domain.errors import AgentTimeoutError
+
+    spec = json.loads(path.read_bytes())
+    spec.update(timeout_policy="v1.4.2", worker_timeout_seconds=2)
+    _pin_v142(path, spec, monkeypatch)
+    auth = spec["milestone_trust_context"]
+    state = Path(auth["trusted_external_root"]) / "runtime/state/phases" / auth["required_phase_id"]
+    child = (
+        "import time,subprocess,sys,pathlib\n"
+        "subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(60)'])\n"
+        + ("pathlib.Path('src/app.py').write_bytes(b'# pending\\n')\n" if write else "")
+        + "print('fixture active',flush=True)\ntime.sleep(60)\n"
+    )
+
+    async def invoke(task, config, env, model):
+        ev = Path(config.evidence_output_dir) / task.task_id
+        ev.mkdir(parents=True, exist_ok=True)
+        argv = [sys.executable, "-B", "-c", child]
+        return await _owned_worker_cli(task, config, env, model, argv, ev)
+
+    with pytest.raises(AgentTimeoutError):
+        run_approved_plan_lifecycle(
+            path, qualification_report=_make_fake_qual_report(), worker_invoker=invoke
+        )
+    incident = json.loads((state / "interruption-01.json").read_bytes())
+    assert incident["termination"] == "REAPED"
+    assert incident["scope"] == "VERIFIED"
+    assert bool(incident["partial"]) == write
+    assert any(p.endswith("interrupted-stdout.bin") for p in incident["output"])
+    if write:
+        assert (state / "rollback-01/src/app.py").read_bytes() == b"# pending\n"
+    return path, state
+
+
+def _recovery_revision(path, state, monkeypatch, *, action="recover", changes=None, limit=None):
+    spec = json.loads(path.read_bytes())
+    auth = spec["milestone_trust_context"]
+    original = Path(auth["record_path"])
+    previous = json.loads(original.read_bytes())
+    previous.pop("hmac_sha256")
+    plan = json.loads(Path(auth["approved_plan_path"]).read_bytes())
+    raw = (state / "interruption-01.json").read_bytes()
+    incident = json.loads(raw)
+    recovery = {
+        "action": action,
+        "attempt_id": incident["attempt_id"],
+        "original_grant_sha256": incident["grant"],
+        "incident_sha256": hashlib.sha256(raw).hexdigest(),
+        "partial": incident["partial"],
+        "worker_provider": "codex",
+        "worker_model": "codex-subscription-default",
+        "reviewer_provider": "gemini-antigravity",
+        "reviewer_model": "gemini-4-hydrogen-medium",
+        "worker_timeout_seconds": 1800,
+        "reviewer_timeout_seconds": 1800,
+    }
+    recovery.update(changes or {})
+    plan["timeout_recovery"] = recovery
+    revision = previous["revision"] + 1
+    root = Path(auth["trusted_external_root"]) / "runtime"
+    proposal = root / "plans/proposals" / f"revision-{revision}.json"
+    _write_lf(proposal, json.dumps(plan) + "\n")
+    snap = snapshot_approved_plan(
+        root,
+        plan_version=f"plan-v{revision + 50:04d}",
+        source_plan_path=proposal,
+        approved_by="K.TRITOD",
+        project_id=plan["project_id"],
+        milestone_id=plan["milestone_id"],
+    )
+    approved = Path(snap.master_plan_path)
+    plan_hash = hashlib.sha256(approved.read_bytes()).hexdigest()
+    identifier = f"grant-timeout-{revision}"
+    previous.update(
+        revision=revision,
+        approval_id=identifier,
+        record_id=f"revision-{revision}",
+        approval_digest=plan_hash,
+        issued_at=datetime.now(UTC).isoformat(),
+    )
+    previous["approved_scope"]["plan_sha256"] = plan_hash
+    previous["budget_limits"]["outer_recovery_worker_invocations"] = (
+        int(action == "recover") if limit is None else limit
+    )
+    signed = sign_approval_record_hmac(
+        previous,
+        Path(auth["hmac_key_path"]),
+        forbidden_roots=tuple(Path(p) for p in auth["excluded_roots"]),
+    )
+    record = original.with_name(f"{identifier}.signed.json")
+    record_hash = hashlib.sha256(_write_lf(record, json.dumps(signed) + "\n")).hexdigest()
+    _write_lf(Path(f"{record}.sha256"), f"{record_hash}  {record.name}\n")
+    auth.update(
+        expected_record_sha256=record_hash,
+        expected_approval_digest=plan_hash,
+        expected_approval_id=identifier,
+        expected_revision=revision,
+        record_path=str(record),
+        approved_plan_path=str(approved),
+    )
+    spec["policy_trust_context"].update(
+        approval_path=str(record), expected_approval_id=identifier, milestone_trust_context=auth
+    )
+    spec.update(
+        worker_provider="codex",
+        worker_model="codex-subscription-default",
+        reviewer_provider="gemini-antigravity",
+        reviewer_model="gemini-4-hydrogen-medium",
+        worker_timeout_seconds=1800,
+        reviewer_timeout_seconds=1800,
+    )
+    revised = path.with_name(f"recovery-{revision}.json")
+    _pin_v142(revised, spec, monkeypatch)
+    return revised
+
+
+def _assert_recovered(slot, spec, monkeypatch):
+    task = json.loads((slot / "canonical_queue.json").read_bytes())["tasks"][0]
+    first, second = task["attempts"]
+    assert first["dispatch_stage"] == "INTERRUPTED" and first["worker_receipt_sha256"] is None
+    assert first["provider"] == "gemini-antigravity" and second["provider"] == "codex"
+    assert second["gate_verdict"] == "PASS" and second["review_id"]
+    assert first["attempt_id"] != second["attempt_id"]
+    ledger = json.loads((slot / "repair_budget_ledger.json").read_bytes())
+    assert ledger["milestone_worker_invocations_consumed"] == 2
+    assert ledger["milestone_consumed"] == 0
+    buckets = [r["bucket"] for r in ledger["reservations"].values()]
+    assert buckets.count("RECOVERY_DISPATCH") == 1
+    assert buckets.count("INITIAL_INVOCATION") == buckets.count("RECOVERY_INVOCATION") == 1
+    assert not any(r["status"] == "RESERVED" for r in ledger["reservations"].values())
+    assert (slot / "rollback-01/src/app.py").read_bytes() == b"# pending\n"
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(spec, worker_invoker=lambda *_: pytest.fail("replay"))
+
+
+def test_v142_settlement_crash(tmp_path, monkeypatch):
+    from aipc.controller import task_queue
+
+    path, _, _ = _setup_fixture(
+        tmp_path,
+        external_identity=_EXTERNAL_IDENTITIES[1],
+        max_attempts=2,
+        multi_phase=True,
+        monkeypatch=monkeypatch,
+    )
+    path, slot = _interrupt_owned(path, monkeypatch, write=False)
+    revised = _recovery_revision(path, slot, monkeypatch, action="settle")
+    with monkeypatch.context() as crash:
+
+        def fail(*_args):
+            raise OSError("injected queue write loss")
+
+        crash.setattr(task_queue.PersistentTaskQueue, "_save", fail)
+        with pytest.raises(OSError, match="injected queue"):
+            run_approved_plan_lifecycle(revised)
+    ledger = (slot / "repair_budget_ledger.json").read_bytes()
+    assert all(r["status"] != "RESERVED" for r in json.loads(ledger)["reservations"].values())
+    result = run_approved_plan_lifecycle(revised)
+    assert result["settlement"] == "SETTLED" and result["worker_invocations"] == 0
+    assert run_approved_plan_lifecycle(revised) == result
+    assert (slot / "repair_budget_ledger.json").read_bytes() == ledger
+    assert json.loads(ledger)["milestone_worker_invocations_consumed"] == 1
+    assert verify_workspace_git_quiescence(tmp_path / "workspace").checks["queue_quiescence"]
+
+
+@pytest.mark.parametrize("violation", ["partial", "extra", "authority", "limit", "scope", "cap"])
+def test_v142_recovery_boundaries(tmp_path, monkeypatch, violation):
+    path, repo, _ = _setup_fixture(
+        tmp_path,
+        external_identity=_EXTERNAL_IDENTITIES[1],
+        max_attempts=2,
+        multi_phase=True,
+        monkeypatch=monkeypatch,
+        external_aggregate_limit=1 if violation == "cap" else 4,
+    )
+    path, slot = _interrupt_owned(path, monkeypatch)
+    revised = _recovery_revision(
+        path,
+        slot,
+        monkeypatch,
+        changes={"worker_provider": "gemini-antigravity"} if violation == "scope" else None,
+        limit=0 if violation == "limit" else None,
+    )
+    if violation == "partial":
+        (repo / "src/app.py").write_bytes(b"# changed after interruption\n")
+    elif violation == "extra":
+        (repo / "unlisted").write_bytes(b"x")
+    elif violation == "authority":
+        spec = json.loads(revised.read_bytes())
+        auth = spec["milestone_trust_context"]
+        record = Path(auth["record_path"])
+        raw = json.loads(record.read_bytes())
+        raw.pop("hmac_sha256")
+        changed = _write_lf(record, json.dumps(raw) + "\n")
+        pin = hashlib.sha256(changed).hexdigest()
+        _write_lf(Path(f"{record}.sha256"), f"{pin}  {record.name}\n")
+        auth.update(expected_record_sha256=pin)
+        spec["policy_trust_context"]["milestone_trust_context"] = auth
+        _pin_v142(revised, spec, monkeypatch)
+    files = [
+        slot / "canonical_queue.json",
+        slot / "repair_budget_ledger.json",
+        slot.parents[1] / "project_state.json",
+    ]
+    before = [f.read_bytes() for f in files]
+    with pytest.raises((ControllerError, RepairBudgetError)):
+        run_approved_plan_lifecycle(revised, worker_invoker=lambda *_: pytest.fail("unauthorized"))
+    assert before == [f.read_bytes() for f in files]
+    assert (slot / "rollback-01/src/app.py").read_bytes() == b"# pending\n"
+
+
+def test_v142_codex_transport_is_explicit(tmp_path, monkeypatch):
+    import asyncio
+    import importlib.util
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+
+    runtime = tmp_path / "runtime"
+    executable = runtime / "bin" / ("codex.exe" if os.name == "nt" else "codex")
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    original = importlib.util.find_spec
+
+    def find(name, *args, **kwargs):
+        if name == "codex_cli_bin":
+            return SimpleNamespace(origin=str(runtime / "__init__.py"))
+        return original(name, *args, **kwargs)
+
+    calls = []
+
+    async def owned(task, config, env, model, argv, folder, *, codex):
+        calls.append(argv)
+        assert task.timeout_seconds == 1800 and codex
+        assert "--ephemeral" in argv and argv[-1] == "-"
+        assert "workspace-write" in argv
+        assert "sandbox_workspace_write.network_access=false" in argv
+        assert 'forced_login_method="chatgpt"' in argv
+        assert str(executable) == argv[0] and "agy" not in argv
+        return worker.WorkerInvocationResponse(session_id="fresh", model_used=model)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find)
+    monkeypatch.setattr(worker, "_owned_worker_cli", owned)
+    config = SimpleNamespace(
+        candidate_worktree=str(tmp_path),
+        evidence_output_dir=str(tmp_path / "evidence"),
+        auth_mode="codex_subscription",
+    )
+    task = SimpleNamespace(task_id="synthetic", timeout_seconds=1800)
+    invoke = worker.invoke_codex_cli_worker
+    response = asyncio.run(invoke(task, config, {}, "codex-subscription-default"))
+    assert response.session_id == "fresh" and len(calls) == 1
+    assert "-m" not in calls[0]
+    executable.unlink()
+    with pytest.raises(worker.ProviderInterruption):
+        asyncio.run(invoke(task, config, {}, "codex-subscription-default"))
+    assert len(calls) == 1

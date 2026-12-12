@@ -503,7 +503,24 @@ class ExternalInvocationLimits(CanonicalRecord):
     automatic_outer_repairs: Annotated[int, Field(strict=True, ge=0, le=9)]
     cisl_corrections: Annotated[int, Field(strict=True, ge=0, le=2)]
     independent_task_reviews: Annotated[int, Field(strict=True, ge=1, le=10)]
-    outer_recovery_worker_invocations: Literal[0]
+    outer_recovery_worker_invocations: Annotated[int, Field(strict=True, ge=0, le=1)] = 0
+
+
+class ExternalTimeoutRecovery(CanonicalRecord):
+    """Signed extension of an existing phase, limited to one interrupted initial turn."""
+
+    action: Literal["settle", "recover"]
+    attempt_id: Identifier
+    original_grant_sha256: Sha256Hex
+    incident_sha256: Sha256Hex
+    previous_settlement_sha256: Sha256Hex | None = None
+    partial: dict[NonBlank, Sha256Hex]
+    worker_provider: Literal["gemini-antigravity", "codex"]
+    worker_model: NonBlank
+    reviewer_provider: Literal["gemini-antigravity", "codex"]
+    reviewer_model: NonBlank
+    worker_timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=1800)]
+    reviewer_timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=1800)]
 
 
 class ExternalProjectBinding(CanonicalRecord):
@@ -531,10 +548,13 @@ class ExternalProjectPlan(CanonicalRecord):
     docker_criteria: tuple[DockerCriterion, ...] = ()
     environment_template_sha256: Sha256Hex | None = None
     prior_project_state_sha256: Sha256Hex | None = None
+    timeout_recovery: ExternalTimeoutRecovery | None = None
 
     @model_serializer(mode="wrap")
     def omit_absent_verification_requirements(self, handler):
         data = handler(self)
+        if self.timeout_recovery is None:
+            data.pop("timeout_recovery", None)
         if not self.docker_criteria:
             data.pop("docker_criteria", None)
         if self.environment_template_sha256 is None:
@@ -1212,6 +1232,11 @@ def _verify_external_project_plan(
         if any(type(value) is not int for value in limits.values()):
             raise MilestoneAuthorizationError("External invocation limits must be integers")
         budget = ExternalInvocationLimits.model_validate(limits)
+        recovery = plan.timeout_recovery
+        if budget.outer_recovery_worker_invocations != int(
+            recovery is not None and recovery.action == "recover"
+        ):
+            raise MilestoneAuthorizationError("External recovery requires explicit signed limits")
         binding = plan.external_project
         if (plan.project_id, plan.milestone_id) != (record.project_id, record.milestone_id) or (
             scope.workstreams != (plan.phase_id,)
