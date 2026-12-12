@@ -959,17 +959,19 @@ async def invoke_codex_cli_worker(
     config: SubscriptionWorkerConfig,
     env: Mapping[str, str],
     resolved_model: str,
+    *,
+    binding: tuple[Path, str] | None,
 ) -> WorkerInvocationResponse:
-    import importlib.util
-
+    from aipc.adapters.subscription_qualification import codex_binary_matches
     from aipc.hardening.env_isolation import assert_argv_no_credentials
 
-    binary = importlib.util.find_spec("codex_cli_bin")
-    if binary is None or not binary.origin:
+    if (
+        binding is None
+        or config.auth_mode != "codex_subscription"
+        or not codex_binary_matches(binding)
+    ):
         raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
-    exe = Path(binary.origin).parent / "bin" / ("codex.exe" if os.name == "nt" else "codex")
-    if not exe.is_file() or config.auth_mode != "codex_subscription":
-        raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
+    exe = binding[0]
     ev_dir = Path(config.evidence_output_dir).resolve() / task.task_id
     ev_dir.mkdir(parents=True, exist_ok=True)
     argv = [
@@ -1114,8 +1116,12 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
             or any(e.get("type") in ("error", "turn.failed") for e in events)
         ):
             raise RuntimeError("Codex subscription Worker did not complete")
-        raw_file = ev_dir / "codex_output.jsonl"
-        raw_file.write_bytes(stdout_b)
+        # Each response is referenced independently by its CISL pass checkpoint.
+        with tempfile.NamedTemporaryFile(
+            dir=ev_dir, prefix="codex-", suffix=".jsonl", delete=False
+        ) as stream:
+            stream.write(stdout_b)
+            raw_file = Path(stream.name)
         return WorkerInvocationResponse(
             session_id=threads[0], model_used=resolved_model, raw_output_ref=str(raw_file)
         )
@@ -1682,6 +1688,10 @@ class AntigravitySubscriptionWorkerAutomation:
             "invocation_response": inv_res.model_dump(mode="json"),
             "saved_files": saved_files,
         }
+        if self._config.provider_id == "codex" and inv_res.raw_output_ref:
+            raw = Path(inv_res.raw_output_ref)
+            if raw.parent == ev_task_dir and raw.match("codex-*.jsonl"):
+                payload["codex_output_sha256"] = hashlib.sha256(raw.read_bytes()).hexdigest()
         ckpt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
     def _restore_cisl_pass_checkpoint(
@@ -1728,6 +1738,17 @@ class AntigravitySubscriptionWorkerAutomation:
             if type(ckpt_outer_attempt) is not int or ckpt_outer_attempt != expected_outer_attempt:
                 return None
         inv_res = WorkerInvocationResponse.model_validate(payload["invocation_response"])
+        if self._config.provider_id == "codex" and inv_res.raw_output_ref:
+            raw = Path(inv_res.raw_output_ref)
+            if raw.match("codex-*.jsonl") or "codex_output_sha256" in payload:
+                if (
+                    raw.parent != ev_task_dir
+                    or not raw.is_file()
+                    or raw.resolve() != raw
+                    or hashlib.sha256(raw.read_bytes()).hexdigest()
+                    != payload.get("codex_output_sha256")
+                ):
+                    raise ControllerError("Codex CISL output does not match this pass")
         if validate_only:
             return inv_res
         resolved_wt = worktree.resolve()

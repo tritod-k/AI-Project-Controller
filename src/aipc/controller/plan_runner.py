@@ -46,6 +46,7 @@ from aipc.adapters.gemini.antigravity_transport import (
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
     evaluate_runtime_eligibility,
+    qualified_codex_worker,
     qualify_all_subscription_runtimes,
     to_runtime_observation,
 )
@@ -546,6 +547,25 @@ def _run_approved_plan(
             row.contract.task_id == task_id and row.status == QueuedTaskStatus.COMPLETED
             for row in snapshot.tasks
         )
+    suite_providers: dict[str, ProviderRuntimeQualificationReport] = {}
+    qual_report = qualification_report
+    codex_binding = None
+    if (
+        not completion_pending
+        and (recovery is None or recovery.action == "recover")
+        and spec.get("worker_provider") == "codex"
+        and worker_invoker is None
+    ):
+        if qual_report is None:
+            suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
+            suite_providers = dict(suite.providers)
+            qual_report = suite_providers.get("codex")
+        codex_binding = qualified_codex_worker(
+            qual_report, str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
+        )
+        if codex_binding is None:
+            raise ControllerError("Unqualified Codex Worker executable or unavailable subscription")
+
     if recovery is not None and not completion_pending:
         from aipc.recovery.external_timeout import reconcile_timeout
 
@@ -693,8 +713,6 @@ def _run_approved_plan(
     )
     milestone_id = str(plan_obj.get("milestone_id", grant.milestone_id))
 
-    qual_report = qualification_report
-    suite_providers: dict[str, ProviderRuntimeQualificationReport] = {}
     if qual_report is None:
         suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
         suite_providers = dict(suite.providers)
@@ -887,7 +905,7 @@ def _run_approved_plan(
             qualification_report=qual_report,
             worker_invoker=worker_invoker
             or (
-                invoke_codex_cli_worker
+                partial(invoke_codex_cli_worker, binding=codex_binding)
                 if worker_provider == "codex"
                 else invoke_antigravity_cli_worker
             ),

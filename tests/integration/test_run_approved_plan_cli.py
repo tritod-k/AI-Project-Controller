@@ -1633,7 +1633,6 @@ def test_v142_recovery_boundaries(tmp_path, monkeypatch, violation):
 
 def test_v142_codex_transport_is_explicit(tmp_path, monkeypatch):
     import asyncio
-    import importlib.util
     from types import SimpleNamespace
 
     from aipc.adapters import subscription_worker as worker
@@ -1642,12 +1641,8 @@ def test_v142_codex_transport_is_explicit(tmp_path, monkeypatch):
     executable = runtime / "bin" / ("codex.exe" if os.name == "nt" else "codex")
     executable.parent.mkdir(parents=True)
     executable.touch()
-    original = importlib.util.find_spec
-
-    def find(name, *args, **kwargs):
-        if name == "codex_cli_bin":
-            return SimpleNamespace(origin=str(runtime / "__init__.py"))
-        return original(name, *args, **kwargs)
+    executable.chmod(0o755)
+    binding = (executable, hashlib.sha256(b"").hexdigest())
 
     calls = []
 
@@ -1661,7 +1656,6 @@ def test_v142_codex_transport_is_explicit(tmp_path, monkeypatch):
         assert str(executable) == argv[0] and "agy" not in argv
         return worker.WorkerInvocationResponse(session_id="fresh", model_used=model)
 
-    monkeypatch.setattr(importlib.util, "find_spec", find)
     monkeypatch.setattr(worker, "_owned_worker_cli", owned)
     config = SimpleNamespace(
         candidate_worktree=str(tmp_path),
@@ -1669,10 +1663,13 @@ def test_v142_codex_transport_is_explicit(tmp_path, monkeypatch):
         auth_mode="codex_subscription",
     )
     task = SimpleNamespace(task_id="synthetic", timeout_seconds=1800)
-    invoke = worker.invoke_codex_cli_worker
+    invoke = partial(worker.invoke_codex_cli_worker, binding=binding)
     response = asyncio.run(invoke(task, config, {}, "codex-subscription-default"))
     assert response.session_id == "fresh" and len(calls) == 1
     assert "-m" not in calls[0]
+    executable.write_bytes(b"changed")
+    with pytest.raises(worker.ProviderInterruption):
+        asyncio.run(invoke(task, config, {}, "codex-subscription-default"))
     executable.unlink()
     with pytest.raises(worker.ProviderInterruption):
         asyncio.run(invoke(task, config, {}, "codex-subscription-default"))
@@ -1710,13 +1707,17 @@ def test_v142_recovery_crash_unavailable(tmp_path, monkeypatch, point):
 
     with monkeypatch.context() as crash:
         crash.setattr(target, method, halt)
+        run = partial(
+            plan_runner.run_approved_plan_lifecycle,
+            worker_invoker=lambda *_: pytest.fail("unavailable"),
+        )
         with pytest.raises(OSError, match="injected write"):
-            plan_runner.run_approved_plan_lifecycle(revised)
+            run(revised)
     intent = slot / "timeout-recovery/operations/recover-01.json"
     retained = intent.read_bytes()
     for _ in range(2):
         with pytest.raises(ControllerError, match="unqualified worker provider"):
-            plan_runner.run_approved_plan_lifecycle(revised)
+            run(revised)
         assert retained == intent.read_bytes()
         files = [
             slot / "repair_budget_ledger.json",
@@ -1752,3 +1753,168 @@ def test_v142_antigravity_transport_is_explicit(tmp_path, monkeypatch):
     invoke = worker.invoke_antigravity_cli_worker
     result = asyncio.run(invoke(task, config, {}, "gemini-4-hydrogen-medium"))
     assert result.session_id == "fresh"
+
+
+@pytest.mark.parametrize("problem", ["missing", "mismatch", "tampered"])
+def test_v142_codex_binary_required_before_settlement(tmp_path, monkeypatch, problem):
+    from aipc.adapters import subscription_qualification as qualification
+    from aipc.controller import plan_runner
+
+    path, _, _ = _setup_fixture(
+        tmp_path,
+        external_identity=_EXTERNAL_IDENTITIES[1],
+        max_attempts=2,
+        multi_phase=True,
+        monkeypatch=monkeypatch,
+    )
+    path, slot = _interrupt_owned(path, monkeypatch)
+    revised = _recovery_revision(path, slot, monkeypatch)
+    _synthetic_providers(monkeypatch)
+    provider = plan_runner.qualify_all_subscription_runtimes().providers["codex"]
+    exe = tmp_path / "codex.exe"
+    other = tmp_path / "unqualified.exe"
+    other.touch()
+    if problem != "missing":
+        exe.write_bytes(b"changed" if problem == "tampered" else b"")
+        exe.chmod(0o755)
+    report = provider.model_copy(
+        update={
+            "cli_executable": str(other if problem == "mismatch" else exe),
+            "sdk_version": qualification.CODEX_PINNED_SDK_VERSION,
+            "runtime_version": qualification.CODEX_PINNED_SDK_VERSION,
+        }
+    )
+    monkeypatch.setattr(
+        qualification, "_codex_package_binding", lambda: (exe, hashlib.sha256(b"").hexdigest())
+    )
+    monkeypatch.setattr(
+        plan_runner, "invoke_codex_cli_worker", lambda *_a, **_k: pytest.fail("launch")
+    )
+    files = [
+        slot / "canonical_queue.json",
+        slot / "repair_budget_ledger.json",
+        slot.parents[1] / "project_state.json",
+    ]
+    before = [p.read_bytes() for p in files]
+    with pytest.raises(ControllerError, match="Codex Worker executable"):
+        plan_runner.run_approved_plan_lifecycle(revised, qualification_report=report)
+    assert [p.read_bytes() for p in files] == before
+    assert not (slot / "timeout-recovery/operations/recover-01.json").exists()
+
+
+def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+
+    root = tmp_path / "evidence"
+    folder = root / "fixture"
+    folder.mkdir(parents=True)
+    config = SimpleNamespace(
+        candidate_worktree=str(tmp_path), evidence_output_dir=str(root), provider_id="codex"
+    )
+    task = SimpleNamespace(prompt="fixture", timeout_seconds=15)
+    owner = SimpleNamespace(_config=config)
+    adapter = worker.AntigravitySubscriptionWorkerAutomation
+    outputs = []
+    for index in range(2):
+        events = (
+            json.dumps({"type": "thread.started", "thread_id": f"fixture-{index}"})
+            + "\n"
+            + json.dumps({"type": "turn.completed"})
+            + "\n"
+        )
+        argv = [
+            sys.executable,
+            "-B",
+            "-c",
+            f"import sys; sys.stdout.buffer.write({events.encode()!r})",
+        ]
+        result = asyncio.run(
+            worker._owned_worker_cli(
+                task,
+                config,
+                dict(os.environ),
+                "codex-subscription-default",
+                argv,
+                folder,
+                codex=True,
+            )
+        )
+        adapter._save_cisl_pass_checkpoint(
+            owner,
+            worktree=tmp_path,
+            task_id="fixture",
+            pass_idx=index,
+            inv_res=result,
+            files_changed=[],
+            reservation_id=f"r-{index}",
+            dispatch_claim_id=f"d-{index}",
+        )
+        outputs.append((result, events.encode()))
+    for index, (result, raw) in enumerate(outputs):
+        restored = adapter._restore_cisl_pass_checkpoint(
+            owner,
+            worktree=tmp_path,
+            task_id="fixture",
+            pass_idx=index,
+            validate_only=True,
+            expected_reservation_id=f"r-{index}",
+            expected_claim_id=f"d-{index}",
+        )
+        assert restored == result
+        assert Path(restored.raw_output_ref).read_bytes() == raw
+    assert outputs[0][0].raw_output_ref != outputs[1][0].raw_output_ref
+
+    Path(outputs[0][0].raw_output_ref).write_bytes(b"drift")
+    with pytest.raises(ControllerError, match="Codex CISL output"):
+        adapter._restore_cisl_pass_checkpoint(
+            owner,
+            worktree=tmp_path,
+            task_id="fixture",
+            pass_idx=0,
+            validate_only=True,
+            expected_reservation_id="r-0",
+            expected_claim_id="d-0",
+        )
+
+
+def test_v142_codex_package_metadata(tmp_path, monkeypatch):
+    import base64
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_qualification as qualification
+    from aipc.controller import plan_runner
+
+    _synthetic_providers(monkeypatch)
+    provider = plan_runner.qualify_all_subscription_runtimes().providers["codex"]
+    version = qualification.CODEX_PINNED_SDK_VERSION
+    model = "codex-subscription-default"
+    name = "codex.exe" if os.name == "nt" else "codex"
+    record = qualification.importlib.metadata.PackagePath(f"codex_cli_bin/bin/{name}")
+    path = tmp_path / str(record)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"offline fixture")
+    path.chmod(0o755)
+    digest = hashlib.sha256(path.read_bytes())
+    record.hash = SimpleNamespace(
+        mode="sha256", value=base64.urlsafe_b64encode(digest.digest()).decode().rstrip("=")
+    )
+    record.dist = SimpleNamespace(locate_file=lambda f: tmp_path / str(f))
+    package = SimpleNamespace(version=version, files=[record])
+    monkeypatch.setattr(qualification.importlib.metadata, "distribution", lambda _: package)
+    report = provider.model_copy(
+        update={
+            "cli_executable": str(path),
+            "sdk_version": version,
+            "runtime_version": version,
+        }
+    )
+    assert qualification.qualified_codex_worker(report, model) == (path, digest.hexdigest())
+    package.version = "0.0.0"
+    assert qualification.qualified_codex_worker(report, model) is None
+    package.version = version
+    package.files = []
+    assert qualification.qualified_codex_worker(report, model) is None

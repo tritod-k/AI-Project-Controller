@@ -10,6 +10,8 @@ billed API-key paths under the `subscription_only` operating profile.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.metadata
 import importlib.util
 import os
@@ -374,6 +376,67 @@ def _probe_codex_auth_metadata_present(
         return False
 
 
+def _codex_package_binding() -> tuple[Path, str] | None:
+    """Identify the pinned CLI via the installed wheel and its RECORD digest."""
+    try:
+        package = importlib.metadata.distribution("openai-codex-cli-bin")
+        if package.version != CODEX_PINNED_SDK_VERSION:
+            return None
+        name = "codex.exe" if os.name == "nt" else "codex"
+        records = [f for f in package.files or () if str(f) == f"codex_cli_bin/bin/{name}"]
+        if len(records) != 1:
+            return None
+        item = records[0]
+        checksum = item.hash
+        path = Path(item.locate())
+        if (
+            not path.is_absolute()
+            or not path.is_file()
+            or path.resolve() != path
+            or checksum is None
+            or checksum.mode != "sha256"
+        ):
+            return None
+        digest = base64.urlsafe_b64decode(checksum.value + "==")
+        return (path, digest.hex()) if len(digest) == 32 else None
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return None
+
+
+def codex_binary_matches(binding: tuple[Path, str]) -> bool:
+    path, expected = binding
+    try:
+        if not path.is_file() or not os.access(path, os.X_OK) or path.resolve() != path:
+            return False
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest() == expected
+    except (OSError, RuntimeError):
+        return False
+
+
+def qualified_codex_worker(
+    report: ProviderRuntimeQualificationReport | None,
+    model: str,
+) -> tuple[Path, str] | None:
+    binding = _codex_package_binding()
+    if (
+        binding is None
+        or report is None
+        or report.provider_id != "codex"
+        or report.auth_mode != "codex_subscription"
+        or report.sdk_version != CODEX_PINNED_SDK_VERSION
+        or report.runtime_version != CODEX_PINNED_SDK_VERSION
+        or not report.available
+        or not report.subscription_auth_present
+        or not report.cli_executable
+        or Path(report.cli_executable) != binding[0]
+        or not evaluate_runtime_eligibility(report, role="worker", requested_model=model).eligible
+        or not codex_binary_matches(binding)
+    ):
+        return None
+    return binding
+
+
 def _probe_codex_sdk_and_bundled_binary() -> tuple[bool, str | None, str | None]:
     """Inspect pinned openai-codex SDK metadata and bundled binary presence without secrets."""
     sdk_installed = False
@@ -397,6 +460,9 @@ def _probe_codex_sdk_and_bundled_binary() -> tuple[bool, str | None, str | None]
     except (ModuleNotFoundError, importlib.metadata.PackageNotFoundError, ValueError):
         sdk_installed = False
 
+    binding = _codex_package_binding()
+    if binding is not None:
+        cli_path = str(binding[0])
     if cli_path is None:
         which_codex = shutil.which("codex")
         if which_codex and Path(which_codex).is_file():

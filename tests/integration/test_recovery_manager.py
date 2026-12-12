@@ -564,7 +564,10 @@ def test_edit_after_running_journal_publication_prevents_state_resume(setup, mon
 
     def late_edit(path, record):
         original(path, record)
-        if getattr(record, "status", None) == "RUNNING":
+        # The initial plan was already saved before installing this hook. MC-RR2-05
+        # publishes PLANNED again at the pre-action boundary in execute().
+        if record.status == "PLANNED":
+            assert r.journal.load("recovery1").status == "PLANNED"
             target.write_text("late human edits")
 
     monkeypatch.setattr(r.journal, "write", late_edit)
