@@ -462,6 +462,7 @@ _EXTERNAL_IDENTITIES = (
         (_EXTERNAL_IDENTITIES[1], False, False, False, False, True, "native-direct"),
         (_EXTERNAL_IDENTITIES[1], False, False, False, False, True, "v142-recovery"),
         (_EXTERNAL_IDENTITIES[1], True, False, False, False, True, "v142-docker"),
+        (_EXTERNAL_IDENTITIES[1], False, False, False, True, True, "v142-completion"),
     ],
 )
 def test_run_approved_plan_end_to_end_and_replay_rejection(
@@ -595,6 +596,8 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
             )
 
     def _fake_transport_factory(*args, **kwargs):
+        if recovered and not outcomes:
+            assert args[1].llm_config.timeout_seconds == 1800
         return _FakeReviewerTransport()
 
     # Patch run_approved_plan_lifecycle defaults inside cli dispatch to use offline fakes
@@ -981,7 +984,7 @@ def test_run_approved_plan_rejects_tampered_plan_bytes(tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.parametrize("external_identity", (None, _EXTERNAL_IDENTITIES[0]))
+@pytest.mark.parametrize("external_identity", (None, *_EXTERNAL_IDENTITIES))
 def test_run_approved_plan_handles_revise_with_bounded_correction_then_pass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -992,10 +995,17 @@ def test_run_approved_plan_handles_revise_with_bounded_correction_then_pass(
         tmp_path, max_attempts=2, external_identity=external_identity, monkeypatch=monkeypatch
     )
     prompts_seen: list[str] = []
+    correct_each = external_identity == _EXTERNAL_IDENTITIES[1]
+    observed_attempts = []
 
     async def _worker(task, config, env, resolved_model):
         prompts_seen.append(task.prompt)
-        if task.attempt == 1:
+        observed_attempts.append(task.attempt)
+        if correct_each and len(observed_attempts) in (1, 3):
+            _write_lf(
+                repo / "src" / "app.py", "def add(a: int, b: int) -> int:\n    return a - b\n"
+            )
+        elif task.attempt == 1:
             _write_lf(
                 repo / "src" / "app.py",
                 "def add(a: int, b: int) -> int:\n    return a + b\n\n"
@@ -1015,12 +1025,25 @@ def test_run_approved_plan_handles_revise_with_bounded_correction_then_pass(
                 "def test_multiply() -> None:\n    assert multiply(3, 4) == 12\n",
             )
         return WorkerInvocationResponse(
-            session_id=f"sess-worker-{task.attempt:02d}",
+            session_id=f"sess-worker-{len(prompts_seen):02d}",
             model_used=resolved_model,
             summary=f"Attempt {task.attempt} edit.",
         )
 
     def _cisl(*_args, **kwargs):
+        if correct_each and len(observed_attempts) in (1, 3):
+            return ContainerSnapshotVerificationReceipt(
+                passed=False,
+                error_code="VERIFICATION_FAILED",
+                container_image=kwargs.get("container_image", DEFAULT_CISL_VERIFIER_IMAGE),
+                commands_executed=tuple(kwargs.get("commands", ("python3 -m pytest -q",))),
+                exit_codes=(1,),
+                log_text="1 failed in 0.04s\n",
+                host_git_diff_check_passed=True,
+                snapshot_immutable=True,
+                pre_snapshot_hashes={},
+                post_snapshot_hashes={},
+            )
         return ContainerSnapshotVerificationReceipt(
             container_image=kwargs.get("container_image", "aipc-cisl-verify:py313-v1"),
             container_runtime=kwargs.get("container_runtime", "docker"),
@@ -1093,12 +1116,12 @@ def test_run_approved_plan_handles_revise_with_bounded_correction_then_pass(
     )
     assert report["gate_outcome"] == "PASS"
     assert report["attempt"] == 2
-    assert report["worker_invocations"] == 2
+    assert observed_attempts == ([1, 1, 2, 2] if correct_each else [1, 2])
+    assert report["worker_invocations"] == len(observed_attempts)
     assert report["reviewer_invocations"] == 2
     assert report["queue_status"] == "COMPLETED"
     assert report["project_status"] == "COMPLETED"
-    assert len(prompts_seen) == 2
-    assert "Add test_multiply in tests/test_app.py." in prompts_seen[1]
+    assert "Add test_multiply in tests/test_app.py." in prompts_seen[2 if correct_each else 1]
 
 
 @pytest.mark.parametrize("external_identity", (None, _EXTERNAL_IDENTITIES[0]))
@@ -1489,7 +1512,23 @@ def test_v142_settlement_crash(tmp_path, monkeypatch):
             run_approved_plan_lifecycle(revised)
     ledger = (slot / "repair_budget_ledger.json").read_bytes()
     assert all(r["status"] != "RESERVED" for r in json.loads(ledger)["reservations"].values())
-    result = run_approved_plan_lifecycle(revised)
+    import sys
+
+    command = [
+        sys.executable,
+        "-B",
+        "-m",
+        "tools.sanitized_exec",
+        sys.executable,
+        "-B",
+        "-m",
+        "aipc",
+        "--run-approved-plan",
+        str(revised),
+    ]
+    child = subprocess.run(command, capture_output=True, timeout=60, check=False)
+    assert child.returncode == 0, child.stderr
+    result = json.loads(child.stdout)
     assert result["settlement"] == "SETTLED" and result["worker_invocations"] == 0
     assert run_approved_plan_lifecycle(revised) == result
     assert (slot / "repair_budget_ledger.json").read_bytes() == ledger
@@ -1497,7 +1536,23 @@ def test_v142_settlement_crash(tmp_path, monkeypatch):
     assert verify_workspace_git_quiescence(tmp_path / "workspace").checks["queue_quiescence"]
 
 
-@pytest.mark.parametrize("violation", ["partial", "extra", "authority", "limit", "scope", "cap"])
+@pytest.mark.parametrize(
+    "violation",
+    [
+        "partial",
+        "extra",
+        "authority",
+        "limit",
+        "scope",
+        "cap",
+        "missing",
+        "link",
+        "index",
+        "rollback",
+        "pin",
+        "unknown",
+    ],
+)
 def test_v142_recovery_boundaries(tmp_path, monkeypatch, violation):
     path, repo, _ = _setup_fixture(
         tmp_path,
@@ -1507,7 +1562,29 @@ def test_v142_recovery_boundaries(tmp_path, monkeypatch, violation):
         monkeypatch=monkeypatch,
         external_aggregate_limit=1 if violation == "cap" else 4,
     )
-    path, slot = _interrupt_owned(path, monkeypatch)
+    if violation == "unknown":
+        import asyncio
+
+        from aipc.domain.errors import AgentTimeoutError
+
+        spec = json.loads(path.read_bytes())
+        spec.update(timeout_policy="v1.4.2", worker_timeout_seconds=1)
+        _pin_v142(path, spec, monkeypatch)
+        auth = spec["milestone_trust_context"]
+        slot = (
+            Path(auth["trusted_external_root"]) / "runtime/state/phases" / auth["required_phase_id"]
+        )
+
+        async def stall(*_args):
+            (repo / "src/app.py").write_bytes(b"# pending\n")
+            await asyncio.sleep(10)
+
+        with pytest.raises(AgentTimeoutError):
+            run_approved_plan_lifecycle(
+                path, qualification_report=_make_fake_qual_report(), worker_invoker=stall
+            )
+    else:
+        path, slot = _interrupt_owned(path, monkeypatch)
     revised = _recovery_revision(
         path,
         slot,
@@ -1519,6 +1596,16 @@ def test_v142_recovery_boundaries(tmp_path, monkeypatch, violation):
         (repo / "src/app.py").write_bytes(b"# changed after interruption\n")
     elif violation == "extra":
         (repo / "unlisted").write_bytes(b"x")
+    elif violation == "missing":
+        (repo / "src/app.py").unlink()
+    elif violation == "link":
+        os.link(repo / "src/app.py", tmp_path / "linked")
+    elif violation == "index":
+        _git(repo, "add", "src/app.py")
+    elif violation == "rollback":
+        (slot / "rollback-01/src/app.py").write_bytes(b"drift")
+    elif violation == "pin":
+        monkeypatch.setenv("AIPC_APPROVED_PLAN_TRUST_SHA256", "b" * 64)
     elif violation == "authority":
         spec = json.loads(revised.read_bytes())
         auth = spec["milestone_trust_context"]
@@ -1540,7 +1627,8 @@ def test_v142_recovery_boundaries(tmp_path, monkeypatch, violation):
     with pytest.raises((ControllerError, RepairBudgetError)):
         run_approved_plan_lifecycle(revised, worker_invoker=lambda *_: pytest.fail("unauthorized"))
     assert before == [f.read_bytes() for f in files]
-    assert (slot / "rollback-01/src/app.py").read_bytes() == b"# pending\n"
+    expected = b"drift" if violation == "rollback" else b"# pending\n"
+    assert (slot / "rollback-01/src/app.py").read_bytes() == expected
 
 
 def test_v142_codex_transport_is_explicit(tmp_path, monkeypatch):
@@ -1589,3 +1677,78 @@ def test_v142_codex_transport_is_explicit(tmp_path, monkeypatch):
     with pytest.raises(worker.ProviderInterruption):
         asyncio.run(invoke(task, config, {}, "codex-subscription-default"))
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("point", ["ledger", "queue", "project", "after"])
+def test_v142_recovery_crash_unavailable(tmp_path, monkeypatch, point):
+    from types import SimpleNamespace
+
+    from aipc.controller import plan_runner
+    from aipc.project.state_manager import StateManager
+    from aipc.recovery import external_timeout
+
+    path, _, _ = _setup_fixture(
+        tmp_path,
+        external_identity=_EXTERNAL_IDENTITIES[1],
+        max_attempts=2,
+        multi_phase=True,
+        monkeypatch=monkeypatch,
+    )
+    path, slot = _interrupt_owned(path, monkeypatch)
+    revised = _recovery_revision(path, slot, monkeypatch)
+    unavailable = SimpleNamespace(providers={})
+    monkeypatch.setattr(plan_runner, "qualify_all_subscription_runtimes", lambda **_: unavailable)
+    target, method = {
+        "ledger": (external_timeout, "write_json_atomic"),
+        "queue": (plan_runner.PersistentTaskQueue, "_save"),
+        "project": (StateManager, "save"),
+        "after": (plan_runner, "verify_external_checkout"),
+    }[point]
+
+    def halt(*_args, **_kwargs):
+        raise OSError("injected write boundary")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(target, method, halt)
+        with pytest.raises(OSError, match="injected write"):
+            plan_runner.run_approved_plan_lifecycle(revised)
+    intent = slot / "timeout-recovery/operations/recover-01.json"
+    retained = intent.read_bytes()
+    for _ in range(2):
+        with pytest.raises(ControllerError, match="unqualified worker provider"):
+            plan_runner.run_approved_plan_lifecycle(revised)
+        assert retained == intent.read_bytes()
+        files = [
+            slot / "repair_budget_ledger.json",
+            slot / "canonical_queue.json",
+            slot.parents[1] / "project_state.json",
+        ]
+        assert [hashlib.sha256(p.read_bytes()).hexdigest() for p in files] == json.loads(retained)[
+            "after"
+        ]
+        assert json.loads(files[0].read_bytes())["milestone_worker_invocations_consumed"] == 1
+        assert json.loads(files[2].read_bytes())["current_attempt"] == 2
+
+
+def test_v142_antigravity_transport_is_explicit(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+
+    exe = tmp_path / "agy"
+    exe.touch()
+    monkeypatch.setattr(worker, "find_agy_executable", lambda: exe)
+
+    async def owned(task, config, env, model, argv, folder, *, codex=False):
+        assert not codex and argv[0] == str(exe)
+        assert argv[argv.index("--print-timeout") + 1] == "1800s"
+        assert argv[argv.index("--model") + 1] == model
+        return worker.WorkerInvocationResponse(session_id="fresh", model_used=model)
+
+    monkeypatch.setattr(worker, "_owned_worker_cli", owned)
+    task = SimpleNamespace(task_id="synthetic", timeout_seconds=1800, prompt="fixture")
+    config = SimpleNamespace(evidence_output_dir=str(tmp_path), reasoning_effort=None)
+    invoke = worker.invoke_antigravity_cli_worker
+    result = asyncio.run(invoke(task, config, {}, "gemini-4-hydrogen-medium"))
+    assert result.session_id == "fresh"

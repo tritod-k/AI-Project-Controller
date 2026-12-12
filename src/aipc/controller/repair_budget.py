@@ -1991,7 +1991,8 @@ class DurableRepairBudgetLedger:
                     or norm_paths != plan.in_scope
                     or inner_pass_index > limits.cisl_corrections
                     or (
-                        inner_pass_index > 0
+                        plan.timeout_recovery is not None
+                        and inner_pass_index > 0
                         and sum(r.bucket == "INNER_CORRECTION" for r in state.reservations.values())
                         >= limits.cisl_corrections
                         and event_id not in state.event_to_reservation

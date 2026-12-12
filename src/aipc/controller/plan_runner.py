@@ -535,7 +535,18 @@ def _run_approved_plan(
     _assert_no_unresolved_container_cleanup(*cleanup_dirs)
 
     recovery = external_plan.timeout_recovery if external_plan is not None else None
-    if recovery is not None:
+    completion_pending = False
+    if recovery is not None and recovery.action == "recover":
+        from aipc.controller.task_queue import TaskQueueSnapshot
+
+        # Only route here. queue.load below verifies the current grant, which cannot
+        # validate a pre-settlement snapshot still bound to its original grant.
+        snapshot = TaskQueueSnapshot.model_validate_json(layout.queue_path.read_bytes())
+        completion_pending = any(
+            row.contract.task_id == task_id and row.status == QueuedTaskStatus.COMPLETED
+            for row in snapshot.tasks
+        )
+    if recovery is not None and not completion_pending:
         from aipc.recovery.external_timeout import reconcile_timeout
 
         action = reconcile_timeout(
@@ -607,6 +618,8 @@ def _run_approved_plan(
                     "worker_invocations": 0,
                     "reviewer_invocations": 0,
                 }
+        if completion_pending:
+            raise ControllerError("Recovery completion not pending or already reconciled")
         if recovery is None and (
             queued_task.status != QueuedTaskStatus.ELIGIBLE
             or queued_task.attempts
