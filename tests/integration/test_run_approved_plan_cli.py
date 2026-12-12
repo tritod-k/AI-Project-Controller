@@ -1818,7 +1818,12 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
         candidate_worktree=str(tmp_path), evidence_output_dir=str(root), provider_id=provider
     )
     task = SimpleNamespace(prompt="fixture", timeout_seconds=15)
-    owner = SimpleNamespace(_config=config)
+    invoker = (
+        partial(worker.invoke_codex_cli_worker, binding=None)
+        if codex
+        else worker.invoke_antigravity_cli_worker
+    )
+    owner = SimpleNamespace(_config=config, _worker_invoker=invoker)
     adapter = worker.AntigravitySubscriptionWorkerAutomation
     outputs = []
     for index in range(2):
@@ -1892,6 +1897,29 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
                 expected_reservation_id="r-1",
                 expected_claim_id="d-1",
             )
+    sentinel = tmp_path / "unchanged.txt"
+    sentinel.write_bytes(b"retained")
+    for fake_marker in (False, True):
+        stripped = json.loads(json.dumps(original))
+        for field in ("output_ref", "output_sha256", "output_provider", "codex_output_sha256"):
+            stripped.pop(field, None)
+        stripped["invocation_response"].pop("raw_output_ref")
+        if fake_marker:
+            stripped["injected_transport"] = True
+        stripped["saved_files"] = {sentinel.name: None}
+        checkpoint.write_bytes(json.dumps(stripped).encode())
+        for validate in (True, False):
+            with pytest.raises(ControllerError, match="WAITING_HUMAN.*CISL output"):
+                adapter._restore_cisl_pass_checkpoint(
+                    owner,
+                    worktree=tmp_path,
+                    task_id="fixture",
+                    pass_idx=1,
+                    validate_only=validate,
+                    expected_reservation_id="r-1",
+                    expected_claim_id="d-1",
+                )
+            assert sentinel.read_bytes() == b"retained"
     checkpoint.write_bytes(json.dumps(original).encode())
 
     Path(outputs[0][0].raw_output_ref).write_bytes(b"drift")

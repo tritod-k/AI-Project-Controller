@@ -918,6 +918,19 @@ def _terminate_worker_process_tree(
                 pass
 
 
+def _injected_transport(invoker: WorkerInvokerCallable | None) -> bool:
+    """Only an out-of-band injected callable can opt into an output-free fixture."""
+    from functools import partial
+
+    while isinstance(invoker, partial):
+        invoker = invoker.func
+    return (
+        callable(invoker)
+        and invoker is not invoke_antigravity_cli_worker
+        and invoker is not invoke_codex_cli_worker
+    )
+
+
 async def invoke_antigravity_cli_worker(
     task: TaskRequest,
     config: SubscriptionWorkerConfig,
@@ -1716,6 +1729,10 @@ class AntigravitySubscriptionWorkerAutomation:
             payload["output_sha256"] = AntigravitySubscriptionWorkerAutomation._cisl_output_digest(
                 Path(inv_res.raw_output_ref), ev_task_dir, provider
             )
+        elif _injected_transport(self._worker_invoker):
+            payload["injected_transport"] = True
+        else:
+            raise ControllerError("WAITING_HUMAN: missing native CISL output")
         ckpt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
     def _restore_cisl_pass_checkpoint(
@@ -1761,16 +1778,26 @@ class AntigravitySubscriptionWorkerAutomation:
             ckpt_outer_attempt = payload.get("outer_attempt")
             if type(ckpt_outer_attempt) is not int or ckpt_outer_attempt != expected_outer_attempt:
                 return None
-        inv_res = WorkerInvocationResponse.model_validate(payload["invocation_response"])
+        try:
+            inv_res = WorkerInvocationResponse.model_validate(payload.get("invocation_response"))
+        except ValueError as exc:
+            raise ControllerError("WAITING_HUMAN: invalid CISL output record") from exc
         provider = self._config.provider_id
         ref = inv_res.raw_output_ref
         bound = any(k in payload for k in ("output_sha256", "output_ref", "output_provider"))
-        if bound or "codex_output_sha256" in payload or ref:
+        if payload.get("pass_index") != pass_idx:
+            raise ControllerError("WAITING_HUMAN: mismatched CISL output pass")
+        if not bound and "codex_output_sha256" not in payload and not ref:
+            if payload.get("injected_transport") is not True or not _injected_transport(
+                self._worker_invoker
+            ):
+                raise ControllerError("WAITING_HUMAN: missing native CISL output evidence")
+        else:
             # Previously unbound Antigravity raw_output.json cannot prove a specific pass.
             legacy_codex = not bound and provider == "codex" and "codex_output_sha256" in payload
             if (
                 not ref
-                or payload.get("pass_index") != pass_idx
+                or "injected_transport" in payload
                 or (
                     not legacy_codex
                     and (
@@ -1783,7 +1810,7 @@ class AntigravitySubscriptionWorkerAutomation:
                 )
                 != payload.get("codex_output_sha256" if legacy_codex else "output_sha256")
             ):
-                raise ControllerError("CISL output does not match this pass")
+                raise ControllerError("WAITING_HUMAN: CISL output does not match this pass")
         if validate_only:
             return inv_res
         resolved_wt = worktree.resolve()
