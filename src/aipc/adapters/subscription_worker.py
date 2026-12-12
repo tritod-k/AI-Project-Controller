@@ -2073,7 +2073,7 @@ class AntigravitySubscriptionWorkerAutomation:
                             "External Worker differs from signed scope or prior Candidate"
                         )
                 attempt = queued.attempts[-1]
-                recovery = plan.timeout_recovery
+                recovery = plan.timeout_recovery if external else None
                 if recovery is not None:
                     if (
                         recovery.action != "recover"
