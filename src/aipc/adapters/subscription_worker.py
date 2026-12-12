@@ -1130,8 +1130,11 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
     lines = [ln for ln in stdout_text.splitlines() if ln.strip().startswith("{")]
     if proc.returncode != 0 or not lines:
         raise RuntimeError(stderr_text or stdout_text or f"agy worker exited {proc.returncode}")
-    raw_file = ev_dir / "raw_output.json"
-    raw_file.write_text(lines[-1], encoding="utf-8")
+    with tempfile.NamedTemporaryFile(
+        dir=ev_dir, prefix="agy-", suffix=".json", delete=False
+    ) as stream:
+        stream.write(stdout_b)
+        raw_file = Path(stream.name)
     payload = json.loads(lines[-1])
     if payload.get("status") != "SUCCESS":
         raise RuntimeError(str(payload.get("error") or payload.get("response") or "agy failed"))
@@ -1645,6 +1648,24 @@ class AntigravitySubscriptionWorkerAutomation:
         )
         return str(forensic_file)
 
+    @staticmethod
+    def _cisl_output_digest(raw: Path, folder: Path, provider: str) -> str:
+        pattern = {"codex": "codex-*.jsonl", "gemini-antigravity": "agy-*.json"}.get(provider)
+        try:
+            if (
+                pattern is None
+                or not raw.match(pattern)
+                or raw.parent != folder
+                or not raw.is_file()
+                or raw.resolve() != raw
+                or raw.stat().st_nlink != 1
+            ):
+                raise ControllerError("Unexpected CISL output location")
+            with raw.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+        except (OSError, RuntimeError) as exc:
+            raise ControllerError("Unavailable CISL output") from exc
+
     def _save_cisl_pass_checkpoint(
         self,
         *,
@@ -1688,10 +1709,13 @@ class AntigravitySubscriptionWorkerAutomation:
             "invocation_response": inv_res.model_dump(mode="json"),
             "saved_files": saved_files,
         }
-        if self._config.provider_id == "codex" and inv_res.raw_output_ref:
-            raw = Path(inv_res.raw_output_ref)
-            if raw.parent == ev_task_dir and raw.match("codex-*.jsonl"):
-                payload["codex_output_sha256"] = hashlib.sha256(raw.read_bytes()).hexdigest()
+        if inv_res.raw_output_ref:
+            provider = self._config.provider_id
+            payload["output_provider"] = provider
+            payload["output_ref"] = inv_res.raw_output_ref
+            payload["output_sha256"] = AntigravitySubscriptionWorkerAutomation._cisl_output_digest(
+                Path(inv_res.raw_output_ref), ev_task_dir, provider
+            )
         ckpt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
     def _restore_cisl_pass_checkpoint(
@@ -1738,17 +1762,28 @@ class AntigravitySubscriptionWorkerAutomation:
             if type(ckpt_outer_attempt) is not int or ckpt_outer_attempt != expected_outer_attempt:
                 return None
         inv_res = WorkerInvocationResponse.model_validate(payload["invocation_response"])
-        if self._config.provider_id == "codex" and inv_res.raw_output_ref:
-            raw = Path(inv_res.raw_output_ref)
-            if raw.match("codex-*.jsonl") or "codex_output_sha256" in payload:
-                if (
-                    raw.parent != ev_task_dir
-                    or not raw.is_file()
-                    or raw.resolve() != raw
-                    or hashlib.sha256(raw.read_bytes()).hexdigest()
-                    != payload.get("codex_output_sha256")
-                ):
-                    raise ControllerError("Codex CISL output does not match this pass")
+        provider = self._config.provider_id
+        ref = inv_res.raw_output_ref
+        bound = any(k in payload for k in ("output_sha256", "output_ref", "output_provider"))
+        if bound or "codex_output_sha256" in payload or ref:
+            # Previously unbound Antigravity raw_output.json cannot prove a specific pass.
+            legacy_codex = not bound and provider == "codex" and "codex_output_sha256" in payload
+            if (
+                not ref
+                or payload.get("pass_index") != pass_idx
+                or (
+                    not legacy_codex
+                    and (
+                        payload.get("output_provider") != provider
+                        or payload.get("output_ref") != ref
+                    )
+                )
+                or AntigravitySubscriptionWorkerAutomation._cisl_output_digest(
+                    Path(ref), ev_task_dir, provider
+                )
+                != payload.get("codex_output_sha256" if legacy_codex else "output_sha256")
+            ):
+                raise ControllerError("CISL output does not match this pass")
         if validate_only:
             return inv_res
         resolved_wt = worktree.resolve()

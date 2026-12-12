@@ -1802,18 +1802,20 @@ def test_v142_codex_binary_required_before_settlement(tmp_path, monkeypatch, pro
     assert not (slot / "timeout-recovery/operations/recover-01.json").exists()
 
 
-def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path):
+@pytest.mark.parametrize("provider", ["codex", "gemini-antigravity"])
+def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
     import asyncio
     import sys
     from types import SimpleNamespace
 
     from aipc.adapters import subscription_worker as worker
 
+    codex = provider == "codex"
     root = tmp_path / "evidence"
     folder = root / "fixture"
     folder.mkdir(parents=True)
     config = SimpleNamespace(
-        candidate_worktree=str(tmp_path), evidence_output_dir=str(root), provider_id="codex"
+        candidate_worktree=str(tmp_path), evidence_output_dir=str(root), provider_id=provider
     )
     task = SimpleNamespace(prompt="fixture", timeout_seconds=15)
     owner = SimpleNamespace(_config=config)
@@ -1826,6 +1828,8 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path):
             + json.dumps({"type": "turn.completed"})
             + "\n"
         )
+        if not codex:
+            events = json.dumps({"status": "SUCCESS", "conversation_id": f"fixture-{index}"}) + "\n"
         argv = [
             sys.executable,
             "-B",
@@ -1837,10 +1841,10 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path):
                 task,
                 config,
                 dict(os.environ),
-                "codex-subscription-default",
+                "codex-subscription-default" if codex else "gemini-4-hydrogen-medium",
                 argv,
                 folder,
-                codex=True,
+                codex=codex,
             )
         )
         adapter._save_cisl_pass_checkpoint(
@@ -1867,9 +1871,31 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path):
         assert restored == result
         assert Path(restored.raw_output_ref).read_bytes() == raw
     assert outputs[0][0].raw_output_ref != outputs[1][0].raw_output_ref
+    checkpoint = folder / "cisl_pass_01_checkpoint.json"
+    original = json.loads(checkpoint.read_bytes())
+    for mutation in ("reference", "hash", "provider"):
+        invalid = json.loads(json.dumps(original))
+        if mutation == "reference":
+            invalid["invocation_response"]["raw_output_ref"] = None
+        elif mutation == "hash":
+            invalid.pop("output_sha256")
+        else:
+            invalid["output_provider"] = "gemini-antigravity" if codex else "codex"
+        checkpoint.write_bytes(json.dumps(invalid).encode())
+        with pytest.raises(ControllerError, match="CISL output"):
+            adapter._restore_cisl_pass_checkpoint(
+                owner,
+                worktree=tmp_path,
+                task_id="fixture",
+                pass_idx=1,
+                validate_only=True,
+                expected_reservation_id="r-1",
+                expected_claim_id="d-1",
+            )
+    checkpoint.write_bytes(json.dumps(original).encode())
 
     Path(outputs[0][0].raw_output_ref).write_bytes(b"drift")
-    with pytest.raises(ControllerError, match="Codex CISL output"):
+    with pytest.raises(ControllerError, match="CISL output"):
         adapter._restore_cisl_pass_checkpoint(
             owner,
             worktree=tmp_path,
