@@ -96,7 +96,12 @@ from aipc.hardening.env_isolation import (
 )
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.normalization.validation import validate_agent_result
-from aipc.provider_identity import checkpoint_tag, frames_from
+from aipc.provider_identity import (
+    checkpoint_tag,
+    frames_from,
+    legacy_worker_session,
+    reported_model,
+)
 from aipc.recovery.models import ProviderCondition
 from aipc.review.context import context_fingerprint, digest, review_provenance
 from aipc.review.errors import PhaseGateError, ReviewContextError
@@ -1087,12 +1092,11 @@ async def invoke_codex_cli_worker(
     return await _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, codex=True)
 
 
-def _reported_worker_model(frames):
-    """Reported identity only. A requested selector is never provider evidence."""
-    values = [row["model"] for row in frames if isinstance(row, dict) and "model" in row]
-    if values and all(isinstance(v, str) and v.strip() and v == values[0] for v in values):
-        return values[0]
-    return "UNVERIFIED"
+def _reported_worker_model(frames, provider):
+    try:
+        return reported_model(frames, provider) or "UNVERIFIED"
+    except ValueError:
+        return "UNVERIFIED"
 
 
 class _UnresolvedWorkerResponse(ControllerError):
@@ -1103,7 +1107,7 @@ class _WorkerModelFailure(ControllerError):
     """A response with unresolved model identity cannot be retried."""
 
 
-def _check_worker_model(response, authorized, *, raw=None, identity=None):
+def _check_worker_model(response, authorized, *, raw=None, identity=None, provider=None):
     if response is None:
         return
     reported = getattr(response, "model_used", None)
@@ -1117,13 +1121,18 @@ def _check_worker_model(response, authorized, *, raw=None, identity=None):
                 raise _WorkerModelFailure("Invalid Worker model evidence") from exc
             if bound != (response.session_id, reported):
                 raise _WorkerModelFailure("Worker model or session mismatch")
+            return
         if reported == "UNVERIFIED" and identity.assurance == "SELECTOR_BOUND":
             return
     if not reported or reported == "UNVERIFIED" or reported != authorized:
         raise _WorkerModelFailure("WAITING_HUMAN: Worker model missing or unauthorized")
     if raw is not None:
         frames = frames_from(raw)
-        if _reported_worker_model(frames) != authorized:
+        provider = provider or ("codex" if "type" in frames[0] else "gemini-antigravity")
+        if (
+            _reported_worker_model(frames, provider) != authorized
+            or legacy_worker_session(frames, provider) != response.session_id
+        ):
             raise _WorkerModelFailure("WAITING_HUMAN: Worker model inconsistent with raw output")
 
 
@@ -1238,7 +1247,8 @@ async def _owned_worker_cli(
             owner.aipc_response_error = None
     try:
         events = frames_from(stdout_b)
-        observed_model = _reported_worker_model(events)
+        provider = "codex" if codex else "gemini-antigravity"
+        observed_model = _reported_worker_model(events, provider)
         try:
             if identity:
                 observed_model = identity.reported(events)
@@ -1259,6 +1269,8 @@ async def _owned_worker_cli(
             if isinstance(owner.aipc_response_error, _WorkerModelFailure):
                 raise owner.aipc_response_error
             identity.inspect_response(events, "worker")
+        else:
+            legacy_worker_session(events, provider)
         threads = [e["thread_id"] for e in events if e.get("type") == "thread.started"]
         if (
             proc.returncode != 0
@@ -1299,6 +1311,8 @@ async def _owned_worker_cli(
     conv_id = (payload.get("conversation_id") or "").strip()
     if not conv_id:
         raise RuntimeError("agy worker output missing conversation_id")
+    if not identity:
+        legacy_worker_session(events, provider)
     usage = payload.get("usage", {})
     return WorkerInvocationResponse(
         session_id=conv_id,
@@ -1987,6 +2001,7 @@ class AntigravitySubscriptionWorkerAutomation:
             inv_res,
             self._config.model_requested.strip(),
             raw=Path(ref).read_bytes() if ref else None,
+            provider=provider,
             identity=identity,
         )
         if validate_only:

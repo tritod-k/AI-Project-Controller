@@ -824,33 +824,23 @@ def _codex_bootstrap_output(stdout: str) -> tuple[str, str]:
         raise LLMReviewError("response_identity") from exc
 
 
-def _reviewer_report(stdout, identity, session, provider):
-    from aipc.provider_identity import frames_from
+def _reviewer_report(stdout, identity, session, provider, *, native=True):
+    from aipc.provider_identity import RoleIdentity, frames_from, reported_model
 
     try:
         frames = frames_from(stdout)
         if identity:
             actual, reported = identity.inspect_response(frames, "reviewer")
-            if actual != session:
-                raise ValueError("conflicting session")
-            return reported
-        values = [f["model"] for f in frames if "model" in f]
-        values.extend(
-            f["item"]["model"]
-            for f in frames
-            if isinstance(f.get("item"), dict) and "model" in f["item"]
-        )
-        if provider == "agy":
-            values.extend(
-                f["result"]["model"]
-                for f in frames
-                if isinstance(f.get("result"), dict) and "model" in f["result"]
-            )
-        if not values:
-            return "UNVERIFIED"
-        if any(not isinstance(v, str) or not v.strip() or v != values[0] for v in values):
-            raise ValueError("ambiguous model")
-        return values[0]
+        else:
+            reported = reported_model(frames, provider) or "UNVERIFIED"
+            if not native:
+                return reported
+            actual = RoleIdentity.turn_session(frames, "reviewer", provider)
+            if reported == "UNVERIFIED":
+                raise ValueError("missing legacy model")
+        if actual != session:
+            raise ValueError("conflicting session")
+        return reported
     except (TypeError, ValueError, KeyError) as exc:
         raise LLMReviewError("response_identity") from exc
 
@@ -982,6 +972,7 @@ def _build_agy_cli_runner(
     *,
     subprocess_exec: SubprocessExecCallable,
     agy_executable: Path | str | None = None,
+    native=False,
     identity=None,
     on_launch: Callable[[], None] | None = None,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
@@ -1078,7 +1069,7 @@ def _build_agy_cli_runner(
             request_id=request.request_id,
             provider=reviewer_config.llm_config.provider,
             response_id=conv_id,
-            model=_reviewer_report(stdout_text, identity, conv_id, "agy"),
+            model=_reviewer_report(stdout_text, identity, conv_id, "agy", native=native),
             status="completed" if payload_text else "failed",
             payload=payload_text or None,
         )
@@ -1139,6 +1130,7 @@ def build_cli_subscription_reviewer_transport_factory(
                     subprocess_exec=exec_fn,
                     agy_executable=agy_executable,
                     identity=identity,
+                    native=require_codex_session,
                     on_launch=_notify_agy_launch,
                 ),
             )

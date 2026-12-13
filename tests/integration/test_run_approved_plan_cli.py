@@ -2925,6 +2925,14 @@ def _v142a_verify(*args, **kwargs):
         "legacy-agy-missing",
         "legacy-agy-wrong",
         "legacy-agy-conflict",
+        "legacy-agy-two-results",
+        "legacy-agy-unrelated",
+        "legacy-agy-session",
+        "legacy-codex-two-turns",
+        "legacy-codex-extra-message",
+        "legacy-codex-session",
+        "legacy-codex-worker-conflict",
+        "signed-nested",
         "multi-pass",
         "multi-reused",
     ],
@@ -2969,6 +2977,10 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
             _write_lf(repo / "src/app.py", "def add(a, b):\n    return a + b\n")
             if legacy:
                 frames[0]["model"] = rule["model"]
+            if fault.endswith("-worker-conflict"):
+                frames[2]["item"]["model"] = "other"
+            if fault == "signed-nested":
+                frames[2]["item"]["model"] = rule["model"]
             if multi and len(calls) == 1:
                 _write_lf(repo / "src/app.py", "def add(a, b):\n    return b\n")
             if multi and len(calls) == 2:
@@ -3007,6 +3019,19 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
                 target["model"] = "other" if fault.endswith("-wrong") else rule["model"]
                 if fault.endswith("-conflict"):
                     frames[0]["model"] = "conflict"
+            if fault == "legacy-agy-two-results":
+                frames.insert(0, dict(event="result", result=result | {"conversation_id": "other"}))
+                del result["model"]
+            if fault == "legacy-agy-unrelated":
+                frames.insert(0, dict(event="progress", model=result.pop("model")))
+            if fault == "legacy-agy-session":
+                frames.insert(0, dict(event="progress", conversation_id="other"))
+            if fault == "legacy-codex-two-turns":
+                frames.extend(frames[1:-1])
+            if fault == "legacy-codex-extra-message":
+                frames.insert(2, frames[2] | {"item": frames[2]["item"] | {"id": "previous"}})
+            if fault == "legacy-codex-session":
+                frames[1]["thread_id"] = _v142a_events()[0]["thread_id"]
             if fault == "review-wrong":
                 frames[1]["model"] = "different"
         data = "\n".join(map(json.dumps, frames)).encode()
@@ -3015,7 +3040,7 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
         )
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fixture)
-    if fault in ("strict", "wrong"):
+    if fault in ("strict", "wrong", "legacy-codex-worker-conflict"):
         with pytest.raises(ControllerError, match="Worker model"):
             run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
         assert calls == ["worker"]
@@ -3036,6 +3061,12 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
 
     result = run_approved_plan_lifecycle(path, cisl_verifier=verify)
     assert calls == ["worker"] * (1 + int(multi)) + ["reviewer"]
+    if fault == "signed-nested":
+        assert result["gate_outcome"] == "PASS"
+        assert result["worker_model"] == policy["worker"]["model"]
+        checkpoint = next(tmp_path.rglob("cisl_pass_00_checkpoint.json"))
+        _test_signed_checkpoint(path, policy, repo, checkpoint, policy["worker"]["model"])
+        return
     if legacy:
         assert result["worker_model"] == policy["worker"]["model"]
         assert (result["gate_outcome"] == "PASS") == fault.endswith("-ok")
@@ -3066,7 +3097,7 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
         _test_signed_checkpoint(path, policy, repo, checkpoint)
 
 
-def _test_signed_checkpoint(path, policy, repo, checkpoint):
+def _test_signed_checkpoint(path, policy, repo, checkpoint, expected="UNVERIFIED"):
     from types import SimpleNamespace
 
     from aipc.adapters import subscription_worker as worker
@@ -3101,11 +3132,12 @@ def _test_signed_checkpoint(path, policy, repo, checkpoint):
             validate_only=True,
         )
 
-    assert replay().model_used == "UNVERIFIED"
+    assert replay().model_used == expected
+    forged = rule.model if expected == "UNVERIFIED" else "UNVERIFIED"
     for key, value in (
         ("identity_tag", None),
         ("saved_files", {"src/app.py": "YWJj"}),
-        ("invocation_response", data["invocation_response"] | {"model_used": rule.model}),
+        ("invocation_response", data["invocation_response"] | {"model_used": forged}),
         ("invocation_response", data["invocation_response"] | {"session_id": "stale"}),
     ):
         checkpoint.write_text(json.dumps(data | {key: value}), encoding="utf-8")
@@ -3136,3 +3168,42 @@ def test_v142a_agy_pin_between_qualification_and_binding(tmp_path, monkeypatch):
     exe.write_bytes(b"replacement")
     with pytest.raises(ControllerError):
         worker.bind_subscription_worker(*args)
+
+
+@pytest.mark.parametrize("provider", ["codex", "gemini-antigravity"])
+@pytest.mark.parametrize("issue", ["incomplete", "conflict", "other-session", "wrong-kind", "ok"])
+def test_v142a_bound_response(provider, issue):
+    from aipc.provider_identity import RoleIdentity, reported_model
+
+    if provider == "codex":
+        frames = _v142a_events()
+        frames[2]["item"]["model"] = "declared"
+        if issue == "conflict":
+            frames[1]["model"] = "other"
+        if issue == "other-session":
+            frames[2]["item"]["thread_id"] = "other"
+        if issue == "incomplete":
+            frames.insert(2, dict(type="item.started", item=dict(id="open", type="reasoning")))
+        if issue == "wrong-kind":
+            frames[1]["result"] = {"model": "other"}
+    else:
+        answer = dict(model="declared", status="SUCCESS", conversation_id="actual", response="ok")
+        frames = [dict(event="result", result=answer)]
+        if issue == "conflict":
+            frames[0]["model"] = "other"
+        if issue == "other-session":
+            frames[0]["conversation_id"] = "other"
+        if issue == "incomplete":
+            del answer["response"]
+        if issue == "wrong-kind":
+            frames[0]["item"] = {"model": "declared", "conversation_id": "other"}
+
+    def inspect():
+        assert RoleIdentity.turn_session(frames, "reviewer", provider)
+        assert reported_model(frames, provider) == "declared"
+
+    if issue == "ok":
+        inspect()
+    else:
+        with pytest.raises(ValueError):
+            inspect()

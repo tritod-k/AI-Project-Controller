@@ -37,6 +37,7 @@ def _check_turn(frames, role):
     ):
         raise ValueError("invalid usage")
     finished = set()
+    started = {}
     messages = 0
     for frame in frames[2:-1]:
         item = frame["item"]
@@ -46,6 +47,8 @@ def _check_turn(frames, role):
             not isinstance(key, str)
             or not key.strip()
             or key in finished
+            or started.get(key, kind) != kind
+            or (key in started and frame["type"] == "item.started")
             or kind
             not in (
                 "agent_message",
@@ -58,14 +61,63 @@ def _check_turn(frames, role):
             )
         ):
             raise ValueError("invalid Codex item")
+        started[key] = kind
         if frame["type"] == "item.completed":
             finished.add(key)
             if kind == "agent_message":
                 if not isinstance(item.get("text"), str) or not item["text"].strip():
                     raise ValueError("invalid message")
                 messages += 1
-    if not messages or (role == "reviewer" and messages != 1):
+    if started.keys() != finished or not messages or (role == "reviewer" and messages != 1):
         raise ValueError("ambiguous final message")
+
+
+def reported_model(frames, provider):
+    """Only inspect provider metadata, never parse model names from message text."""
+    fields = ("item",) if provider == "codex" else ("result",)
+    foreign = "result" if provider == "codex" else "item"
+    if any(foreign in frame for frame in frames):
+        raise ValueError("mixed provider envelopes")
+    sources = [
+        record
+        for frame in frames
+        for record in [frame, *(frame.get(field) for field in fields)]
+        if isinstance(record, dict)
+    ]
+    values = [record["model"] for record in sources if "model" in record]
+    if not values:
+        return None
+    if any(not isinstance(v, str) or v.strip() != v or not v or v != values[0] for v in values):
+        raise ValueError("invalid or conflicting model")
+    if values[0] == "UNVERIFIED":
+        raise ValueError("literal UNVERIFIED is not a model")
+    if provider != "codex" and frames[-1].get("event") == "result":
+        last = frames[-1]
+        if "model" not in last and not (
+            isinstance(last.get("result"), dict) and "model" in last["result"]
+        ):
+            raise ValueError("model not bound to terminal result")
+    return values[0]
+
+
+def legacy_worker_session(frames, provider):
+    """Preserve compact legacy turns, require one session and one terminal response."""
+    first = frames[0]
+    if provider == "codex":
+        types = [frame.get("type") for frame in frames]
+        if types == ["thread.started", "turn.completed"]:
+            if any(k in f for f in frames for k in ("item", "result", "conversation_id", "event")):
+                raise ValueError("ambiguous compact turn")
+            session = first.get("thread_id")
+            if frames[1].get("thread_id", session) != session or any("error" in f for f in frames):
+                raise ValueError("conflicting compact turn")
+        else:
+            return RoleIdentity.turn_session(frames, "worker", provider)
+    else:
+        return RoleIdentity.turn_session(frames, "worker", provider)
+    if not isinstance(session, str) or not session.strip() or session.strip() != session:
+        raise ValueError("invalid thread")
+    return session
 
 
 class RoleIdentity(CanonicalRecord):
@@ -118,21 +170,20 @@ class RoleIdentity(CanonicalRecord):
             raise ControllerError("Signed identity differs from native capability")
 
     def reported(self, frames):
-        sources = list(frames)
-        sources.extend(f["item"] for f in frames if isinstance(f.get("item"), dict))
-        if self.provider != "codex":
-            sources.extend(f["result"] for f in frames if isinstance(f.get("result"), dict))
-        values = [f["model"] for f in sources if "model" in f]
-        if any(value != self.model for value in values) or (
-            not values and self.assurance == "STRICT"
-        ):
+        value = reported_model(frames, self.provider)
+        if (value is None and self.assurance == "STRICT") or value not in (None, self.model):
             raise ValueError("missing or conflicting model")
-        return values[0] if values else "UNVERIFIED"
+        return value or "UNVERIFIED"
 
     def inspect_response(self, frames, role):
-        model = self.reported(frames)
-        if self.provider == "codex":
+        return self.turn_session(frames, role, self.provider), self.reported(frames)
+
+    @staticmethod
+    def turn_session(frames, role, provider):
+        if provider == "codex":
             types = [f.get("type") for f in frames]
+            if any("result" in f or "conversation_id" in f or "event" in f for f in frames):
+                raise ValueError("conflicting Codex envelope")
             if (
                 len(types) < 3
                 or types[:2] != ["thread.started", "turn.started"]
@@ -149,13 +200,19 @@ class RoleIdentity(CanonicalRecord):
             session = frames[0].get("thread_id")
             if not isinstance(session, str) or str(UUID(session)) != session:
                 raise ValueError("invalid thread")
-            if any(f.get("thread_id", session) != session for f in frames):
+            if any(
+                f.get("thread_id", session) != session
+                or ("item" in f and not f["type"].startswith("item."))
+                or f.get("item", {}).get("thread_id", session) != session
+                for f in frames
+            ):
                 raise ValueError("conflicting threads")
         else:
             payload = frames[-1]
             if role == "reviewer":
                 if (
                     payload.get("event") != "result"
+                    or any("result" in f for f in frames[:-1])
                     or sum(f.get("event") == "result" for f in frames) != 1
                     or any(
                         not isinstance(f.get("event"), str) or f["event"] in ("error", "failed", "")
@@ -164,13 +221,19 @@ class RoleIdentity(CanonicalRecord):
                 ):
                     raise ValueError("ambiguous result")
                 payload = payload.get("result")
-            elif len(frames) != 1:
+            elif len(frames) != 1 or "result" in payload:
                 raise ValueError("ambiguous worker response")
             if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
                 raise ValueError("invalid result")
+            if role == "reviewer" and (
+                not isinstance(payload.get("response"), str) or not payload["response"].strip()
+            ):
+                raise ValueError("missing reviewer response")
             session = payload.get("conversation_id")
             if any(
                 "error" in f
+                or "thread_id" in f
+                or "item" in f
                 or f.get("conversation_id", session) != session
                 or f.get("status", "SUCCESS") != "SUCCESS"
                 for f in [*frames, payload]
@@ -178,7 +241,7 @@ class RoleIdentity(CanonicalRecord):
                 raise ValueError("conflicting result")
             if not isinstance(session, str) or not session.strip() or session.strip() != session:
                 raise ValueError("invalid conversation")
-        return session, model
+        return session
 
     def codex_options(self):
         # V1 fixes effective model, first-party routing and login, for both CLI roles.
