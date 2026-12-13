@@ -2071,6 +2071,10 @@ class AntigravitySubscriptionWorkerAutomation:
         try:
             return await asyncio.wait_for(fut, timeout=task.timeout_seconds)
         except asyncio.CancelledError:
+            if launch is not None:
+                # Administrative cancellation carries no terminal disposition.
+                # Keep the reservation, any partial work and native cleanup evidence.
+                raise
             return None
         except _WorkerModelFailure:
             raise

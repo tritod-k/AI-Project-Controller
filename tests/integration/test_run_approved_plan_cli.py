@@ -4745,3 +4745,66 @@ def test_b21_execution_local_guard(tmp_path):
     write(path, {"new": True})
     assert json_store.load_json(path) == {"new": True}
     assert not list(tmp_path.rglob("*.tmp"))
+
+
+@pytest.mark.parametrize("launched", [False, True])
+def test_b22_administrative_worker_cancel(tmp_path, monkeypatch, launched):
+    import asyncio
+    import sys
+
+    from aipc.controller import plan_runner
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    native = asyncio.create_subprocess_exec
+    work = tmp_path / "successor/src/app.py"
+    initial = work.read_bytes()
+    children = []
+    entered = []
+
+    async def spawn(*argv, **kwargs):
+        assert "--output-schema" not in argv and not entered
+        entered.append(True)
+        if not launched:
+            raise asyncio.CancelledError
+        owner = asyncio.current_task()
+        child = (
+            "import sys,time,pathlib;sys.stdin.buffer.read();"
+            "pathlib.Path('src/app.py').write_bytes(b'# partial');"
+            "print('edited', flush=True);time.sleep(15)"
+        )
+        proc = await native(sys.executable, "-B", "-c", child, **kwargs)
+        children.append(proc)
+        feed = proc.stdout.feed_data
+
+        def edited(data):
+            feed(data)
+            if not owner.cancelling():
+                owner.cancel()
+
+        proc.stdout.feed_data = edited
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(plan_runner, "run_cisl_container_snapshot_verifier", _v142a_verify)
+    with pytest.raises(asyncio.CancelledError):
+        run_approved_plan_lifecycle(path)
+    assert entered == [True] and len(children) == int(launched)
+    assert all(child.returncode is not None for child in children)
+    state, queue, ledger = saved = _b14_read(slot)
+    assert not state["completed_phases"] and not queue["tasks"][0]["attempts"][-1]["gate_verdict"]
+    assert ledger["milestone_worker_invocations_consumed"] == 2
+    key = ledger["event_to_reservation"]["cisl-inv-gas-aipc-001-att-02-pass-00"]
+    row = ledger["reservations"][key]
+    assert row["status"] == "RESERVED" and row["consumed_at"] is None
+    root = slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-02"
+    evidence = {f.name: f.read_bytes() for f in root.rglob("*") if f.is_file()}
+    if launched:
+        assert evidence["interrupted-stdout.bin"].strip() == b"edited"
+        assert evidence["interrupted-stderr.bin"] == b""
+    assert all(b"CANCELLED" not in raw for raw in evidence.values())
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert saved == _b14_read(slot) and entered == [True]
+    assert evidence == {f.name: f.read_bytes() for f in root.rglob("*") if f.is_file()}
+    assert work.read_bytes() == (b"# partial" if launched else initial)
