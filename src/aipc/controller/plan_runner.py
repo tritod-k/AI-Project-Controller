@@ -105,6 +105,7 @@ from aipc.review.models import CriterionRule, PhaseReviewStage, ReviewContext
 from aipc.review.subscription_reviewer_gate import (
     IndependentSubscriptionReviewerGate,
     SubscriptionReviewerGateConfig,
+    qualified_reviewer_transport_factory,
 )
 from aipc.version.models import CheckpointMetadata, CheckpointType, checkpoint_identity
 
@@ -540,7 +541,7 @@ def _run_approved_plan(
 
     recovery = external_plan.timeout_recovery if external_plan is not None else None
     completion_pending = False
-    if recovery is not None and recovery.action == "recover":
+    if external_plan is not None and (recovery is None or recovery.action == "recover"):
         from aipc.controller.task_queue import TaskQueueSnapshot
 
         # Only route here. queue.load below verifies the current grant, which cannot
@@ -1205,7 +1206,8 @@ def _run_approved_plan(
             reviewer_gate = IndependentSubscriptionReviewerGate(
                 config=gate_cfg,
                 role_registry=reviewer_registry,
-                transport_factory=reviewer_transport_factory,
+                transport_factory=reviewer_transport_factory
+                or qualified_reviewer_transport_factory(rev_report),
                 exclusive_receipt_creation=external_plan is not None,
                 durable_attempt_audit=True,
             )

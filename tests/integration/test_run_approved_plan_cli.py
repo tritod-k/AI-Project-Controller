@@ -466,6 +466,7 @@ _EXTERNAL_IDENTITIES = (
         (_EXTERNAL_IDENTITIES[1], False, False, False, False, True, "v142-recovery"),
         (_EXTERNAL_IDENTITIES[1], True, False, False, False, True, "v142-docker"),
         (_EXTERNAL_IDENTITIES[1], False, False, False, True, True, "v142-completion"),
+        (_EXTERNAL_IDENTITIES[1], False, False, False, True, True, "ordinary-completion"),
     ],
 )
 def test_run_approved_plan_end_to_end_and_replay_rejection(
@@ -688,7 +689,9 @@ def test_run_approved_plan_end_to_end_and_replay_rejection(
         workspace_root = Path(json.loads(spec_path.read_bytes())["projects_root"]).parent
         interrupted_check = verify_workspace_git_quiescence(workspace_root)
         assert not interrupted_check.checks["queue_quiescence"]
-        recovered = _bound_run(spec_path)
+        with monkeypatch.context() as offline:
+            offline.setattr(pr_mod, "qualify_all_subscription_runtimes", _unexpected_qualification)
+            recovered = orig_run(spec_path)
         assert recovered["reconciled_completion"]
         assert recovered["queue_status"] == "COMPLETED"
         assert recovered["project_status"] == ("RUNNING" if multi_phase else "COMPLETED")
@@ -1820,7 +1823,10 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
     folder = root / "fixture"
     folder.mkdir(parents=True)
     config = SimpleNamespace(
-        candidate_worktree=str(tmp_path), evidence_output_dir=str(root), provider_id=provider
+        candidate_worktree=str(tmp_path),
+        evidence_output_dir=str(root),
+        provider_id=provider,
+        model_requested="codex-subscription-default" if codex else "gemini-4-hydrogen-medium",
     )
     task = SimpleNamespace(prompt="fixture", timeout_seconds=15)
     invoker = (
@@ -1832,14 +1838,16 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
     adapter = worker.AntigravitySubscriptionWorkerAutomation
     outputs = []
     for index in range(2):
+        sid, model = f"fixture-{index}", config.model_requested
         events = (
-            json.dumps({"type": "thread.started", "thread_id": f"fixture-{index}"})
+            json.dumps(dict(type="thread.started", thread_id=sid, model=model))
             + "\n"
             + json.dumps({"type": "turn.completed"})
             + "\n"
         )
         if not codex:
-            events = json.dumps({"status": "SUCCESS", "conversation_id": f"fixture-{index}"}) + "\n"
+            row = dict(status="SUCCESS", conversation_id=sid, model=model)
+            events = json.dumps(row) + "\n"
         argv = [
             sys.executable,
             "-B",
@@ -2217,7 +2225,7 @@ def test_v142_bound_target_recovery(tmp_path, monkeypatch, target, exhausted):
             "def add(a, b):\n    return a+b\n\ndef multiply(a, b):\n    return a*b\n",
         )
         raw = ev_dir / ("codex-offline.jsonl" if codex else "agy-offline.json")
-        _write_lf(raw, "{}\n")
+        _write_lf(raw, json.dumps({"model": model}) + "\n")
         return WorkerInvocationResponse(
             session_id="sess-recovered",
             model_used=model,
@@ -2387,3 +2395,284 @@ def test_v142_qualified_executable_cannot_be_replaced(tmp_path, monkeypatch):
         asyncio.run(invoke(None, None, {}, model))
     with pytest.raises(ControllerError, match="Unsupported"):
         worker.bind_subscription_worker("unknown", model, report)
+
+
+def _unexpected_qualification(**kwargs):
+    pytest.fail("completion must not probe or launch a provider")
+
+
+def test_v142_m04_reject_fresh_model_mismatch(tmp_path, monkeypatch):
+    path, _ = _catalog_v142(tmp_path, monkeypatch)
+    spec = json.loads(path.read_bytes())
+    spec.update(timeout_policy="v1.4.2")
+    _pin_v142(path, spec, monkeypatch)
+    calls = []
+    raw = tmp_path / "reported.json"
+
+    async def mismatch(task, config, env, model):
+        calls.append(model)
+        _write_lf(raw, '{"model":"unexpected"}\n')
+        return WorkerInvocationResponse(
+            session_id="wrong-session", model_used="unexpected", raw_output_ref=str(raw)
+        )
+
+    with pytest.raises(ControllerError, match="Worker model"):
+        run_approved_plan_lifecycle(
+            path, worker_invoker=mismatch, cisl_verifier=lambda *_a, **_k: pytest.fail("CISL")
+        )
+    assert calls == ["gemini-4-hydrogen-medium"] and raw.read_bytes() == b'{"model":"unexpected"}\n'
+    auth = spec["milestone_trust_context"]
+    slot = Path(auth["trusted_external_root"]) / "runtime/state/phases" / auth["required_phase_id"]
+    ledger = json.loads((slot / "repair_budget_ledger.json").read_bytes())
+    assert ledger["milestone_worker_invocations_consumed"] == 1
+    assert {r["status"] for r in ledger["reservations"].values()} == {"RESERVED", "INTERRUPTED"}
+    attempts = json.loads((slot / "canonical_queue.json").read_bytes())["tasks"][0]["attempts"]
+    assert len(attempts) == 1 and not attempts[0]["worker_receipt_sha256"]
+    assert not list(tmp_path.rglob("cisl_pass_00_checkpoint.json"))
+
+
+@pytest.mark.parametrize("provider", ["codex", "gemini-antigravity"])
+@pytest.mark.parametrize("fault", ["reported", "raw", "missing", "conflict"])
+def test_v142_m04_checkpoint_model(tmp_path, provider, fault):
+    from functools import partial
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+
+    folder = tmp_path / "task"
+    folder.mkdir()
+    codex = provider == "codex"
+    model = "gpt-5-codex" if codex else "gemini-4-hydrogen-medium"
+    raw = folder / ("codex-output.jsonl" if codex else "agy-output.json")
+    frames = [{"model": model}]
+    if fault == "missing":
+        frames = [{}]
+    if fault == "raw":
+        frames = [{"model": "other"}]
+    if fault == "conflict":
+        frames.insert(0, {"model": "other"})
+    raw.write_bytes(("\n".join(map(json.dumps, frames)) + "\n").encode())
+    expected = raw.read_bytes()
+    config = SimpleNamespace(
+        evidence_output_dir=str(tmp_path), provider_id=provider, model_requested=model
+    )
+    native = worker.invoke_codex_cli_worker if codex else worker.invoke_antigravity_cli_worker
+    owner = SimpleNamespace(_config=config, _worker_invoker=native)
+    response = WorkerInvocationResponse(
+        session_id="restored",
+        raw_output_ref=str(raw),
+        model_used="other" if fault == "reported" else model,
+    )
+    payload = dict(
+        invocation_response=response.model_dump(),
+        output_provider=provider,
+        output_ref=str(raw),
+        output_sha256=hashlib.sha256(expected).hexdigest(),
+        pass_index=0,
+        outer_attempt=1,
+        reservation_id="rid",
+        dispatch_claim_id="claim",
+        saved_files={"src/app.py": "YQ=="},
+    )
+    checkpoint = folder / "cisl_pass_00_checkpoint.json"
+    _write_lf(checkpoint, json.dumps(payload))
+    restore = partial(
+        worker.AntigravitySubscriptionWorkerAutomation._restore_cisl_pass_checkpoint,
+        owner,
+        worktree=tmp_path,
+        task_id="task",
+        pass_idx=0,
+        expected_outer_attempt=1,
+        expected_reservation_id="rid",
+        expected_claim_id="claim",
+    )
+    for validate_only in (True, False):
+        with pytest.raises(ControllerError, match="Worker model"):
+            restore(validate_only=validate_only)
+        assert raw.read_bytes() == expected and not (tmp_path / "src/app.py").exists()
+
+
+@pytest.mark.parametrize("seconds", [1, 29, 30, 1800])
+def test_v142_m04_worker_deadline(tmp_path, monkeypatch, seconds):
+    import asyncio
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+    from aipc.controller.plan_runner import operational_timeouts
+
+    exe = tmp_path / "offline.exe"
+    exe.touch()
+    exe.chmod(0o755)
+    monkeypatch.setattr(worker, "find_agy_executable", lambda: exe)
+    report = _make_fake_qual_report().model_copy(update={"cli_executable": str(exe)})
+    model = "gemini-4-hydrogen-medium"
+    invoke = worker.bind_subscription_worker("gemini-antigravity", model, report)
+    approved, _ = operational_timeouts(
+        dict(timeout_policy="v1.4.2", worker_timeout_seconds=seconds)
+    )
+    task = SimpleNamespace(task_id="short", timeout_seconds=approved, prompt="offline")
+    cfg = SimpleNamespace(evidence_output_dir=str(tmp_path), reasoning_effort=None)
+    observed = []
+    real = asyncio.wait_for
+
+    async def watch(future, timeout):
+        observed.append(timeout)
+        return await real(future, timeout)
+
+    async def capture(task, config, env, resolved, argv, folder):
+        observed.append(argv[argv.index("--print-timeout") + 1])
+        return WorkerInvocationResponse(session_id="fresh", model_used=resolved)
+
+    monkeypatch.setattr(asyncio, "wait_for", watch)
+    monkeypatch.setattr(worker, "_owned_worker_cli", capture)
+    owner = SimpleNamespace(_worker_invoker=invoke, _config=cfg, _active_tasks={})
+    asyncio.run(
+        worker.AntigravitySubscriptionWorkerAutomation._invoke_worker_with_guards(
+            owner,
+            task=task,
+            worktree=tmp_path,
+            sanitized_env={},
+            resolved_model=model,
+            pre_changes=[],
+            pre_snap={},
+            base_sha="a" * 40,
+        )
+    )
+    assert observed == [seconds, f"{seconds}s"]
+
+
+@pytest.mark.parametrize("provider", ["codex", "gemini-antigravity"])
+def test_v142_m04_default_reviewer_binding(tmp_path, monkeypatch, provider):
+    import asyncio
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_qualification as qualification
+    from aipc.controller import plan_runner
+    from aipc.review import subscription_reviewer_gate as gate
+    from aipc.review.llm.errors import LLMReviewError
+
+    _synthetic_providers(monkeypatch)
+    original = plan_runner.qualify_all_subscription_runtimes().providers[provider]
+    exe = tmp_path / "qualified.exe"
+    other = tmp_path / "other.exe"
+    for item in (exe, other):
+        item.write_bytes(b"qualified")
+        item.chmod(0o755)
+    codex = provider == "codex"
+    identity = qualification._cli_identity(exe)
+    assert identity == (str(exe), hashlib.sha256(exe.read_bytes()).hexdigest())
+    report = original.model_copy(update={"cli_executable": str(exe), "cli_identity": identity})
+    with pytest.raises(LLMReviewError):
+        gate.qualified_reviewer_transport_factory(
+            report.model_copy(update={"cli_executable": str(other)})
+        )
+    factory = gate.qualified_reviewer_transport_factory(report)
+    binding = SimpleNamespace(
+        provider_id=report.provider_id,
+        provider_family=report.provider_family,
+        model_id=report.supported_model_ids[0],
+        auth_mode=report.auth_mode,
+    )
+    config = gate.SubscriptionReviewerConfig(
+        llm_config=gate.LLMReviewerConfig(
+            reviewer_id="offline", provider="codex" if codex else "gemini", model=binding.model_id
+        ),
+        expected_candidate_sha="a" * 40,
+        auth_mode=report.auth_mode,
+        candidate_workspace=str(tmp_path),
+    )
+    transport = factory(binding, config)
+    argv_seen = []
+
+    async def capture(*argv, **kwargs):
+        argv_seen.append(argv)
+        raise RuntimeError("offline launch boundary")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    monkeypatch.setattr(gate, "_assemble_defensive_reviewer_prompt", lambda _: "offline")
+    monkeypatch.setattr(gate, "_reviewer_proposal_schema", lambda _: {})
+    monkeypatch.setattr(gate.shutil, "which", lambda *_a, **_k: str(other))
+    monkeypatch.setattr("aipc.adapters.gemini.doctor.find_agy_executable", lambda: other)
+    with pytest.raises(RuntimeError, match="offline launch boundary"):
+        asyncio.run(transport._runner(None, {}, "fresh"))
+    assert argv_seen[0][0] == str(exe)
+    if codex:
+        assert {"read-only", "--ephemeral", "--json"} <= set(argv_seen[0])
+    else:
+        assert {"plan", "--sandbox", "--disable-slash-commands"} <= set(argv_seen[0])
+    exe.write_bytes(b"untrusted")
+    with pytest.raises(LLMReviewError):
+        asyncio.run(transport._runner(None, {}, "fresh"))
+    exe.unlink()
+    with pytest.raises(LLMReviewError):
+        asyncio.run(transport._runner(None, {}, "fresh"))
+    assert len(argv_seen) == 1
+
+
+@pytest.mark.parametrize("codex", [False, True])
+def test_v142_m04_qualification_seals_reviewer_path_and_bytes(tmp_path, monkeypatch, codex):
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_qualification as qualification
+    from aipc.review import subscription_reviewer_gate as gate
+    from aipc.review.llm.errors import LLMReviewError
+
+    exe = tmp_path / "fixture.exe"
+    exe.write_bytes(b"approved")
+    exe.chmod(0o755)
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    if codex:
+        version = qualification.CODEX_PINNED_SDK_VERSION
+        monkeypatch.setattr(qualification, "_codex_package_binding", lambda: (exe, digest))
+        monkeypatch.setattr(
+            qualification, "_probe_codex_sdk_and_bundled_binary", lambda: (True, version, str(exe))
+        )
+        report = qualification.qualify_codex_subscription_runtime(
+            runtime_version_override=version, auth_present_override=True
+        )
+    else:
+        probe = SimpleNamespace(
+            cli_compatible=True, effective_security_verified=True, version="1.5.20"
+        )
+        report = qualification.qualify_antigravity_subscription_runtime(
+            executable=exe, qualification_override=probe, oauth_present_override=True
+        )
+    assert report.available and report.cli_identity == (str(exe), digest)
+    assert callable(gate.qualified_reviewer_transport_factory(report))
+    exe.write_bytes(b"replaced")
+    with pytest.raises(LLMReviewError):
+        gate.qualified_reviewer_transport_factory(report)
+
+
+@pytest.mark.parametrize("codex", [False, True])
+@pytest.mark.parametrize("reported", [None, "different", "approved"])
+def test_v142_m04_native_model_provenance(tmp_path, codex, reported):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+
+    frames = (
+        [dict(type="thread.started", thread_id="fresh"), dict(type="turn.completed")]
+        if codex
+        else [dict(status="SUCCESS", conversation_id="fresh")]
+    )
+    if reported is not None:
+        frames[0]["model"] = reported
+    raw = ("\n".join(map(json.dumps, frames)) + "\n").encode()
+    argv = [sys.executable, "-B", "-c", f"import sys; sys.stdout.buffer.write({raw!r})"]
+    task = SimpleNamespace(prompt="fixture", timeout_seconds=29)
+    config = SimpleNamespace(candidate_worktree=str(tmp_path))
+    result = asyncio.run(
+        worker._owned_worker_cli(
+            task, config, dict(os.environ), "approved", argv, tmp_path, codex=codex
+        )
+    )
+    assert Path(result.raw_output_ref).read_bytes() == raw
+    assert result.model_used == (reported if reported else "UNVERIFIED")
+    if reported == "approved":
+        worker._check_worker_model(result, "approved", raw=raw)
+    else:
+        with pytest.raises(ControllerError, match="Worker model"):
+            worker._check_worker_model(result, "approved", raw=raw)

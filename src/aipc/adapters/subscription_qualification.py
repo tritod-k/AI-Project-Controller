@@ -131,6 +131,7 @@ class ProviderRuntimeQualificationReport(CanonicalRecord):
     eligibility_state: RuntimeEligibilityState
     available: StrictBool
     cli_executable: str | None = None
+    cli_identity: tuple[str, str] | None = None
     runtime_version: str | None = None
     sdk_version: str | None = None
     subscription_auth_present: StrictBool
@@ -403,6 +404,19 @@ def _codex_package_binding() -> tuple[Path, str] | None:
         return None
 
 
+def _cli_identity(executable):
+    if not executable:
+        return None
+    path = Path(executable)
+    try:
+        if not path.is_absolute() or not path.is_file() or path.resolve() != path:
+            return None
+        with path.open("rb") as stream:
+            return str(path), hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, RuntimeError):
+        return None
+
+
 def codex_binary_matches(binding: tuple[Path, str]) -> bool:
     path, expected = binding
     try:
@@ -505,6 +519,7 @@ def qualify_antigravity_subscription_runtime(
         desktop_present = desktop_exe.is_file()
 
     agy_exe = executable if executable is not None else find_agy_executable()
+    cli_identity = _cli_identity(agy_exe)
     oauth_present = (
         oauth_present_override
         if oauth_present_override is not None
@@ -589,6 +604,7 @@ def qualify_antigravity_subscription_runtime(
         eligibility_state=state,
         available=is_qualified,
         cli_executable=str(agy_exe) if agy_exe is not None else None,
+        cli_identity=cli_identity if is_qualified else None,
         runtime_version=qual.version,
         sdk_version=None,
         subscription_auth_present=oauth_present,
@@ -636,6 +652,12 @@ def qualify_codex_subscription_runtime(
     sdk_present = sdk_installed_override if sdk_installed_override is not None else probed_sdk_ok
     sdk_ver = sdk_version_override if sdk_version_override is not None else probed_sdk_ver
     cli_exe = cli_executable_override if cli_executable_override is not None else probed_cli
+    package = _codex_package_binding()
+    cli_identity = (
+        (str(package[0]), package[1])
+        if package and str(package[0]) == cli_exe and codex_binary_matches(package)
+        else None
+    )
     runtime_ver = (
         runtime_version_override
         if runtime_version_override is not None
@@ -727,6 +749,7 @@ def qualify_codex_subscription_runtime(
         eligibility_state=state,
         available=is_qualified,
         cli_executable=cli_exe,
+        cli_identity=cli_identity if is_qualified else None,
         runtime_version=runtime_ver,
         sdk_version=sdk_ver,
         subscription_auth_present=auth_present,

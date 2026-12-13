@@ -105,6 +105,7 @@ from pydantic import (
 
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
+    codex_binary_matches,
     qualify_all_subscription_runtimes,
 )
 from aipc.agents.role_registry import (
@@ -606,6 +607,7 @@ async def _run_sanitized_subprocess_exec(
     *,
     on_launch: Callable[[], None] | None = None,
     cleanup_timeout_seconds: float = 5.0,
+    executable_binding: tuple[Path, str] | None = None,
 ) -> tuple[int, str, str]:
     """Execute a sanitized subprocess without shell interpolation or inherited stdin."""
     assert_child_env_isolated(env)
@@ -628,6 +630,10 @@ async def _run_sanitized_subprocess_exec(
 
     async def spawn() -> Any:
         nonlocal spawn_entered
+        if executable_binding is not None and (
+            argv[0] != str(executable_binding[0]) or not codex_binary_matches(executable_binding)
+        ):
+            raise LLMReviewError("response_identity")
         spawn_entered = True
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -1098,6 +1104,44 @@ def build_cli_subscription_reviewer_transport_factory(
         )
 
     return _factory
+
+
+def qualified_reviewer_transport_factory(report: ProviderRuntimeQualificationReport):
+    """Keep the qualification-time path and digest until the actual read-only launch."""
+    from functools import partial
+
+    pin = report.cli_identity
+    families = {"codex": "openai_codex", "gemini-antigravity": "google_antigravity"}
+    if (
+        not pin
+        or report.cli_executable != pin[0]
+        or families.get(report.provider_id) != report.provider_family
+        or not report.available
+        or not report.subscription_auth_present
+        or not codex_binary_matches((Path(pin[0]), pin[1]))
+    ):
+        raise LLMReviewError("response_identity")
+    checked_exec = partial(
+        _run_sanitized_subprocess_exec, executable_binding=(Path(pin[0]), pin[1])
+    )
+    factory = build_cli_subscription_reviewer_transport_factory(
+        subprocess_exec=checked_exec,
+        codex_executable=pin[0],
+        agy_executable=pin[0],
+        require_codex_session=True,
+    )
+
+    def bound(binding, config):
+        if (
+            binding.provider_id != report.provider_id
+            or binding.provider_family != report.provider_family
+            or binding.auth_mode != report.auth_mode
+            or binding.model_id != config.llm_config.model
+        ):
+            raise LLMReviewError("response_identity")
+        return factory(binding, config)
+
+    return bound
 
 
 def default_subscription_reviewer_transport_factory(

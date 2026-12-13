@@ -996,7 +996,7 @@ async def invoke_antigravity_cli_worker(
         "--output-format",
         "json",
         "--print-timeout",
-        f"{max(30, int(task.timeout_seconds))}s",
+        f"{int(task.timeout_seconds)}s",
         "--settings",
         str(settings_path),
         "-p",
@@ -1060,6 +1060,25 @@ async def invoke_codex_cli_worker(
     argv.append("-")
     assert_argv_no_credentials(argv)
     return await _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, codex=True)
+
+
+def _reported_worker_model(frames):
+    """Reported identity only. A requested selector is never provider evidence."""
+    values = [row["model"] for row in frames if isinstance(row, dict) and "model" in row]
+    if values and all(isinstance(v, str) and v.strip() and v == values[0] for v in values):
+        return values[0]
+    return "UNVERIFIED"
+
+
+def _check_worker_model(response, authorized, *, raw=None):
+    if response is None:
+        return
+    if response.model_used == "UNVERIFIED" or response.model_used != authorized:
+        raise ControllerError("WAITING_HUMAN: Worker model missing or unauthorized")
+    if raw is not None:
+        frames = [json.loads(line) for line in raw.splitlines() if line.lstrip().startswith(b"{")]
+        if _reported_worker_model(frames) != authorized:
+            raise ControllerError("WAITING_HUMAN: Worker model inconsistent with raw output")
 
 
 async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, codex=False):
@@ -1174,7 +1193,9 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
             stream.write(stdout_b)
             raw_file = Path(stream.name)
         return WorkerInvocationResponse(
-            session_id=threads[0], model_used=resolved_model, raw_output_ref=str(raw_file)
+            session_id=threads[0],
+            model_used=_reported_worker_model(events),
+            raw_output_ref=str(raw_file),
         )
     stdout_text = stdout_b.decode("utf-8", errors="replace")
     stderr_text = stderr_b.decode("utf-8", errors="replace")
@@ -1192,7 +1213,7 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
     conv_id = str(payload.get("conversation_id") or "").strip()
     if not conv_id:
         raise RuntimeError("agy worker output missing conversation_id")
-    observed_model = str(payload.get("model") or "").strip() or resolved_model
+    observed_model = _reported_worker_model(json.loads(line) for line in lines)
     usage = payload.get("usage") or {}
     return WorkerInvocationResponse(
         session_id=conv_id,
@@ -1849,6 +1870,11 @@ class AntigravitySubscriptionWorkerAutomation:
                 != payload.get("codex_output_sha256" if legacy_codex else "output_sha256")
             ):
                 raise ControllerError("WAITING_HUMAN: CISL output does not match this pass")
+        _check_worker_model(
+            inv_res,
+            self._config.model_requested.strip(),
+            raw=Path(ref).read_bytes() if ref else None,
+        )
         if validate_only:
             return inv_res
         resolved_wt = worktree.resolve()
@@ -1957,6 +1983,7 @@ class AntigravitySubscriptionWorkerAutomation:
             or Path(receipt.candidate_worktree) != worktree
             or receipt.provider_id != self._config.provider_id
             or receipt.model_requested != self._config.model_requested
+            or receipt.model_used != self._config.model_requested.strip()
             or result.agent_result.agent_id != self._config.agent_name
             or result.agent_result.status != AgentStatus.COMPLETED
         ):
@@ -2359,6 +2386,7 @@ class AntigravitySubscriptionWorkerAutomation:
                     pre_snap=pre_snap,
                     base_sha=base_sha,
                 )
+                _check_worker_model(inv_res, resolved_model)
             except Exception:
                 if ledger_pair is not None and pass0_res_id is not None:
                     ledger, loaded_policy, trust_ctx = ledger_pair
@@ -2759,6 +2787,7 @@ class AntigravitySubscriptionWorkerAutomation:
                                 pre_snap=pre_snap,
                                 base_sha=base_sha,
                             )
+                            _check_worker_model(inv_res, resolved_model)
                         except Exception:
                             ledger.mark_worker_invocation_interrupted(
                                 reservation_id=decision.reservation.reservation_id,
