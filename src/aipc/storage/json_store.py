@@ -4,10 +4,35 @@ import json
 import os
 import tempfile
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 from aipc.domain.errors import StateError
+
+_replacement_checks: ContextVar[tuple] = ContextVar("replacement_checks", default=())
+
+
+@contextmanager
+def guard_replacement(path: Path, check: Callable[[], None]):
+    """Bind a destination to this execution only, including nested writes."""
+    if not path.is_absolute():
+        raise StateError("Replacement guard requires an absolute destination")
+    active: Callable[[], None] | None = check
+
+    def authorize():
+        if active is None:
+            raise StateError("Replacement guard expired")
+        active()
+
+    token = _replacement_checks.set((*_replacement_checks.get(), (path, authorize)))
+    try:
+        yield
+    finally:
+        # A copied context must not retain this execution's authority.
+        active = None
+        _replacement_checks.reset(token)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -57,6 +82,9 @@ def write_json_atomic(
             os.fsync(stream.fileno())
         if before_replace is not None:
             before_replace()
+        for destination, authorize in _replacement_checks.get():
+            if destination == path:
+                authorize()
         os.replace(temporary, path)
     except (OSError, ValueError, TypeError) as exc:
         raise StateError(f"Cannot atomically save state: {path}") from exc

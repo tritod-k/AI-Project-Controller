@@ -652,6 +652,14 @@ def _run_approved_plan(
                 "reviewer_invocations": 0,
             }
 
+    if administrative:
+        from aipc.storage.json_store import guard_replacement
+
+        destination = external_plan.project_root / "runtime/state/project_state.json"
+        if layout.project_state_path != destination:
+            raise ControllerError("Administrative ProjectState destination mismatch")
+        cleanup_stack.enter_context(guard_replacement(destination, check_continuation))
+
     queued_task = next(
         (t for t in queue.load().tasks if t.contract.task_id == task_id),
         None,

@@ -27,7 +27,7 @@ from aipc.recovery.external_timeout import (
 )
 from aipc.recovery.inspection import digest, file_hash, tree_facts
 from aipc.recovery.journal import RecoveryJournal
-from aipc.storage.json_store import load_json, write_json_atomic
+from aipc.storage.json_store import guard_replacement, load_json, write_json_atomic
 
 CLOSE = "administrative-close-interrupted-attempt"
 CONTINUE = "continue-after-administrative-closure"
@@ -578,7 +578,7 @@ def reconcile_administrative(grant, auth, spec, layout, project, queue, ledger, 
         def authorize_write():
             require_current(plan, auth, before_dispatch=True)
 
-        manager = StateManager(paths[0], before_replace=authorize_write)
+        manager = StateManager(paths[0])
         state = manager.load(project)
         (call,) = (r for r in budget.reservations.values() if r.bucket == "INITIAL_INVOCATION")
         actor = original.get("worker_agent_name", "aipc-implementation-worker")
@@ -703,8 +703,13 @@ def reconcile_administrative(grant, auth, spec, layout, project, queue, ledger, 
             require_current(plan, auth, before_dispatch=True)
             journal.write(path, prepared, before_replace=authorize_write)
             intent = _intent(journal, auth, name)
+
+        def save_project():
+            with guard_replacement(paths[0], authorize_write):
+                manager.save(project, state)
+
         writes = (
-            lambda: manager.save(project, state),
+            save_project,
             lambda: queue._save(snap, before_replace=authorize_write),
             lambda: write_json_atomic(
                 ledger.path, budget.model_dump(mode="json"), before_replace=authorize_write

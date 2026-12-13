@@ -4654,3 +4654,94 @@ def test_b20_launched_failure_keeps_charge(tmp_path, monkeypatch):
     key = ledger["event_to_reservation"]["cisl-inv-gas-aipc-001-att-02-pass-00"]
     assert ledger["reservations"][key]["status"] == "INTERRUPTED"
     assert ledger["reservations"][key]["consumed_at"] is not None
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("grant", [False, True])
+def test_b21_terminal_expiry(tmp_path, monkeypatch, pending, grant):
+    from aipc.controller import plan_runner
+    from aipc.storage import json_store
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    project = _b14_state(slot)[0]
+    if pending:
+
+        def stop(*args, **kwargs):
+            raise OSError("before phase completion")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(plan_runner, "_transition_project_terminal", stop)
+            with pytest.raises(OSError, match="before phase completion"):
+                run_approved_plan_lifecycle(path)
+
+    temporary = json_store.tempfile.NamedTemporaryFile
+    sync = json_store.os.fsync
+    prepared = []
+    before = []
+
+    def open_temp(*args, **kwargs):
+        stream = temporary(*args, **kwargs)
+        if (
+            len(calls) == 2
+            and kwargs.get("prefix") == f".{project.name}."
+            and Path(kwargs["dir"]) == project.parent
+        ):
+            prepared.append(stream)
+        return stream
+
+    def expire(fd):
+        sync(fd)
+        if len(prepared) == 1 and not prepared[-1].closed and prepared[-1].fileno() == fd:
+            before.append([f.read_bytes() for f in _b14_state(slot)])
+            _b20_expire(patch, grant)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store.tempfile, "NamedTemporaryFile", open_temp)
+        patch.setattr(json_store.os, "fsync", expire)
+        with pytest.raises(ControllerError):
+            run_approved_plan_lifecycle(path)
+    assert before == [[f.read_bytes() for f in _b14_state(slot)]]
+    assert all(not Path(f.name).exists() for f in prepared)
+    assert not json_store._replacement_checks.get()
+    assert len(prepared) == 1
+    result = run_approved_plan_lifecycle(path)
+    assert result["reconciled_completion"] and result["project_status"] == "RUNNING"
+    assert _b14_read(slot)[0]["completed_phases"] == ["phase-s0"]
+    assert not json_store._replacement_checks.get()
+    assert calls == ["worker", "reviewer"]
+    assert _b14_read(slot)[2]["milestone_worker_invocations_consumed"] == 2
+
+
+def test_b21_execution_local_guard(tmp_path):
+    import asyncio
+    from contextvars import Context, copy_context
+
+    from aipc.domain.errors import StateError
+    from aipc.storage import json_store
+
+    path = tmp_path / "project_state.json"
+    other = tmp_path / "other" / path.name
+    write = json_store.write_json_atomic
+    calls = []
+
+    def reject():
+        calls.append("guard")
+        raise ControllerError("denied")
+
+    with pytest.raises(asyncio.CancelledError), json_store.guard_replacement(path, reject):
+        inherited = copy_context()
+        write(other, {})
+        Context().run(write, path, {"old": True})
+        with pytest.raises(ControllerError, match="denied"):
+            write(path, {}, before_replace=lambda: calls.append("explicit"))
+        assert calls == ["explicit", "guard"]
+        assert json_store.load_json(path) == {"old": True}
+        raise asyncio.CancelledError
+    assert not json_store._replacement_checks.get()
+    with pytest.raises(StateError):
+        inherited.run(write, path, {})
+    write(path, {"new": True})
+    assert json_store.load_json(path) == {"new": True}
+    assert not list(tmp_path.rglob("*.tmp"))

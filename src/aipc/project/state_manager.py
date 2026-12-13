@@ -14,14 +14,7 @@ from aipc.storage.json_store import load_json, write_json_atomic
 
 
 class StateManager:
-    def __init__(
-        self,
-        path: Path | str,
-        *,
-        clock: Callable[[], datetime] | None = None,
-        before_replace: Callable[[], None] | None = None,
-    ) -> None:
-        self._before_replace = before_replace
+    def __init__(self, path: Path | str, *, clock: Callable[[], datetime] | None = None) -> None:
         self.path = Path(path)
         self._clock = clock or (lambda: datetime.now(UTC))
 
@@ -144,9 +137,7 @@ class StateManager:
                     raise StateError("same-attempt retry counters cannot decrease")
         if state.status != previous.status:
             validate_transition(previous.status, state.status)
-        write_json_atomic(
-            self.path, state.model_dump(mode="json"), before_replace=self._before_replace
-        )
+        write_json_atomic(self.path, state.model_dump(mode="json"))
         return state
 
     def _update(
