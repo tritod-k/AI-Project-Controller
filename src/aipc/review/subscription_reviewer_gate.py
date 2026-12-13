@@ -824,7 +824,7 @@ def _codex_bootstrap_output(stdout: str) -> tuple[str, str]:
         raise LLMReviewError("response_identity") from exc
 
 
-def _reviewer_report(stdout, identity, session, provider, *, native=True):
+def _reviewer_report(stdout, identity, session, provider, *, external):
     from aipc.provider_identity import RoleIdentity, frames_from, reported_model
 
     try:
@@ -833,7 +833,9 @@ def _reviewer_report(stdout, identity, session, provider, *, native=True):
             actual, reported = identity.inspect_response(frames, "reviewer")
         else:
             reported = reported_model(frames, provider) or "UNVERIFIED"
-            if not native:
+            # Authenticated review recovery uses a distinct session-only contract.
+            # A compact recovery reply cannot stand in for a qualified external review.
+            if not external:
                 return reported
             actual = RoleIdentity.turn_session(frames, "reviewer", provider)
             if reported == "UNVERIFIED":
@@ -852,6 +854,7 @@ def _build_codex_cli_runner(
     additional_read_dirs: tuple[Path, ...] = (),
     codex_executable: Path | str | None = None,
     require_codex_session: bool = False,
+    external: bool = False,
     identity=None,
     on_launch: Callable[[], None] | None = None,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
@@ -955,7 +958,7 @@ def _build_codex_cli_runner(
             provider=reviewer_config.llm_config.provider,
             response_id=session_id,
             model=(
-                _reviewer_report(stdout_text, identity, session_id, "codex")
+                _reviewer_report(stdout_text, identity, session_id, "codex", external=external)
                 if require_codex_session
                 else "UNVERIFIED"
             ),
@@ -972,7 +975,7 @@ def _build_agy_cli_runner(
     *,
     subprocess_exec: SubprocessExecCallable,
     agy_executable: Path | str | None = None,
-    native=False,
+    external: bool = False,
     identity=None,
     on_launch: Callable[[], None] | None = None,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
@@ -1069,7 +1072,7 @@ def _build_agy_cli_runner(
             request_id=request.request_id,
             provider=reviewer_config.llm_config.provider,
             response_id=conv_id,
-            model=_reviewer_report(stdout_text, identity, conv_id, "agy", native=native),
+            model=_reviewer_report(stdout_text, identity, conv_id, "agy", external=external),
             status="completed" if payload_text else "failed",
             payload=payload_text or None,
         )
@@ -1085,6 +1088,7 @@ def build_cli_subscription_reviewer_transport_factory(
     codex_executable: Path | str | None = None,
     agy_executable: Path | str | None = None,
     require_codex_session: bool = False,
+    external: bool = False,
     identity=None,
 ) -> TransportFactoryCallable:
     """Build a provider-neutral factory producing sanitized Codex/AGY CLI transports."""
@@ -1110,6 +1114,7 @@ def build_cli_subscription_reviewer_transport_factory(
                     additional_read_dirs=additional_read_dirs,
                     codex_executable=codex_executable,
                     require_codex_session=require_codex_session,
+                    external=external,
                     identity=identity,
                     on_launch=_notify_launch,
                 ),
@@ -1130,7 +1135,7 @@ def build_cli_subscription_reviewer_transport_factory(
                     subprocess_exec=exec_fn,
                     agy_executable=agy_executable,
                     identity=identity,
-                    native=require_codex_session,
+                    external=external,
                     on_launch=_notify_agy_launch,
                 ),
             )
@@ -1170,6 +1175,7 @@ def qualified_reviewer_transport_factory(
         codex_executable=pin[0],
         agy_executable=pin[0],
         require_codex_session=True,
+        external=True,
         identity=policy.reviewer if policy else None,
     )
 
