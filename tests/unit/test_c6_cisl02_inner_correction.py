@@ -1043,3 +1043,231 @@ def test_cisl_execute_worker_task_enforces_build_config_guard(tmp_path: Path) ->
     assert outcome.receipt.forensic_violation_evidence_path is not None
     assert Path(outcome.receipt.forensic_violation_evidence_path).is_file()
     assert pyproject_file.read_text(encoding="utf-8") == original_pyproject
+
+
+def _m05_fixture(tmp_path, *, cisl=True):
+    trust, path, _ = _create_trust_env(tmp_path)
+    policy = load_policy_trust_context(trust)
+    ledger = DurableRepairBudgetLedger(path)
+    ledger.initialize(loaded_policy=policy, registered_roots=["task-cisl02"], trust_context=trust)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    task = TaskRequest(
+        schema_version="1.0",
+        task_id="task-cisl02",
+        project_id="aipc",
+        phase_id="cisl02",
+        attempt=1,
+        task_type="implementation",
+        prompt="Modify only src/mod.py",
+        workspace=str(repo),
+        allowed_tools=["filesystem"],
+        forbidden_actions=["network"],
+        timeout_seconds=60,
+    )
+    cfg = SubscriptionWorkerConfig(
+        candidate_worktree=str(repo),
+        evidence_output_dir=str(tmp_path / "evidence"),
+        in_scope_paths=("src/",),
+        enable_cisl_inner_loop=cisl,
+        max_inner_correction_passes=2 if cisl else 0,
+        validation_commands=("pytest",),
+        budget_ledger_path=str(path),
+        policy_trust_context=trust.model_dump(mode="json"),
+    )
+
+    def build(invoker):
+        return AntigravitySubscriptionWorkerAutomation(
+            cfg,
+            qualification_report=_qualified_report(),
+            worker_invoker=invoker,
+            cisl_verifier=lambda *_a, **_kw: _fail_receipt(log_text="bad value"),
+        )
+
+    return task, build, ledger, dict(loaded_policy=policy, trust_context=trust)
+
+
+def _assert_unobserved(outcome):
+    receipt = outcome.receipt
+    meta = outcome.agent_result.metadata
+    assert receipt.model_requested == meta["model_requested"] == "gemini-3.8-flash-medium"
+    assert receipt.model_used == meta["model_used"] == "UNVERIFIED"
+    assert receipt.backend_model_verified is False
+    assert json.loads(Path(receipt.receipt_json_path).read_bytes())["model_used"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("mode", ["cancel", "denied", "reserved", "cancel_running"])
+def test_m05_unobserved_model(tmp_path, monkeypatch, mode):
+    task, build, ledger, ctx = _m05_fixture(tmp_path)
+
+    async def no_call(*args):
+        if mode == "cancel_running":
+            raise asyncio.CancelledError
+        pytest.fail("unexpected Worker")
+
+    auto = build(no_call)
+    if mode == "cancel":
+        asyncio.run(auto.cancel(task.task_id))
+    elif mode == "denied":
+
+        def deny(*args, **kwargs):
+            raise RepairBudgetError("cap reached")
+
+        monkeypatch.setattr(DurableRepairBudgetLedger, "reserve_worker_invocation", deny)
+    elif mode == "reserved":
+        ledger.reserve_worker_invocation(
+            **ctx,
+            task_id=task.task_id,
+            event_id="cisl-inv-task-cisl02-att-01-pass-00",
+            candidate_sha=subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=task.workspace, text=True
+            ).strip(),
+            target_paths=("src/",),
+            outer_attempt=1,
+            inner_pass_index=0,
+        )
+    outcome = asyncio.run(auto.execute_worker_task(task))
+    assert outcome.agent_result.status in (AgentStatus.CANCELLED, AgentStatus.FAILED)
+    _assert_unobserved(outcome)
+
+
+@pytest.mark.parametrize(
+    "cut,inner,cisl",
+    [
+        ("none", 0, True),
+        ("none", 1, True),
+        ("before", 0, True),
+        ("after", 0, True),
+        ("none", 0, False),
+    ],
+)
+def test_m05_identity_failure_survives_restart(tmp_path, monkeypatch, cut, inner, cisl):
+    from aipc.controller import repair_budget
+    from aipc.controller.errors import ControllerError
+
+    task, build, ledger, ctx = _m05_fixture(tmp_path, cisl=cisl)
+    calls = []
+    raw = tmp_path / "provider-output.json"
+
+    async def invoke(request, cfg, env, model):
+        calls.append(model)
+        if len(calls) <= inner:
+            (Path(task.workspace) / "src/mod.py").write_bytes(b"x = 1  # bad\n")
+            return WorkerInvocationResponse(session_id="first", model_used=model)
+        raw.write_bytes(b'{"model":"other"}')
+        return WorkerInvocationResponse(
+            session_id="mismatch", model_used="other", raw_output_ref=str(raw)
+        )
+
+    writer = repair_budget.write_json_atomic
+
+    def fault(path, data):
+        if any(r["status"] == "INTERRUPTED" for r in data["reservations"].values()):
+            if cut == "after":
+                writer(path, data)
+            raise OSError("simulated failure at atomic boundary")
+        writer(path, data)
+
+    with monkeypatch.context() as injection:
+        if cut != "none":
+            injection.setattr(repair_budget, "write_json_atomic", fault)
+        with pytest.raises(
+            OSError if cut != "none" else ControllerError,
+            match="atomic boundary" if cut != "none" else "Worker model",
+        ):
+            asyncio.run(build(invoke).execute_worker_task(task))
+
+    async def replacement(*args):
+        pytest.fail("identity mismatch must never fall through to another provider or pass")
+
+    state = ledger.load(**ctx)
+    event = f"cisl-inv-task-cisl02-att-01-pass-{inner:02d}"
+    record = state.reservations[state.event_to_reservation[event]]
+    assert record.dispatch_claim_id and record.task_id == task.task_id
+    assert record.attempt == task.attempt and record.inner_pass_index == inner
+    assert state.registered_roots[task.task_id].worker_invocations_consumed == inner + 1
+    assert record.status == ("RESERVED" if cut == "before" else "INTERRUPTED")
+    snapshot = ledger.path.read_bytes()
+    if cisl:
+        outcome = asyncio.run(build(replacement).execute_worker_task(task))
+        assert outcome.agent_result.status == AgentStatus.FAILED
+        if not inner:
+            _assert_unobserved(outcome)
+    else:
+        with pytest.raises(RepairBudgetError, match="identity"):
+            asyncio.run(build(replacement).execute_worker_task(task))
+    assert len(calls) == inner + 1 and raw.read_bytes() == b'{"model":"other"}'
+    if cut != "before":
+        assert record.interruption_kind == "MODEL_IDENTITY_FAILURE"
+    with pytest.raises(RepairBudgetError, match="identity"):
+        ledger.reserve_worker_invocation(
+            **ctx,
+            task_id=task.task_id,
+            outer_attempt=2,
+            inner_pass_index=0,
+            event_id="another-provider",
+            candidate_sha=record.candidate_sha,
+        )
+    with pytest.raises(RepairBudgetError, match="identity"):
+        ledger.reserve_attempt_budget(
+            **ctx,
+            task_id=task.task_id,
+            operation_id="outer",
+            attempt_id="att-02",
+            attempt=2,
+            candidate_sha=record.candidate_sha,
+        )
+    assert ledger.path.read_bytes() == snapshot
+    if cut == "none":
+        damaged = json.loads(snapshot)
+        damaged["reservations"][record.reservation_id].pop("interruption_kind")
+        ledger.path.write_text(json.dumps(damaged), encoding="utf-8")
+        with pytest.raises(RepairBudgetError):
+            ledger.load(**ctx)
+
+
+@pytest.mark.parametrize("reported", ["UNVERIFIED", "different"])
+def test_m05_identity_claim_and_legacy_uncertainty(tmp_path, reported):
+    from aipc.controller import repair_budget
+    from aipc.controller.errors import ControllerError
+
+    task, build, ledger, ctx = _m05_fixture(tmp_path)
+    calls = []
+
+    async def invoke(request, cfg, env, model):
+        calls.append(model)
+        return WorkerInvocationResponse(session_id="unconfirmed", model_used=reported)
+
+    with pytest.raises(ControllerError, match="Worker model"):
+        asyncio.run(build(invoke).execute_worker_task(task))
+    (record,) = ledger.load(**ctx).reservations.values()
+    original = ledger.path.read_bytes()
+    for claim, attempt in [
+        ("other", "att-01-pass-00"),
+        (None, "att-01-pass-00"),
+        (record.dispatch_claim_id, "att-01-pass-01"),
+        (record.dispatch_claim_id, "att-02-pass-00"),
+    ]:
+        with pytest.raises(RepairBudgetError):
+            ledger.mark_worker_invocation_interrupted(
+                **ctx,
+                identity_failure=True,
+                reservation_id=record.reservation_id,
+                dispatch_claim_id=claim,
+                attempt_id=attempt,
+                worker_id="other",
+                provider="other",
+            )
+        assert ledger.path.read_bytes() == original
+    # A pre-M05 interrupted invocation lacks evidence of an operational interruption.
+    legacy = json.loads(original)
+    legacy["reservations"][record.reservation_id].pop("interruption_kind")
+    legacy["state_digest"] = repair_budget._compute_ledger_state_digest(legacy)
+    ledger.path.write_bytes(json.dumps(legacy).encode())
+    before = ledger.path.read_bytes()
+    assert ledger.load(**ctx).state_digest == legacy["state_digest"]
+    outcome = asyncio.run(build(invoke).execute_worker_task(task))
+    assert outcome.receipt.inner_halt_reason == "WORKER_IDENTITY_BLOCKED"
+    _assert_unobserved(outcome)
+    assert len(calls) == 1
+    assert ledger.path.read_bytes() == before

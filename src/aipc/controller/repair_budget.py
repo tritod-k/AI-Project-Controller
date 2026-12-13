@@ -21,6 +21,7 @@ from pydantic import (
     StrictBool,
     ValidationError,
     WithJsonSchema,
+    model_serializer,
     model_validator,
 )
 
@@ -276,6 +277,16 @@ class BudgetReservationRecord(CanonicalRecord):
     inner_pass_index: NonNegativeInt = 0
     dispatch_claim_id: str | None = None
     status: Literal["RESERVED", "CONSUMED", "RELEASED", "INTERRUPTED"] = "RESERVED"
+    interruption_kind: Literal["MODEL_IDENTITY_FAILURE", "OPERATIONAL"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # Preserve legacy ledger digests when the disposition is absent.
+        data = handler(self)
+        if self.interruption_kind is None:
+            data.pop("interruption_kind", None)
+        return data
+
     operation_id: NonBlank | None = None
     attempt_id: Identifier | None = None
     funding_source: Literal["BASE", "GRANT"] | None = None
@@ -295,6 +306,8 @@ class BudgetReservationRecord(CanonicalRecord):
 
     @model_validator(mode="after")
     def validate_reservation(self) -> Self:
+        if self.interruption_kind and self.status != "INTERRUPTED":
+            raise ValueError("Invalid interruption state")
         if self.status == "CONSUMED" and self.consumed_attempt_id is None:
             raise ValueError("CONSUMED reservation requires consumed_attempt_id")
         if self.status == "RELEASED" and self.released_at is None:
@@ -841,6 +854,24 @@ def _load_usage_import_data(
         raise RepairBudgetError("External usage records must be a list of non-empty strings")
 
     return root_consumed, int(total_consumed), tuple(raw_records)
+
+
+class WorkerIdentityBlocked(RepairBudgetError):
+    """Unresolved Worker evidence prohibits further dispatch."""
+
+
+def _guard_worker_identity(state, root_task, event_id):
+    for r in state.reservations.values():
+        if r.root_task != root_task:
+            continue
+        if r.interruption_kind == "MODEL_IDENTITY_FAILURE" or (
+            r.event_id.startswith("cisl-inv-")
+            and (
+                (r.status == "INTERRUPTED" and r.interruption_kind is None)
+                or (r.status == "RESERVED" and event_id not in state.event_to_reservation)
+            )
+        ):
+            raise WorkerIdentityBlocked("WAITING_HUMAN: Worker model identity unresolved")
 
 
 class DurableRepairBudgetLedger:
@@ -1515,6 +1546,7 @@ class DurableRepairBudgetLedger:
                 task_id=task_id,
                 explicit_root_task=explicit_root_task,
             )
+            _guard_worker_identity(state, root_task, event_id)
             counter = state.registered_roots[root_task]
             effective_approval_id = (
                 loaded_policy.approval_id if loaded_policy is not None else state.approval_id
@@ -2022,6 +2054,7 @@ class DurableRepairBudgetLedger:
                     raise RepairBudgetError(
                         "External Worker invocation lacks its reserved dispatch"
                     )
+            _guard_worker_identity(state, root_task, event_id)
             counter = state.registered_roots[root_task]
 
             existing_res_id = state.event_to_reservation.get(event_id)
@@ -2230,6 +2263,7 @@ class DurableRepairBudgetLedger:
     def mark_worker_invocation_interrupted(
         self,
         *,
+        identity_failure: bool = False,
         reservation_id: str,
         dispatch_claim_id: str | None = None,
         attempt_id: str,
@@ -2276,7 +2310,17 @@ class DurableRepairBudgetLedger:
                 raise RepairBudgetError(
                     "dispatch_claim_id mismatch for worker invocation interruption"
                 )
+            kind = "MODEL_IDENTITY_FAILURE" if identity_failure else "OPERATIONAL"
+            if identity_failure and (
+                not clean_claim_id
+                or res.dispatch_claim_id != clean_claim_id
+                or clean_att_id != f"att-{res.attempt:02d}-pass-{res.inner_pass_index:02d}"
+                or res.event_id != f"cisl-inv-{res.task_id}-{clean_att_id}"
+            ):
+                raise RepairBudgetError("Worker identity failure binding mismatch")
             if res.status == "INTERRUPTED":
+                if res.interruption_kind != kind:
+                    raise RepairBudgetError("Worker interruption disposition conflict")
                 return res
             if res.status == "CONSUMED":
                 raise RepairBudgetError(
@@ -2287,6 +2331,7 @@ class DurableRepairBudgetLedger:
             interrupted = res.model_copy(
                 update={
                     "status": "INTERRUPTED",
+                    "interruption_kind": kind,
                     "consumed_attempt_id": clean_att_id,
                     "consumed_worker_id": clean_worker_id,
                     "consumed_provider": clean_provider,
@@ -2431,6 +2476,7 @@ class DurableRepairBudgetLedger:
                 task_id=task_id,
                 explicit_root_task=explicit_root_task,
             )
+            _guard_worker_identity(state, root_task, event_id)
             counter = state.registered_roots[root_task]
             effective_approval_id = (
                 loaded_policy.approval_id if loaded_policy is not None else state.approval_id
@@ -3248,6 +3294,7 @@ class DurableRepairBudgetLedger:
             or operation.attempt_id != rec.attempt_id
             or operation.operation_id != interruption["operation_id"]
             or calls[0].status != "INTERRUPTED"
+            or calls[0].interruption_kind == "MODEL_IDENTITY_FAILURE"
             or not calls[0].dispatch_claim_id
             or any(
                 r.task_id != plan.task_id

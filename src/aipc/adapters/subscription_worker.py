@@ -72,6 +72,7 @@ from aipc.controller.milestone_authorization import (
 from aipc.controller.repair_budget import (
     DurableRepairBudgetLedger,
     RepairBudgetError,
+    WorkerIdentityBlocked,
     load_policy_trust_context,
 )
 from aipc.domain.enums import AgentStatus, ChangeType
@@ -292,7 +293,8 @@ class WorkerAutomationReceipt(CanonicalRecord):
     prompt_sha256: NonBlank
     prompt_excerpt: NonBlank
     model_requested: NonBlank
-    model_used: NonBlank
+    model_used: NonBlank  # Provider report only, or UNVERIFIED.
+    backend_model_verified: Literal[False] = False
     session_id: NonBlank
     candidate_worktree: NonBlank
     base_commit_sha: NonBlank
@@ -1070,15 +1072,20 @@ def _reported_worker_model(frames):
     return "UNVERIFIED"
 
 
+class _WorkerModelFailure(ControllerError):
+    """A response with unresolved model identity cannot be retried."""
+
+
 def _check_worker_model(response, authorized, *, raw=None):
     if response is None:
         return
-    if response.model_used == "UNVERIFIED" or response.model_used != authorized:
-        raise ControllerError("WAITING_HUMAN: Worker model missing or unauthorized")
+    reported = getattr(response, "model_used", None)
+    if not reported or reported == "UNVERIFIED" or reported != authorized:
+        raise _WorkerModelFailure("WAITING_HUMAN: Worker model missing or unauthorized")
     if raw is not None:
         frames = [json.loads(line) for line in raw.splitlines() if line.lstrip().startswith(b"{")]
         if _reported_worker_model(frames) != authorized:
-            raise ControllerError("WAITING_HUMAN: Worker model inconsistent with raw output")
+            raise _WorkerModelFailure("WAITING_HUMAN: Worker model inconsistent with raw output")
 
 
 async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, codex=False):
@@ -2002,6 +2009,7 @@ class AntigravitySubscriptionWorkerAutomation:
             or record.candidate_sha != receipt.base_commit_sha
             or record.target_paths != (self._config.in_scope_paths or None)
             or record.status not in ("CONSUMED", "INTERRUPTED")
+            or (record.status == "INTERRUPTED" and record.interruption_kind != "OPERATIONAL")
             for res_id in receipt.inner_reservation_ids
         ):
             raise MilestoneAuthorizationError("CISL terminal reservation mismatch")
@@ -2282,7 +2290,7 @@ class AntigravitySubscriptionWorkerAutomation:
                 completed_at=datetime.now(UTC),
                 prompt_sha256=prompt_sha256,
                 prompt_excerpt=prompt_excerpt,
-                model_used=resolved_model,
+                model_used="UNVERIFIED",
                 session_id=f"cancelled-{task.task_id}",
                 base_sha=base_sha,
                 candidate_sha=base_sha,
@@ -2357,7 +2365,7 @@ class AntigravitySubscriptionWorkerAutomation:
                         completed_at=datetime.now(UTC),
                         prompt_sha256=prompt_sha256,
                         prompt_excerpt=prompt_excerpt,
-                        model_used=resolved_model,
+                        model_used="UNVERIFIED",
                         session_id=f"halted-{task.task_id}",
                         base_sha=base_sha,
                         candidate_sha=base_sha,
@@ -2387,11 +2395,13 @@ class AntigravitySubscriptionWorkerAutomation:
                     base_sha=base_sha,
                 )
                 _check_worker_model(inv_res, resolved_model)
-            except Exception:
+            except Exception as exc:
                 if ledger_pair is not None and pass0_res_id is not None:
                     ledger, loaded_policy, trust_ctx = ledger_pair
                     ledger.mark_worker_invocation_interrupted(
                         reservation_id=pass0_res_id,
+                        dispatch_claim_id=decision.reservation.dispatch_claim_id,
+                        identity_failure=isinstance(exc, _WorkerModelFailure),
                         attempt_id=f"att-{task.attempt:02d}-pass-00",
                         worker_id=self._config.agent_name,
                         provider=provider_label,
@@ -2417,7 +2427,7 @@ class AntigravitySubscriptionWorkerAutomation:
                     completed_at=datetime.now(UTC),
                     prompt_sha256=prompt_sha256,
                     prompt_excerpt=prompt_excerpt,
-                    model_used=resolved_model,
+                    model_used="UNVERIFIED",
                     session_id=f"cancelled-{task.task_id}",
                     base_sha=base_sha,
                     candidate_sha=base_sha,
@@ -2530,7 +2540,7 @@ class AntigravitySubscriptionWorkerAutomation:
                     completed_at=datetime.now(UTC),
                     prompt_sha256=prompt_sha256,
                     prompt_excerpt=prompt_excerpt,
-                    model_used=resolved_model,
+                    model_used="UNVERIFIED",
                     session_id=f"blocked-{task.task_id}",
                     base_sha=base_sha,
                     candidate_sha=base_sha,
@@ -2569,7 +2579,12 @@ class AntigravitySubscriptionWorkerAutomation:
                         target_paths=self._config.in_scope_paths or None,
                     )
                 except RepairBudgetError as exc:
-                    err_msg = f"HALT_ON_RETRY_EXHAUSTION: {exc}"
+                    reason = (
+                        "WORKER_IDENTITY_BLOCKED"
+                        if isinstance(exc, WorkerIdentityBlocked)
+                        else "HALT_ON_RETRY_EXHAUSTION"
+                    )
+                    err_msg = f"{reason}: {exc}"
                     return self._build_outcome(
                         task=task,
                         provider_label=provider_label,
@@ -2579,7 +2594,7 @@ class AntigravitySubscriptionWorkerAutomation:
                         completed_at=datetime.now(UTC),
                         prompt_sha256=prompt_sha256,
                         prompt_excerpt=prompt_excerpt,
-                        model_used=inv_res.model_used if inv_res else resolved_model,
+                        model_used="UNVERIFIED",
                         session_id=inv_res.session_id if inv_res else f"halted-{task.task_id}",
                         base_sha=base_sha,
                         candidate_sha=base_sha,
@@ -2590,11 +2605,11 @@ class AntigravitySubscriptionWorkerAutomation:
                         noop_detected=False,
                         forbidden_paths=[],
                         errors=[err_msg],
-                        error_code="HALT_ON_RETRY_EXHAUSTION",
+                        error_code=reason,
                         inner_passes_attempted=inner_passes_attempted,
                         worker_invocations_count=worker_invocations_count,
                         inner_verifier_receipts=tuple(inner_verifier_receipts),
-                        inner_halt_reason="HALT_ON_RETRY_EXHAUSTION",
+                        inner_halt_reason=reason,
                         inner_reservation_ids=tuple(inner_reservation_ids),
                     )
 
@@ -2636,7 +2651,7 @@ class AntigravitySubscriptionWorkerAutomation:
                             completed_at=datetime.now(UTC),
                             prompt_sha256=prompt_sha256,
                             prompt_excerpt=prompt_excerpt,
-                            model_used=inv_res.model_used if inv_res else resolved_model,
+                            model_used="UNVERIFIED",
                             session_id=inv_res.session_id if inv_res else f"halted-{task.task_id}",
                             base_sha=base_sha,
                             candidate_sha=base_sha,
@@ -2677,7 +2692,7 @@ class AntigravitySubscriptionWorkerAutomation:
                             completed_at=datetime.now(UTC),
                             prompt_sha256=prompt_sha256,
                             prompt_excerpt=prompt_excerpt,
-                            model_used=inv_res.model_used if inv_res else resolved_model,
+                            model_used="UNVERIFIED",
                             session_id=(
                                 inv_res.session_id if inv_res else f"halted-{task.task_id}"
                             ),
@@ -2708,7 +2723,7 @@ class AntigravitySubscriptionWorkerAutomation:
                         completed_at=datetime.now(UTC),
                         prompt_sha256=prompt_sha256,
                         prompt_excerpt=prompt_excerpt,
-                        model_used=inv_res.model_used if inv_res else resolved_model,
+                        model_used="UNVERIFIED",
                         session_id=inv_res.session_id if inv_res else f"halted-{task.task_id}",
                         base_sha=base_sha,
                         candidate_sha=base_sha,
@@ -2752,7 +2767,7 @@ class AntigravitySubscriptionWorkerAutomation:
                                 completed_at=datetime.now(UTC),
                                 prompt_sha256=prompt_sha256,
                                 prompt_excerpt=prompt_excerpt,
-                                model_used=inv_res.model_used if inv_res else resolved_model,
+                                model_used="UNVERIFIED",
                                 session_id=(
                                     inv_res.session_id if inv_res else f"halted-{task.task_id}"
                                 ),
@@ -2788,8 +2803,9 @@ class AntigravitySubscriptionWorkerAutomation:
                                 base_sha=base_sha,
                             )
                             _check_worker_model(inv_res, resolved_model)
-                        except Exception:
+                        except Exception as exc:
                             ledger.mark_worker_invocation_interrupted(
+                                identity_failure=isinstance(exc, _WorkerModelFailure),
                                 reservation_id=decision.reservation.reservation_id,
                                 dispatch_claim_id=decision.reservation.dispatch_claim_id,
                                 attempt_id=f"att-{task.attempt:02d}-pass-{pass_idx:02d}",
@@ -2817,7 +2833,7 @@ class AntigravitySubscriptionWorkerAutomation:
                                 completed_at=datetime.now(UTC),
                                 prompt_sha256=prompt_sha256,
                                 prompt_excerpt=prompt_excerpt,
-                                model_used=resolved_model,
+                                model_used="UNVERIFIED",
                                 session_id=f"cancelled-{task.task_id}",
                                 base_sha=base_sha,
                                 candidate_sha=base_sha,
