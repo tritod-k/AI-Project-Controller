@@ -102,6 +102,7 @@ from aipc.review.errors import PhaseGateError, ReviewContextError
 from aipc.review.governance_policy import PolicyTrustContext
 from aipc.review.llm.subscription_transports import snapshot_candidate_workspace
 from aipc.review.reviewer import bind_review
+from aipc.storage.json_store import _invalid_constant, _unique_object
 
 _NL = chr(10)
 _BS = chr(92)
@@ -1072,6 +1073,10 @@ def _reported_worker_model(frames):
     return "UNVERIFIED"
 
 
+class _UnresolvedWorkerResponse(ControllerError):
+    """Keep the charge RESERVED until the response can be proven."""
+
+
 class _WorkerModelFailure(ControllerError):
     """A response with unresolved model identity cannot be retried."""
 
@@ -1102,6 +1107,8 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
         exec_kwargs["creationflags"] = _CREATE_SUSPENDED
     try:
         proc = await asyncio.create_subprocess_exec(*argv, **exec_kwargs)
+        owner = asyncio.current_task()
+        owner.aipc_response_error = _UnresolvedWorkerResponse("WAITING_HUMAN: Worker response")
     except Exception:
         job_obj.close()
         raise
@@ -1145,7 +1152,7 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
             timeout=float(max(1, int(task.timeout_seconds))),
         )
     except (asyncio.CancelledError, TimeoutError):
-        interrupted = True
+        in_flight = proc.returncode is None and not io.done()
         try:
             if os.name == "nt":
                 _terminate_worker_process_tree(proc, env, job_obj=job_obj)
@@ -1164,7 +1171,9 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
                 stdout_b, stderr_b = await asyncio.wait_for(io, timeout=2.0)
                 for suffix, raw in (("stdout", stdout_b), ("stderr", stderr_b)):
                     with (ev_dir / f"interrupted-{suffix}.bin").open("xb") as stream:
-                        stream.write(raw)
+                        if stream.write(raw) != len(raw):
+                            raise OSError("Incomplete interrupted output")
+                interrupted = in_flight and b"{" not in stdout_b and b"[" not in stdout_b
             except TimeoutError:
                 interrupted = False
             finally:
@@ -1179,11 +1188,23 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
         finally:
             job_obj.close()
         if interrupted and proc.returncode is not None:
-            owner = asyncio.current_task()
-            if owner is not None:
-                owner.aipc_reaped_pid = proc.pid
+            owner.aipc_reaped_pid = proc.pid
+            owner.aipc_response_error = None
+    try:
+        strict = dict(object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        events = [json.loads(x, **strict) for x in stdout_b.decode().splitlines() if x.strip()]
+        observed_model = _reported_worker_model(events)
+        if observed_model == "UNVERIFIED" or observed_model != resolved_model:
+            owner.aipc_response_error = _WorkerModelFailure("WAITING_HUMAN: Worker model")
+    finally:
+        prefix, suffix = ("codex-", ".jsonl") if codex else ("agy-", ".json")
+        with tempfile.NamedTemporaryFile(
+            dir=ev_dir, prefix=prefix, suffix=suffix, delete=False
+        ) as stream:
+            if stream.write(stdout_b) != len(stdout_b):
+                raise OSError("Incomplete Worker output")
+            raw_file = Path(stream.name)
     if codex:
-        events = [json.loads(line) for line in stdout_b.splitlines() if line.strip()]
         threads = [e["thread_id"] for e in events if e.get("type") == "thread.started"]
         if (
             proc.returncode != 0
@@ -1193,35 +1214,32 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
             or any(e.get("type") in ("error", "turn.failed") for e in events)
         ):
             raise RuntimeError("Codex subscription Worker did not complete")
-        # Each response is referenced independently by its CISL pass checkpoint.
-        with tempfile.NamedTemporaryFile(
-            dir=ev_dir, prefix="codex-", suffix=".jsonl", delete=False
-        ) as stream:
-            stream.write(stdout_b)
-            raw_file = Path(stream.name)
+
         return WorkerInvocationResponse(
             session_id=threads[0],
-            model_used=_reported_worker_model(events),
+            model_used=observed_model,
             raw_output_ref=str(raw_file),
         )
-    stdout_text = stdout_b.decode("utf-8", errors="replace")
-    stderr_text = stderr_b.decode("utf-8", errors="replace")
-    lines = [ln for ln in stdout_text.splitlines() if ln.strip().startswith("{")]
-    if proc.returncode != 0 or not lines:
-        raise RuntimeError(stderr_text or stdout_text or f"agy worker exited {proc.returncode}")
-    with tempfile.NamedTemporaryFile(
-        dir=ev_dir, prefix="agy-", suffix=".json", delete=False
-    ) as stream:
-        stream.write(stdout_b)
-        raw_file = Path(stream.name)
-    payload = json.loads(lines[-1])
+    payload = events[-1]
+    if len(events) == 1 and set(payload) == {"status", "error"}:
+        if payload["status"] != "ERROR":
+            raise RuntimeError("Invalid error envelope")
+        condition = {
+            "RESOURCE_EXHAUSTED": ProviderCondition.QUOTA_EXHAUSTED,
+            "RATE_LIMITED": ProviderCondition.RATE_LIMITED,
+        }.get(payload["error"])
+        if condition:
+            interruption = ProviderInterruption(condition, pre_start_clean=False)
+            owner.aipc_response_error = None
+            raise interruption
+    if proc.returncode != 0:
+        raise RuntimeError("Worker process failed")
     if payload.get("status") != "SUCCESS":
         raise RuntimeError(str(payload.get("error") or payload.get("response") or "agy failed"))
-    conv_id = str(payload.get("conversation_id") or "").strip()
+    conv_id = (payload.get("conversation_id") or "").strip()
     if not conv_id:
         raise RuntimeError("agy worker output missing conversation_id")
-    observed_model = _reported_worker_model(json.loads(line) for line in lines)
-    usage = payload.get("usage") or {}
+    usage = payload.get("usage", {})
     return WorkerInvocationResponse(
         session_id=conv_id,
         model_used=observed_model,
@@ -1921,7 +1939,11 @@ class AntigravitySubscriptionWorkerAutomation:
             return await asyncio.wait_for(fut, timeout=task.timeout_seconds)
         except asyncio.CancelledError:
             return None
+        except _WorkerModelFailure:
+            raise
         except Exception as exc:
+            if failure := getattr(fut, "aipc_response_error", None):
+                raise failure from None
             post_changes, _ = self._collect_git_changes_and_diff(
                 worktree,
                 sanitized_env,
@@ -2395,6 +2417,8 @@ class AntigravitySubscriptionWorkerAutomation:
                     base_sha=base_sha,
                 )
                 _check_worker_model(inv_res, resolved_model)
+            except _UnresolvedWorkerResponse:
+                raise
             except Exception as exc:
                 if ledger_pair is not None and pass0_res_id is not None:
                     ledger, loaded_policy, trust_ctx = ledger_pair
@@ -2803,6 +2827,8 @@ class AntigravitySubscriptionWorkerAutomation:
                                 base_sha=base_sha,
                             )
                             _check_worker_model(inv_res, resolved_model)
+                        except _UnresolvedWorkerResponse:
+                            raise
                         except Exception as exc:
                             ledger.mark_worker_invocation_interrupted(
                                 identity_failure=isinstance(exc, _WorkerModelFailure),

@@ -1271,3 +1271,121 @@ def test_m05_identity_claim_and_legacy_uncertainty(tmp_path, reported):
     _assert_unobserved(outcome)
     assert len(calls) == 1
     assert ledger.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("codex", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "wrong-write",
+        "missing-write",
+        "wrong-usage",
+        "missing-usage",
+        "bad-json",
+        "bad-utf8",
+        "duplicate",
+        "nonfinite",
+        "session",
+        "valid-write",
+        "valid-usage",
+        "nonzero",
+        "cut",
+        "valid",
+        "quota",
+    ],
+)
+def test_m05r_native_boundary(tmp_path, monkeypatch, codex, fault):
+    import os
+    import sys
+
+    from aipc.adapters import subscription_worker as worker
+    from aipc.controller.errors import ControllerError, ProviderInterruption
+    from aipc.domain.errors import AgentError
+
+    task, build, ledger, ctx = _m05_fixture(tmp_path)
+    model = "gemini-3.8-flash-medium"
+    session = "" if fault == "session" else "fresh"
+    frames = (
+        [dict(type="thread.started", thread_id=session), dict(type="turn.completed")]
+        if codex
+        else [dict(status="SUCCESS", conversation_id=session)]
+    )
+    if "missing" not in fault:
+        frames[0]["model"] = "other" if "wrong" in fault or fault == "cut" else model
+    if "usage" in fault:
+        frames[-1]["usage"] = {"input_tokens": "quota"}
+    if fault == "quota":
+        frames = [dict(status="ERROR", error="RESOURCE_EXHAUSTED")]
+    raw = ("\n".join(map(json.dumps, frames)) + "\n").encode()
+    raw = {"bad-json": b'{"quota":', "bad-utf8": b'{"model":"\xff"}'}.get(fault, raw)
+    if fault == "duplicate":
+        raw = raw.replace(b'"model":', b'"model":"other","model":')
+    if fault == "nonfinite":
+        raw = raw.replace(b'"model":', b'"extra":NaN,"model":')
+    argv = [sys.executable, "-B", "-c", f"import sys; sys.stdout.buffer.write({raw!r})"]
+    if fault == "nonzero":
+        argv[-1] += "; sys.exit(1)"
+    calls = []
+
+    async def invoke(request, cfg, env, authorized):
+        calls.append(authorized)
+        return await worker._owned_worker_cli(
+            request, cfg, env, authorized, argv, tmp_path, codex=codex
+        )
+
+    auto = build(invoke)
+    if fault == "valid" or (codex and fault == "valid-usage"):
+        response = asyncio.run(invoke(task, auto._config, dict(os.environ), model))
+        assert response.model_used == model and Path(response.raw_output_ref).read_bytes() == raw
+        return
+
+    def fail(*args, **kwargs):
+        raise OSError("quota at injected boundary")
+
+    if "write" in fault:
+        from unittest.mock import MagicMock
+
+        files = MagicMock()
+        files.NamedTemporaryFile.return_value.__enter__.return_value.write.side_effect = fail
+        monkeypatch.setattr(worker, "tempfile", files)
+    if fault == "cut":
+        monkeypatch.setattr(DurableRepairBudgetLedger, "mark_worker_invocation_interrupted", fail)
+    with pytest.raises((ControllerError, AgentError, OSError)) as error:
+        asyncio.run(auto.execute_worker_task(task))
+    (record,) = ledger.load(**ctx).reservations.values()
+    if fault == "quota" and not codex:
+        assert isinstance(error.value, ProviderInterruption)
+        assert record.interruption_kind == "OPERATIONAL"
+        return
+    if fault == "cut":
+        assert isinstance(error.value, OSError)
+    elif "wrong" in fault or "missing" in fault:
+        assert isinstance(error.value, worker._WorkerModelFailure)
+        assert record.interruption_kind == "MODEL_IDENTITY_FAILURE"
+    else:
+        assert isinstance(error.value, ControllerError)
+    assert record.dispatch_claim_id and record.status in ("INTERRUPTED", "RESERVED")
+    if fault in ("bad-json", "bad-utf8", "duplicate", "nonfinite", "session", "nonzero"):
+        assert isinstance(error.value, worker._UnresolvedWorkerResponse)
+        assert record.status == "RESERVED"
+    assert record.interruption_kind != "OPERATIONAL"
+    outputs = list(tmp_path.glob("codex-*.jsonl" if codex else "agy-*.json"))
+    assert [p.read_bytes() for p in outputs] == ([] if "write" in fault else [raw])
+    snapshot = ledger.path.read_bytes()
+
+    async def denied(*args):
+        pytest.fail("redispatched with remaining allowance")
+
+    result = asyncio.run(build(denied).execute_worker_task(task))
+    _assert_unobserved(result)
+    with pytest.raises(RepairBudgetError, match="identity"):
+        ledger.reserve_attempt_budget(
+            **ctx,
+            task_id=task.task_id,
+            operation_id="fallback",
+            attempt_id="att-02",
+            attempt=2,
+            candidate_sha=record.candidate_sha,
+        )
+    assert ledger.path.read_bytes() == snapshot and calls == [model]
+    assert ledger.load(**ctx).milestone_worker_invocations_consumed == 1
