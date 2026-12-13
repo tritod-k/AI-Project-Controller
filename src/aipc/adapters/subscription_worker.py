@@ -2225,6 +2225,14 @@ class AntigravitySubscriptionWorkerAutomation:
         if external and terminal is not None:
             raise MilestoneAuthorizationError("External Worker terminal replay is forbidden")
         admitted_sha = owner_turn = recovery_plan = None
+        administrative_plan = None
+
+        def check_window():
+            if administrative_plan is not None:
+                from aipc.recovery.administrative import verify_continuation
+
+                verify_continuation(administrative_plan, self._config.milestone_trust_context)
+
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
                 raise MilestoneAuthorizationError(
@@ -2381,6 +2389,8 @@ class AntigravitySubscriptionWorkerAutomation:
                         from aipc.recovery.administrative import verify_successor
 
                         verify_successor(plan)
+                        administrative_plan = plan
+                        check_window()
                         selector = plan.identity_policy.worker
                         expected = selector.deadline, selector.provider, selector.model
                     else:
@@ -2731,6 +2741,7 @@ class AntigravitySubscriptionWorkerAutomation:
             diff_text = ""
 
             for pass_idx in range(0, self._config.max_inner_correction_passes + 1):
+                check_window()
                 ev_id = f"cisl-inv-{task.task_id}-att-{task.attempt:02d}-pass-{pass_idx:02d}"
                 try:
                     decision = ledger.reserve_worker_invocation(
@@ -2959,6 +2970,7 @@ class AntigravitySubscriptionWorkerAutomation:
                             inner_passes_attempted += 1
                     else:
                         try:
+                            check_window()
                             inv_res = await self._invoke_worker_with_guards(
                                 task=current_task,
                                 worktree=worktree,
@@ -3049,6 +3061,8 @@ class AntigravitySubscriptionWorkerAutomation:
                         if pass_idx > 0:
                             inner_passes_attempted += 1
 
+                # Retain the response and its charge before checking further authority.
+                check_window()
                 # Both fresh and authenticated restored passes contribute to this checkout.
                 contributors.append(inv_res.session_id)
                 files_changed, diff_text = self._collect_git_changes_and_diff(
@@ -3259,8 +3273,10 @@ class AntigravitySubscriptionWorkerAutomation:
                 verifier = getattr(self._cisl_verifier, "func", self._cisl_verifier)
                 if owner_turn and verifier is run_cisl_container_snapshot_verifier:
                     cisl_kwargs["turn_id"] = owner_turn
+                check_window()
                 cisl_receipt = self._cisl_verifier(worktree, cisl_cmds, **cisl_kwargs)
                 inner_verifier_receipts.append(cisl_receipt.model_dump(mode="json"))
+                check_window()
 
                 if cisl_receipt.error_code == "CONFIG_GUARD_VIOLATION":
                     forensic_path = self._write_forensic_violation_evidence(
@@ -3474,7 +3490,9 @@ class AntigravitySubscriptionWorkerAutomation:
         validation_failed_cmds: list[str] = []
 
         for cmd in self._config.validation_commands:
+            check_window()
             c_receipt = self._command_runner(cmd, worktree, sanitized_env)
+            check_window()
             command_receipts.append(c_receipt)
             parsed = _parse_pytest_output(
                 f"{c_receipt.stdout}{_NL}{c_receipt.stderr}",
@@ -3531,6 +3549,7 @@ class AntigravitySubscriptionWorkerAutomation:
         candidate_sha = base_sha
         if self._config.auto_commit_candidate and files_changed:
             add_paths = [fc.path for fc in files_changed]
+            check_window()
             add_res = _run_git(worktree, ["add", "--", *add_paths], sanitized_env)
             if add_res.returncode != 0:
                 raise AgentError(f"Failed staging candidate files: {add_res.stderr}")
@@ -3538,7 +3557,9 @@ class AntigravitySubscriptionWorkerAutomation:
                 self._config.commit_message
                 or f"feat({task.phase_id}): automated worker implementation for {task.task_id}"
             )
+            check_window()
             commit_res = _run_git(worktree, ["commit", "-m", commit_msg], sanitized_env)
+            check_window()
             if commit_res.returncode != 0:
                 raise AgentError(f"Failed committing candidate changes: {commit_res.stderr}")
             candidate_sha = self._read_head_sha(worktree, sanitized_env)

@@ -575,6 +575,7 @@ def _run_approved_plan(
             for row in snapshot.tasks
         )
     suite_providers: dict[str, ProviderRuntimeQualificationReport] = {}
+    admitted_registry = None
     qual_report = qualification_report
     worker_provider = str(spec.get("worker_provider", "gemini-antigravity"))
     worker_model = str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
@@ -599,6 +600,27 @@ def _run_approved_plan(
             )
             if not spec.get("worker_model") or not spec.get("worker_provider"):
                 raise ControllerError("Explicit identity selectors required")
+        if administrative:
+            # Resolve both roles before the irreversible intent pins this execution spec.
+            reviewer = suite_providers[identity.reviewer.provider]
+            for role, report in (("worker", qual_report), ("reviewer", reviewer)):
+                if (
+                    spec.get(f"{role}_provider_family", report.provider_family)
+                    != report.provider_family
+                    or spec.get(f"{role}_auth_mode", report.auth_mode) != report.auth_mode
+                    or not evaluate_runtime_eligibility(
+                        report, role=role, requested_model=spec[f"{role}_model"]
+                    ).eligible
+                ):
+                    raise ControllerError("Administrative provider identity conflicts with runtime")
+            admitted_registry = _build_role_registry(
+                reviewer_provider=reviewer.provider_id,
+                reviewer_family=reviewer.provider_family,
+                reviewer_auth_mode=reviewer.auth_mode,
+                reviewer_model=identity.reviewer.model,
+                binding_id=str(spec.get("reviewer_binding_id", "reviewer-native-strict")),
+                qualification=reviewer,
+            )
         worker_invoker = bind_subscription_worker(worker_provider, worker_model, qual_report)
 
     if completion_pending:
@@ -805,7 +827,7 @@ def _run_approved_plan(
         or (rev_report.auth_mode if rev_report is not None else auth_mode)
     )
     reviewer_binding_id = str(spec.get("reviewer_binding_id", "reviewer-native-strict"))
-    reviewer_registry = _build_role_registry(
+    reviewer_registry = admitted_registry or _build_role_registry(
         reviewer_provider=reviewer_provider,
         reviewer_family=reviewer_family,
         reviewer_auth_mode=reviewer_auth_mode,
@@ -964,6 +986,7 @@ def _run_approved_plan(
         total_worker_invocations += receipt.worker_invocations_count
         candidate_sha = receipt.candidate_commit_sha
 
+        check_continuation()
         # 4. Finalize Ledger attempt budget
         ledger.finalize_attempt_budget(
             operation_id=reservation.operation_id,
@@ -1065,6 +1088,7 @@ def _run_approved_plan(
                 raw_receipt = (worker_evidence_dir / task_id / "worker_receipt.json").read_bytes()
                 if WorkerAutomationReceipt.model_validate_json(raw_receipt) != receipt:
                     raise ValueError("retained Worker receipt differs from native outcome")
+                check_continuation()
                 native_docker = verify_native_docker(
                     repo_path,
                     baseline=attempt_base_sha,
@@ -1095,6 +1119,7 @@ def _run_approved_plan(
                     verify_clean_git_checkout(repo_path, expected_sha=candidate_sha)
                 except ValueError:
                     invalid_docker_proof = True
+        check_continuation()
         if invalid_docker_proof or not real_log_text.strip():
             blocker = (
                 "MISSING_VERIFICATION_LOG" if not real_log_text.strip() else "INVALID_CISL_EVIDENCE"
@@ -1152,6 +1177,7 @@ def _run_approved_plan(
             }
         )
 
+        check_continuation()
         reviewer_evidence_dir = layout.receipt_dir / f"{task_id}-review-att-{attempt_num:02d}"
         if reviewer_evidence_dir.exists():
             if external_plan is not None:

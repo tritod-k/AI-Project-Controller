@@ -4131,3 +4131,93 @@ def test_b15_expiry_during_pass(tmp_path, monkeypatch, cut):
         run_approved_plan_lifecycle(path)
     assert calls == ["worker", "reviewer"]
     assert (state, queue, ledger) == _b14_read(slot)
+
+
+def test_b16_conflicting_runtime_before_continuation(tmp_path, monkeypatch):
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    spec = json.loads(path.read_bytes())
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    before = _b14_read(slot)
+    for field in (
+        "reviewer_provider_family",
+        "reviewer_auth_mode",
+        "worker_provider_family",
+        "worker_auth_mode",
+    ):
+        for wrong in ("other", "", None, False):
+            _pin_v142(path, spec | {field: wrong}, monkeypatch)
+            with pytest.raises(ControllerError, match="identity"):
+                run_approved_plan_lifecycle(path)
+            assert _b14_read(slot) == before and not calls
+            assert not previous.with_name("continue.json").exists()
+
+
+@pytest.mark.parametrize("cut", ["worker", "cisl", "add", "inner"])
+def test_b16_execution_expiry(tmp_path, monkeypatch, cut):
+    from aipc.adapters import subscription_worker as worker
+    from aipc.controller import plan_runner
+    from aipc.recovery import administrative as admin
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    repo = tmp_path / "successor"
+    base = _git(repo, "rev-parse", "HEAD")
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    adapter = worker.AntigravitySubscriptionWorkerAutomation
+    native = adapter._invoke_worker_with_guards
+    git = worker._run_git
+    verifications = []
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=11)
+
+    async def invoke(*args, **kwargs):
+        result = await native(*args, **kwargs)
+        if cut == "worker" or (cut == "inner" and len(calls) == 2):
+            monkeypatch.setattr(admin, "datetime", Later)
+        return result
+
+    def verify(*args, **kwargs):
+        verifications.append("verify")
+        receipt = _v142a_verify(*args, **kwargs)
+        if cut == "inner" and len(calls) == 1:
+            return receipt.model_copy(
+                update=dict(
+                    exit_codes=(1,),
+                    passed=False,
+                    log_text="FAILED test_fixture - AssertionError\n1 failed\n",
+                    tests_summary=DomainTestSummary(total=1, passed=0, failed=1, skipped=0),
+                )
+            )
+        if cut == "cisl":
+            monkeypatch.setattr(admin, "datetime", Later)
+        return receipt
+
+    def stage(root, args, *rest, **kwargs):
+        result = git(root, args, *rest, **kwargs)
+        if cut == "add" and args[0] == "add":
+            monkeypatch.setattr(admin, "datetime", Later)
+        return result
+
+    monkeypatch.setattr(adapter, "_invoke_worker_with_guards", invoke)
+    monkeypatch.setattr(worker, "_run_git", stage)
+    monkeypatch.setattr(plan_runner, "run_cisl_container_snapshot_verifier", verify)
+    with pytest.raises(ControllerError, match="containment"):
+        run_approved_plan_lifecycle(path)
+    assert verifications == ([] if cut == "worker" else ["verify"])
+    assert calls == ["worker"] * (2 if cut == "inner" else 1)
+    assert _git(repo, "rev-parse", "HEAD") == base
+    assert b"return a + b" in (repo / "src/app.py").read_bytes()
+    retained = slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-02/gas-aipc-001"
+    assert len(list(retained.glob("cisl_pass_*_checkpoint.json"))) == len(calls)
+    state, queue, ledger = _b14_read(slot)
+    assert ledger["milestone_worker_invocations_consumed"] == 1 + len(calls)
+    assert not state["completed_phases"]
+    assert not queue["tasks"][0]["attempts"][-1]["gate_verdict"]
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert _b14_read(slot) == (state, queue, ledger)
+    assert len(calls) == (2 if cut == "inner" else 1)
