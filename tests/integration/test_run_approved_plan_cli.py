@@ -3255,7 +3255,7 @@ def _legacy_b14(tmp_path, monkeypatch):
     slot = tmp_path / "workspace/projects/gas-okx/runtime/state/phases/phase-s0"
     assert not (slot / "interruption-01.json").exists()
     outputs = slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-01"
-    _write_lf(outputs / "agy_worker_settings.json", "{}\n")
+    _write_lf(outputs / "gas-aipc-001/agy_worker_settings.json", "{}\n")
     # Model a maintenance window, never modify permissions on operational files.
     backup = tmp_path / "vault/src/app.py"
     backup.parent.mkdir(parents=True)
@@ -3360,7 +3360,7 @@ def _b14_grant(original, slot, monkeypatch, *, previous=None, modify=None, actor
             name: [digest, (origin / name).stat().st_size]
             for name, digest in observed["partial"].items()
         },
-        measurements={key: f"simulated independent check of {key}" for key in admin.CONTROLS},
+        measurements=dict.fromkeys(admin.CONTROLS, "VERIFIED"),
     )
     _write_lf(report, json.dumps(measurement))
     observed["report_sha256"] = _b14_digest(report)
@@ -3508,8 +3508,10 @@ def _b14_cli(tmp, monkeypatch, behavior):
     import asyncio
     import sys
 
+    from aipc.controller import plan_runner
     from aipc.review import subscription_reviewer_gate as gate
 
+    monkeypatch.setattr(plan_runner, "run_cisl_container_snapshot_verifier", _v142a_verify)
     calls = []
     launcher = asyncio.create_subprocess_exec
     prompt = gate._assemble_defensive_reviewer_prompt
@@ -3569,7 +3571,7 @@ def test_b14_continuation(tmp_path, monkeypatch):
     state, queue, prior = _b14_read(slot)
     path = _b14_grant(original, slot, monkeypatch, previous=previous)
     calls = _b14_cli(tmp_path, monkeypatch, "pass")
-    result = run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+    result = run_approved_plan_lifecycle(path)
     assert calls == ["worker", "reviewer"]
     assert result["gate_outcome"] == "PASS"
     after, final, ledger = _b14_read(slot)
@@ -3584,7 +3586,7 @@ def test_b14_continuation(tmp_path, monkeypatch):
         assert value == ledger["reservations"][k]
     assert (tmp_path / "repo/src/app.py").read_bytes() == b"# legacy partial\n"
     with pytest.raises(ControllerError):
-        run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+        run_approved_plan_lifecycle(path)
     assert calls == ["worker", "reviewer"]
 
 
@@ -3832,8 +3834,10 @@ def test_b14_second_and_last_attempt(tmp_path, monkeypatch, behavior):
             )
         return receipt
 
+    monkeypatch.setattr(plan_runner, "run_cisl_container_snapshot_verifier", verify)
+
     def run():
-        return run_approved_plan_lifecycle(path, cisl_verifier=verify)
+        return run_approved_plan_lifecycle(path)
 
     if behavior in {"timeout", "quota"}:
 
@@ -3907,7 +3911,7 @@ def test_b14_resume_continuation(tmp_path, monkeypatch, cut):
         raise OSError("before dispatch")
 
     def run():
-        return run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+        return run_approved_plan_lifecycle(path)
 
     with monkeypatch.context() as stop:
         stop.setattr(target, name, interrupt)
@@ -3961,7 +3965,7 @@ def test_b14_reject_other_grant(tmp_path, monkeypatch, change):
     calls = _b14_cli(tmp_path, monkeypatch, "pass")
     with pytest.raises((ControllerError, MilestoneAuthorizationError, ValueError)):
         path = _b14_grant(original, slot, monkeypatch, previous=previous, modify=alter)
-        run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+        run_approved_plan_lifecycle(path)
     assert saved == _b14_read(slot) and calls == []
     assert not previous.with_name("continue.json").exists()
 
@@ -3976,7 +3980,7 @@ def test_b14_clean_successor_only(tmp_path, monkeypatch):
 
     def reject():
         with pytest.raises((ControllerError, ValueError)):
-            run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+            run_approved_plan_lifecycle(path)
         assert saved == _b14_read(slot) and not calls
         assert not previous.with_name("continue.json").exists()
 
@@ -4023,3 +4027,107 @@ def test_b14_engine_identity(tmp_path, monkeypatch):
     _git(root, "update-index", "--assume-unchanged", "src/aipc/recovery/administrative.py")
     with pytest.raises(ValueError):
         admin.engine_identity()
+
+
+def test_b15_independent_controls(tmp_path, monkeypatch):
+    from aipc.controller.milestone_authorization import ExternalProjectPlan
+    from aipc.recovery import administrative as admin
+
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch)
+    auth = json.loads(path.read_bytes())["milestone_trust_context"]
+    plan = ExternalProjectPlan.model_validate_json(Path(auth["approved_plan_path"]).read_bytes())
+    proof = plan.administrative.evidence
+    report = proof.with_suffix(".report")
+    data = json.loads(proof.read_bytes())
+    facts = json.loads(report.read_bytes())
+    before = _b14_read(slot)
+    admin.check_window(plan)
+    for key in admin.CONTROLS:
+        for unresolved in ("UNKNOWN", {"status": "UNKNOWN", "evidence": "unverified"}):
+            changed = facts["measurements"] | {key: unresolved}
+            _write_lf(report, json.dumps(facts | {"measurements": changed}))
+            _write_lf(proof, json.dumps(data | {"report_sha256": _b14_digest(report)}))
+            decision = plan.administrative.model_copy(
+                update={"incident_sha256": _b14_digest(proof)}
+            )
+            with pytest.raises(ControllerError, match="measurements"):
+                admin.check_window(plan.model_copy(update={"administrative": decision}))
+    assert before == _b14_read(slot)
+
+
+@pytest.mark.parametrize("fault", ["missing", "empty", "changed", "callback", "fraction"])
+def test_b15_before_intent(tmp_path, monkeypatch, fault):
+    from aipc.controller import plan_runner
+
+    if fault in {"missing", "empty"}:
+        original, slot = _legacy_b14(tmp_path, monkeypatch)
+        previous = None
+    else:
+        original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    before = _b14_read(slot)
+    receipt = slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-01"
+    settings = receipt / "gas-aipc-001/agy_worker_settings.json"
+    if fault == "missing":
+        settings.unlink()
+    elif fault == "empty":
+        settings.write_bytes(b"")
+    elif fault == "changed":
+        _write_lf(settings, '{"different": true}\n')
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    if fault == "fraction":
+        spec = json.loads(path.read_bytes()) | {"max_inner_correction_passes": 2.0}
+        _pin_v142(path, spec, monkeypatch)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    monkeypatch.setattr(plan_runner, "run_cisl_container_snapshot_verifier", _v142a_verify)
+    callbacks = (lambda *a, **kw: _v142a_verify(*a, **kw),) if fault == "callback" else (None,)
+    for callback in callbacks:
+        with pytest.raises(ControllerError):
+            run_approved_plan_lifecycle(path, cisl_verifier=callback)
+    assert not calls
+    assert before == _b14_read(slot)
+    name = "continue" if previous else "close"
+    assert not (slot / f"administrative-01/operations/{name}.json").exists()
+
+
+@pytest.mark.parametrize("cut", ["review", "settlement", "queue"])
+def test_b15_expiry_during_pass(tmp_path, monkeypatch, cut):
+    from aipc.controller import plan_runner, review_recovery
+    from aipc.recovery import administrative as admin
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    monkeypatch.setattr(plan_runner, "run_cisl_container_snapshot_verifier", _v142a_verify)
+    root = slot.parents[3]
+    assert not list(root.glob("phase-completion-*.json"))
+    target, name = {
+        "review": (plan_runner.IndependentSubscriptionReviewerGate, "evaluate"),
+        "settlement": (review_recovery, "_write_settlement"),
+        "queue": (plan_runner.PersistentTaskQueue, "record_attempt_outcome"),
+    }[cut]
+    real = getattr(target, name)
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=11)
+
+    def expire(*args, **kwargs):
+        result = real(*args, **kwargs)
+        monkeypatch.setattr(admin, "datetime", Later)
+        return result
+
+    monkeypatch.setattr(target, name, expire)
+    with pytest.raises(ControllerError, match="containment"):
+        run_approved_plan_lifecycle(path)
+    assert calls == ["worker", "reviewer"]
+    state, queue, ledger = _b14_read(slot)
+    assert not state["completed_phases"]
+    assert ledger["milestone_worker_invocations_consumed"] == 2
+    assert bool(list(root.glob("phase-completion-*.json"))) == (cut != "review")
+    assert (queue["tasks"][0]["status"] == "COMPLETED") == (cut == "queue")
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert calls == ["worker", "reviewer"]
+    assert (state, queue, ledger) == _b14_read(slot)

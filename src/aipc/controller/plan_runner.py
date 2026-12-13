@@ -519,6 +519,20 @@ def _run_approved_plan(
         raise ControllerError("Versioned timeout requires authenticated external execution")
     worker_seconds, reviewer_seconds = operational_timeouts(spec)
     identity = external_plan.identity_policy if external_plan else None
+    administrative = external_plan and external_plan.administrative
+    if administrative:
+        if cisl_verifier is not None:
+            raise ControllerError("Administrative execution requires native CISL")
+        template = external_plan.environment_template_sha256
+        if template is not None and template != VERIFIED_ENV_TEMPLATE_SHA256:
+            raise ControllerError("unapproved environment template digest")
+
+    def check_continuation():
+        if administrative:
+            from aipc.recovery.administrative import verify_continuation
+
+            verify_continuation(external_plan, auth_ctx)
+
     if "identity_policy" in spec or (
         identity
         and any(
@@ -587,10 +601,8 @@ def _run_approved_plan(
                 raise ControllerError("Explicit identity selectors required")
         worker_invoker = bind_subscription_worker(worker_provider, worker_model, qual_report)
 
-    if completion_pending and external_plan.administrative:
-        from aipc.recovery.administrative import verify_continuation
-
-        verify_continuation(external_plan, auth_ctx)
+    if completion_pending:
+        check_continuation()
     if recovery is not None and not completion_pending:
         from aipc.recovery.external_timeout import reconcile_timeout
 
@@ -656,6 +668,7 @@ def _run_approved_plan(
                         attempt.review_id,
                     )
                 )
+                check_continuation()
                 project_status = _transition_project_terminal(manager, project_def, outcome="PASS")
                 return {
                     "project_id": project_id,
@@ -1253,10 +1266,7 @@ def _run_approved_plan(
                     raise ControllerError(
                         "External review Candidate no longer matches verified work"
                     )
-                if external_plan.administrative:
-                    from aipc.recovery.administrative import verify_continuation
-
-                    verify_continuation(external_plan, auth_ctx)
+                check_continuation()
                 contributors.update(receipt.contributing_sessions)
                 contributors.add(receipt.session_id)
             gate_decision = reviewer_gate.evaluate(
@@ -1310,6 +1320,7 @@ def _run_approved_plan(
         if external_plan is not None and raw_gate == "PASS":
             from aipc.controller.review_recovery import _write_settlement
 
+            check_continuation()
             _write_settlement(
                 *_external_completion_authority(
                     auth_ctx,
@@ -1321,6 +1332,7 @@ def _run_approved_plan(
                     last_review_id,
                 )
             )
+        check_continuation()
         updated_task = queue.record_attempt_outcome(
             task_id,
             candidate_sha=candidate_sha,
@@ -1348,6 +1360,7 @@ def _run_approved_plan(
             continue
 
         # Terminal outcome: synchronize ProjectState with Queue status
+        check_continuation()
         proj_status = _transition_project_terminal(state_mgr, project_def, outcome=raw_gate)
         status_md_path = render_current_status_md(
             layout.project_root,

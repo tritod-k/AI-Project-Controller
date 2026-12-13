@@ -218,8 +218,7 @@ def check_window(plan):
             name: [value, (d.original_root / name).stat().st_size]
             for name, value in d.partial.items()
         }
-        and set(measurements) == set(CONTROLS)
-        and all(isinstance(v, str) and v.strip() for v in measurements.values()),
+        and measurements == dict.fromkeys(CONTROLS, "VERIFIED"),
         "independent measurements incomplete",
     )
     sealed = _files(d.quarantine, sealed=True)
@@ -235,6 +234,16 @@ def check_window(plan):
         _require(name in plan.in_scope, "partial outside approved scope")
         item = d.original_root / name
         _require(not item.stat().st_mode & 0o222 and file_hash(item) == expected, "partial drift")
+    outputs = plan.project_root / "runtime/audit/receipts" / f"{plan.task_id}-worker-att-01"
+    settings = f"{plan.task_id}/agy_worker_settings.json"
+    expected = current["prior_outputs"]
+    _require(
+        set(expected) == {settings}
+        and _files(outputs) == {f"{plan.task_id}/": "directory", **expected}
+        and (outputs / settings).stat().st_size > 0,
+        "legacy output drift",
+    )
+    _require(start <= datetime.now(UTC) < end, "stale containment")
     return current
 
 
@@ -281,7 +290,7 @@ def _conditions(grant, auth, spec, layout, timeouts):
         and spec["policy_trust_context"]["expected_sha256"] == binding.policy_sha256
         and data["observer"] != grant.commander_id
         and data["prior_outputs"] == tree_facts(outputs)
-        and set(data["prior_outputs"]) <= {"absent", "agy_worker_settings.json"}
+        and outputs == plan.project_root / "runtime/audit/receipts" / outputs.name
         and not os.path.lexists(plan.state_dir / "interruption-02.json")
         and not os.path.lexists(plan.state_dir / "interruption-01.json")
         and not os.path.lexists(plan.state_dir / "timeout-recovery")
@@ -301,6 +310,7 @@ def _conditions(grant, auth, spec, layout, timeouts):
                 criterion.image == spec.get("cisl_container_image", "aipc-cisl-verify:py313-v1")
                 for criterion in plan.docker_criteria
             )
+            and type(spec.get("max_inner_correction_passes", limits["cisl_corrections"])) is int
             and spec.get("max_inner_correction_passes", limits["cisl_corrections"])
             == limits["cisl_corrections"]
             and spec.get("reviewer_independence_policy", "prefer_cross_provider")
@@ -408,6 +418,10 @@ def verify_continuation(plan, auth):
     _predecessor(plan, auth, journal)
     intent = _intent(journal, auth, "continue")
     _require(intent.action == CONTINUE and intent.binding == _binding(plan), "invalid continuation")
+    _require(
+        load_and_verify_milestone_authorization(auth).record_sha256 == intent.grant,
+        "continuation grant expired or changed",
+    )
     check_window(plan)
     return intent
 
@@ -438,9 +452,11 @@ def _predecessor(plan, auth, journal):
     path = journal.path("close")
     _require(file_hash(path) == d.previous_closure_sha256, "changed closure")
     prior = _intent(journal, auth, "close")
+    retained = _read(Path(prior.witness), prior.incident)
+    current = _read(d.evidence, d.incident_sha256)
     _require(
-        _read(Path(prior.witness), prior.incident)["inventory"]
-        == _read(d.evidence, d.incident_sha256)["inventory"]
+        retained["inventory"] == current["inventory"]
+        and retained["prior_outputs"] == current["prior_outputs"]
         and prior.action == CLOSE
         and prior.after == d.before
         and prior.revision == 2
@@ -463,6 +479,11 @@ def reconcile_administrative(grant, auth, spec, layout, project, queue, ledger, 
     d = plan.administrative
     journal = _journal(plan)
     resume = d.action == "recover"
+    if resume:
+        _require(
+            policy.policy.repair_budget.default_auto_code_repairs_per_task >= 1,
+            "insufficient phase retry allowance",
+        )
     name = "continue" if resume else "close"
     # ELIGIBLE alone is quiescent. Keep the native reconciliation barrier until commit.
     order = (3, 0, 2, 1) if resume else (0, 1, 2)
