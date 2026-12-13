@@ -860,9 +860,23 @@ class WorkerIdentityBlocked(RepairBudgetError):
     """Unresolved Worker evidence prohibits further dispatch."""
 
 
-def _guard_worker_identity(state, root_task, event_id):
+def _guard_worker_identity(state, root_task, event_id, *, grant=None, policy=None):
+    closed_claim = None
+    if grant and grant.external_plan.administrative:
+        from aipc.recovery.administrative import continued_claim
+
+        closed_claim = continued_claim(state, grant, policy.milestone_trust_context, event_id)
     for r in state.reservations.values():
         if r.root_task != root_task:
+            continue
+        if (
+            closed_claim
+            and r.dispatch_claim_id == closed_claim
+            and r.status == "INTERRUPTED"
+            and r.interruption_kind is None
+            and r.bucket == "INITIAL_INVOCATION"
+            and r.attempt == 1
+        ):
             continue
         if r.interruption_kind == "MODEL_IDENTITY_FAILURE" or (
             r.event_id.startswith("cisl-inv-")
@@ -2023,7 +2037,7 @@ class DurableRepairBudgetLedger:
                     or norm_paths != plan.in_scope
                     or inner_pass_index > limits.cisl_corrections
                     or (
-                        plan.timeout_recovery is not None
+                        plan.recovery_authority is not None
                         and inner_pass_index > 0
                         and sum(r.bucket == "INNER_CORRECTION" for r in state.reservations.values())
                         >= limits.cisl_corrections
@@ -2036,11 +2050,11 @@ class DurableRepairBudgetLedger:
                         "External Worker invocation lacks matching Queue authority"
                     )
                 dispatch = state.reservations.get(task.attempts[-1].reservation_id or "")
-                if plan.timeout_recovery is not None:
+                if plan.recovery_authority is not None:
                     if (
                         dispatch is None
                         or dispatch.bucket != "RECOVERY_DISPATCH"
-                        or plan.timeout_recovery.action != "recover"
+                        or plan.recovery_authority.action != "recover"
                         or outer_attempt != 2
                         or not state.authority_history
                         or state.authority_history[-1]["recovery_authority_sha256"]
@@ -2054,7 +2068,7 @@ class DurableRepairBudgetLedger:
                     raise RepairBudgetError(
                         "External Worker invocation lacks its reserved dispatch"
                     )
-            _guard_worker_identity(state, root_task, event_id)
+            _guard_worker_identity(state, root_task, event_id, grant=grant, policy=trust_context)
             counter = state.registered_roots[root_task]
 
             existing_res_id = state.event_to_reservation.get(event_id)
@@ -2476,7 +2490,8 @@ class DurableRepairBudgetLedger:
                 task_id=task_id,
                 explicit_root_task=explicit_root_task,
             )
-            _guard_worker_identity(state, root_task, event_id)
+            grant = self._external_grant(state.milestone_id, trust_context)
+            _guard_worker_identity(state, root_task, event_id, grant=grant, policy=trust_context)
             counter = state.registered_roots[root_task]
             effective_approval_id = (
                 loaded_policy.approval_id if loaded_policy is not None else state.approval_id
@@ -2486,7 +2501,6 @@ class DurableRepairBudgetLedger:
             )
 
             auth = trust_context.milestone_trust_context if trust_context is not None else None
-            grant = self._external_grant(state.milestone_id, trust_context)
             if grant is not None:
                 from aipc.controller.plan_runner import verify_external_checkout
                 from aipc.controller.task_queue import PersistentTaskQueue, QueuedTaskStatus
@@ -3281,7 +3295,7 @@ class DurableRepairBudgetLedger:
     def _timeout_postimage(self, state, grant, interruption, policy, *, settled):
         """Settle only the operation. The interrupted invocation was already charged."""
         plan = grant.external_plan
-        rec = plan.timeout_recovery
+        rec = plan.recovery_authority
         operation = state.reservations.get(interruption["reservation_id"])
         calls = [r for r in state.reservations.values() if r.bucket == "INITIAL_INVOCATION"]
         root = state.registered_roots[plan.task_id]

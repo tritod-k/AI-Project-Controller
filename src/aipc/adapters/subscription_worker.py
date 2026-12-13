@@ -2356,7 +2356,7 @@ class AntigravitySubscriptionWorkerAutomation:
                         )
                     expected_sha = (
                         plan.base_commit_sha
-                        if task.attempt == 1 or plan.timeout_recovery is not None
+                        if task.attempt == 1 or plan.recovery_authority is not None
                         else queued.attempts[-2].candidate_sha
                     )
                     if (
@@ -2375,22 +2375,37 @@ class AntigravitySubscriptionWorkerAutomation:
                             "External Worker differs from signed scope or prior Candidate"
                         )
                 attempt = queued.attempts[-1]
-                recovery = plan.timeout_recovery if external else None
+                recovery = plan.recovery_authority if external else None
                 if recovery is not None:
+                    if plan.administrative:
+                        from aipc.recovery.administrative import verify_successor
+
+                        verify_successor(plan)
+                        selector = plan.identity_policy.worker
+                        expected = selector.deadline, selector.provider, selector.model
+                    else:
+                        expected = (
+                            recovery.worker_timeout_seconds,
+                            recovery.worker_provider,
+                            recovery.worker_model,
+                        )
                     if (
                         recovery.action != "recover"
                         or task.attempt != 2
                         or queued.recovery_cleared_for_attempt != 2
-                        or task.timeout_seconds != recovery.worker_timeout_seconds
-                        or self._config.provider_id != recovery.worker_provider
-                        or self._config.model_requested != recovery.worker_model
+                        or (
+                            task.timeout_seconds,
+                            self._config.provider_id,
+                            self._config.model_requested,
+                        )
+                        != expected
                         or attempt.operation_id != f"{task.task_id}-recovery-02"
                         or not state.authority_history
                         or state.authority_history[-1]["recovery_authority_sha256"]
                         != verified_auth.record_sha256
                     ):
                         raise MilestoneAuthorizationError("Unbound recovery invocation")
-                    recovery_plan = plan
+                    recovery_plan = None if plan.administrative else plan
                 reservation = state.reservations.get(attempt.reservation_id or "")
                 if (
                     reservation is None

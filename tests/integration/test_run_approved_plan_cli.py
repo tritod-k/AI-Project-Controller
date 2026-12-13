@@ -158,6 +158,7 @@ def _setup_fixture(
     multi_phase: bool = False,
     continuation: bool = False,
     test_limits: dict[str, int] | None = None,
+    commander_digest: str | None = None,
     attempt_cap: int | None = None,
     identity_policy=None,
 ) -> tuple[Path, Path, Path]:
@@ -324,7 +325,7 @@ def _setup_fixture(
             task_ids=(task_id,),
             plan_sha256=plan_sha,
         ),
-        approval_digest=plan_sha,
+        approval_digest=commander_digest or plan_sha,
         issued_at=now,
         expires_at=now + timedelta(days=7),
     ).model_dump(mode="json")
@@ -356,7 +357,7 @@ def _setup_fixture(
     auth_ctx = MilestoneAuthorizationTrustContext(
         record_path=record_path.resolve(),
         expected_record_sha256=rec_sha,
-        expected_approval_digest=plan_sha,
+        expected_approval_digest=commander_digest or plan_sha,
         expected_project_id=project_id,
         expected_milestone_id=milestone_id,
         expected_commander_id="K.TRITOD",
@@ -3207,3 +3208,818 @@ def test_v142a_bound_response(provider, issue):
     else:
         with pytest.raises(ValueError):
             inspect()
+
+
+def _legacy_b14(tmp_path, monkeypatch):
+    from aipc.domain.errors import AgentTimeoutError
+    from aipc.recovery import external_timeout
+
+    path, repo, _ = _setup_fixture(
+        tmp_path,
+        external_identity=_EXTERNAL_IDENTITIES[0],
+        max_attempts=2,
+        multi_phase=True,
+        test_limits={"cisl_corrections": 2},
+        commander_digest=hashlib.sha256(b"independent Commander decision").hexdigest(),
+        monkeypatch=monkeypatch,
+    )
+    _synthetic_providers(monkeypatch)
+    spec = json.loads(path.read_bytes())
+    spec.update(worker_model="gemini-4-hydrogen-medium", max_inner_correction_passes=1)
+    _pin_v142(path, spec, monkeypatch)
+    partial = repo / "src/app.py"
+
+    async def interrupted(*args):
+        partial.write_bytes(b"# legacy partial\n")
+        raise AgentTimeoutError("interrupted legacy execution")
+
+    from aipc.controller import repair_budget as budget
+
+    native_digest = budget._with_digest
+
+    def old_format(state):
+        # The legacy serializer had no interruption_kind. Produce those bytes at source.
+        rows = {
+            k: v.model_copy(update={"interruption_kind": None})
+            for k, v in state.reservations.items()
+        }
+        return native_digest(state.model_copy(update={"reservations": rows}))
+
+    with monkeypatch.context() as old:
+        old.setattr(budget, "_with_digest", old_format)
+        old.setattr(external_timeout, "retain_interruption", lambda *_: None)
+        with pytest.raises(AgentTimeoutError):
+            run_approved_plan_lifecycle(
+                path, worker_invoker=interrupted, qualification_report=_make_fake_qual_report()
+            )
+    slot = tmp_path / "workspace/projects/gas-okx/runtime/state/phases/phase-s0"
+    assert not (slot / "interruption-01.json").exists()
+    outputs = slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-01"
+    _write_lf(outputs / "agy_worker_settings.json", "{}\n")
+    # Model a maintenance window, never modify permissions on operational files.
+    backup = tmp_path / "vault/src/app.py"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(partial.read_bytes())
+    for f in (backup, partial):
+        f.chmod(0o444)
+    return path, slot
+
+
+def _b14_state(slot):
+    return (
+        slot.parents[1] / "project_state.json",
+        slot / "canonical_queue.json",
+        slot / "repair_budget_ledger.json",
+    )
+
+
+def _b14_read(slot):
+    return tuple(json.loads(f.read_bytes()) for f in _b14_state(slot))
+
+
+def _b14_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _b14_grant(original, slot, monkeypatch, *, previous=None, modify=None, actor=None):
+    from aipc.recovery import administrative as admin
+    from aipc.recovery.inspection import tree_facts
+
+    monkeypatch.setattr(admin, "engine_identity", lambda: {"root": "pinned-fixture"})
+
+    tmp = original.parent
+    spec = json.loads(original.read_bytes())
+    auth = spec["milestone_trust_context"]
+    first = Path(auth["record_path"])
+    record = json.loads(first.read_bytes())
+    record.pop("hmac_sha256")
+    source = Path(auth["approved_plan_path"])
+    plan = json.loads(source.read_bytes())
+    binding = plan["external_project"]
+    root = Path(auth["trusted_external_root"]) / "runtime"
+    origin = Path(spec["candidate_repo"])
+    backup = tmp / "vault"
+    now = datetime.now(UTC)
+    revision = 3 if previous else 2
+    identifier = f"b14-grant-{revision}"
+    if previous:
+        repo = tmp / "successor"
+        _git(tmp, "clone", "--no-local", str(origin), str(repo))
+        _git(repo, "config", "user.name", "Test")
+        _git(repo, "config", "user.email", "test@local")
+        _git(repo, "switch", "-c", "clean-s0")
+        _write_lf(repo / ".git/info/exclude", ".aipc_cisl_test.log\n")
+        binding.update(candidate_root=str(repo), source_branch="clean-s0")
+        spec["candidate_repo"] = str(repo)
+        spec["source_branch"] = "clean-s0"
+        record["budget_limits"]["outer_recovery_worker_invocations"] = 1
+        rule = actor or _b14_actor(tmp, monkeypatch)
+        plan["identity_policy"] = dict(version="native-cli-v1", worker=rule, reviewer=rule)
+        spec.update(
+            timeout_policy="v1.4.2",
+            timeout_seconds=600,
+            worker_provider="codex",
+            worker_model=rule["model"],
+            reviewer_provider="codex",
+            reviewer_model=rule["model"],
+            max_inner_correction_passes=2,
+        )
+        for ctx in (auth, spec["policy_trust_context"]):
+            ctx["excluded_roots"].append(str(repo))
+    state, queue, budget = _b14_read(slot)
+    call = next(r for r in budget["reservations"].values() if r["bucket"] == "INITIAL_INVOCATION")
+    attempt = queue["tasks"][0]["attempts"][0]
+    evidence = tmp / f"window-{revision}.json"
+    report = evidence.with_suffix(".report")
+    observed = dict(
+        host=admin.host_identity(),
+        observed=now.isoformat(),
+        valid_until=(now + timedelta(minutes=10)).isoformat(),
+        purpose=admin.CONTINUE if previous else admin.CLOSE,
+        nonce=secrets.token_hex(16),
+        original_root=str(origin),
+        projects_root=spec["projects_root"],
+        run_id=state["run_id"],
+        source=admin.engine_identity(),
+        controls={key: "VERIFIED" for key in admin.CONTROLS},
+        inventory=admin.inventory(origin),
+        prior_outputs=tree_facts(root / "audit/receipts/gas-aipc-001-worker-att-01"),
+        partial=tree_facts(backup),
+        observer="offline-test-operator",
+        successor=admin.inventory(repo) if previous else None,
+    )
+    measurement = dict(
+        observer=observed["observer"],
+        nonce=observed["nonce"],
+        observed=observed["observed"],
+        host=observed["host"],
+        quarantine=str(backup),
+        first_inventory=observed["inventory"],
+        second_inventory=admin.inventory(origin),
+        partial={
+            name: [digest, (origin / name).stat().st_size]
+            for name, digest in observed["partial"].items()
+        },
+        measurements={key: f"simulated independent check of {key}" for key in admin.CONTROLS},
+    )
+    _write_lf(report, json.dumps(measurement))
+    observed["report_sha256"] = _b14_digest(report)
+    decision = dict(
+        purpose=observed["purpose"],
+        historical_termination="UNKNOWN",
+        historical_effects="UNKNOWN",
+        residual_risk="EXPLICITLY_ACCEPTED",
+        original_root=str(origin),
+        original_spec=str(original),
+        original_spec_sha256=_b14_digest(original),
+        original_grant_sha256=_b14_digest(first),
+        incident_sha256="",
+        evidence=str(evidence),
+        nonce=observed["nonce"],
+        quarantine=str(backup),
+        before=[_b14_digest(f) for f in _b14_state(slot)],
+        attempt_id=attempt["attempt_id"],
+        claim=call["dispatch_claim_id"],
+        operation=attempt["operation_id"],
+        reservation=attempt["reservation_id"],
+        partial=observed["partial"].copy(),
+        previous_closure_sha256=_b14_digest(previous) if previous else None,
+    )
+    plan["administrative"] = decision
+    if modify:
+        modify(plan, observed, record)
+    _write_lf(evidence, json.dumps(observed) + "\n")
+    decision["incident_sha256"] = _b14_digest(evidence)
+    proposal = root / "plans/proposals" / f"b14-{revision}.json"
+    _write_lf(proposal, json.dumps(plan) + "\n")
+    snap = snapshot_approved_plan(
+        root,
+        plan_version=f"plan-v{revision + 60:04d}",
+        source_plan_path=proposal,
+        approved_by="K.TRITOD",
+        project_id=plan["project_id"],
+        milestone_id=plan["milestone_id"],
+    )
+    approved = Path(snap.master_plan_path)
+    plan_hash = _b14_digest(approved)
+    record.update(
+        revision=revision,
+        approval_id=identifier,
+        record_id=f"administrative-{revision}",
+        approval_digest=plan_hash,
+        issued_at=datetime.now(UTC).isoformat(),
+        expires_at=(now + timedelta(minutes=15)).isoformat(),
+    )
+    record["approved_scope"]["plan_sha256"] = plan_hash
+    signed = sign_approval_record_hmac(
+        record,
+        Path(auth["hmac_key_path"]),
+        forbidden_roots=tuple(map(Path, auth["excluded_roots"])),
+    )
+    target = first.with_name(f"{identifier}.signed.json")
+    _write_lf(target, json.dumps(signed) + "\n")
+    _write_lf(Path(f"{target}.sha256"), f"{_b14_digest(target)}  {target.name}\n")
+    auth.update(
+        expected_record_sha256=_b14_digest(target),
+        expected_approval_digest=plan_hash,
+        expected_approval_id=identifier,
+        expected_revision=revision,
+        record_path=str(target),
+        approved_plan_path=str(approved),
+    )
+    spec["policy_trust_context"].update(
+        approval_path=str(target), expected_approval_id=identifier, milestone_trust_context=auth
+    )
+    path = tmp / f"spec-{revision}.json"
+    _pin_v142(path, spec, monkeypatch)
+    return path
+
+
+def test_b14_administrative_closure(tmp_path, monkeypatch):
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+    initial, old, prior = _b14_read(slot)
+    path = _b14_grant(original, slot, monkeypatch)
+    assert not verify_workspace_git_quiescence(tmp_path / "workspace").checks["queue_quiescence"]
+    result = run_approved_plan_lifecycle(path)
+    assert result == dict(
+        settlement="ADMINISTRATIVELY_CLOSED",
+        gate_outcome="NOT_RUN",
+        worker_invocations=0,
+        reviewer_invocations=0,
+    )
+    state, queue, ledger = _b14_read(slot)
+    assert state["status"] == "WAITING_HUMAN" and state["current_attempt"] == 1
+    assert not state["completed_phases"] and not state["active_task_id"]
+    assert state["run_id"] == initial["run_id"] and state["retries"] == initial["retries"]
+    assert state["completed_phases"] == initial["completed_phases"]
+    task = queue["tasks"][0]
+    assert task["status"] == "BLOCKED" and task["recovery_cleared_for_attempt"] is None
+    (attempt,) = task["attempts"]
+    assert attempt == old["tasks"][0]["attempts"][0] | {
+        "dispatch_stage": "INTERRUPTED",
+        "failure_reason": "ADMINISTRATIVE_CLOSURE_UNKNOWN",
+    }
+    assert ledger["milestone_worker_invocations_consumed"] == 1
+    assert ledger["milestone_worker_invocations_limit"] == 4
+    for key, row in prior["reservations"].items():
+        if row["bucket"] == "INITIAL_INVOCATION":
+            assert row == ledger["reservations"][key]
+        else:
+            assert ledger["reservations"][key]["status"] == "CONSUMED"
+    assert not (slot / "interruption-01.json").exists()
+    assert verify_workspace_git_quiescence(tmp_path / "workspace").checks["queue_quiescence"]
+    assert run_approved_plan_lifecycle(path) == result
+    assert _b14_read(slot) == (state, queue, ledger)
+
+
+def _b14_actor(tmp, monkeypatch):
+    from aipc.adapters import subscription_qualification as qual
+    from aipc.controller import plan_runner
+
+    exe = tmp / "codex.exe"
+    exe.write_bytes(b"stand-in")
+    exe.chmod(0o755)
+    rule = _v142a_rule(exe)
+    providers = plan_runner.qualify_all_subscription_runtimes().providers
+    providers["codex"] = providers["codex"].model_copy(
+        update=dict(
+            runtime_version=rule["version"],
+            sdk_version=rule["version"],
+            cli_executable=str(exe),
+            cli_identity=(str(exe), rule["sha256"]),
+            model_eligibility={rule["model"]: "QUALIFIED"},
+            supported_model_ids=(rule["model"],),
+        )
+    )
+    monkeypatch.setattr(qual, "_codex_package_binding", lambda: (exe, rule["sha256"]))
+    return rule
+
+
+def _b14_closed(tmp_path, monkeypatch):
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch)
+    assert run_approved_plan_lifecycle(path)["settlement"] == "ADMINISTRATIVELY_CLOSED"
+    previous = slot / "administrative-01/operations/close.json"
+    assert previous.is_file()
+    return original, slot, previous
+
+
+def _b14_cli(tmp, monkeypatch, behavior):
+    import asyncio
+    import sys
+
+    from aipc.review import subscription_reviewer_gate as gate
+
+    calls = []
+    launcher = asyncio.create_subprocess_exec
+    prompt = gate._assemble_defensive_reviewer_prompt
+    ids = []
+
+    def capture(request):
+        ids.append(request.request_id)
+        return prompt(request)
+
+    async def execute(*argv, **kwargs):
+        assert Path(argv[0]) == tmp / "codex.exe"
+        assert argv[argv.index("-m") + 1] == "gpt-5.3-codex"
+        frames = _v142a_events()
+        if "--output-schema" in argv:
+            calls.append("reviewer")
+            frames[0]["thread_id"] = "00000000-0000-4000-8000-000000000004"
+            revise = behavior == "revise"
+            frames[2]["item"]["text"] = json.dumps(
+                dict(
+                    request_id=ids[-1],
+                    verdict="REVISE" if revise else "PASS",
+                    criteria=[
+                        dict(
+                            criterion_id="ac-01",
+                            status="FAIL" if revise else "PASS",
+                            reason="Reviewed synthetic work.",
+                            evidence_ids=["test_log"],
+                            required_fix="Revise add." if revise else None,
+                        )
+                    ],
+                    risks=[],
+                    blocker=None,
+                )
+            )
+        else:
+            calls.append("worker")
+            assert Path(kwargs["cwd"]) == tmp / "successor"
+            target = tmp / "successor/src/app.py"
+            assert b"legacy partial" not in target.read_bytes()
+            if behavior == "missing":
+                frames[0]["model"] = "wrong"
+            frames[0]["thread_id"] = f"00000000-0000-4000-8000-{len(calls):012d}"
+            _write_lf(target, f"def add(a, b):\n    return a + b  # pass {len(calls)}\n")
+        assert len(calls) <= 4
+        data = "\n".join(map(json.dumps, frames)).encode()
+        return await launcher(
+            sys.executable, "-B", "-c", f"import sys;sys.stdout.buffer.write({data!r})", **kwargs
+        )
+
+    monkeypatch.setattr(gate, "_assemble_defensive_reviewer_prompt", capture)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", execute)
+    return calls
+
+
+def test_b14_continuation(tmp_path, monkeypatch):
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    state, queue, prior = _b14_read(slot)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    result = run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+    assert calls == ["worker", "reviewer"]
+    assert result["gate_outcome"] == "PASS"
+    after, final, ledger = _b14_read(slot)
+    assert state["run_id"] == after["run_id"]
+    assert "phase-s0" in after["completed_phases"]
+    first, second = final["tasks"][0]["attempts"]
+    assert first == queue["tasks"][0]["attempts"][0]
+    assert second["attempt"] == 2 and second["gate_verdict"] == "PASS"
+    assert ledger["milestone_worker_invocations_consumed"] == 2
+    assert len(ledger["authority_history"]) == 2
+    for k, value in prior["reservations"].items():
+        assert value == ledger["reservations"][k]
+    assert (tmp_path / "repo/src/app.py").read_bytes() == b"# legacy partial\n"
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+    assert calls == ["worker", "reviewer"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unknown-termination",
+        "signer",
+        "nonce",
+        "expired",
+        "wrong-claim",
+        "wrong-store",
+        "host",
+        "source",
+        "other-operation",
+        "missing-file",
+        "extra",
+        "writable",
+        "hardlink",
+        "stale",
+        "worker-output",
+        "trust-pin",
+        "original",
+        "scope",
+        "forged",
+        "normal",
+        "approval",
+        "tampered-report",
+        "escaped",
+        "drift",
+        "sidecar",
+        "empty-dir",
+        "foreign",
+    ],
+)
+def test_b14_invalid_intake(tmp_path, monkeypatch, fault):
+    from aipc.controller.milestone_authorization import MilestoneAuthorizationError
+
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+
+    def alter(plan, window, record):
+        d = plan["administrative"]
+        if fault == "unknown-termination":
+            d["historical_termination"] = "REAPED"
+        if fault == "signer":
+            record["commander_id"] = "not-the-signer"
+        if fault == "nonce":
+            d["nonce"] = "a" * 32
+        if fault == "expired":
+            window["valid_until"] = window["observed"]
+        if fault == "wrong-claim":
+            d["claim"] = "wrong"
+        if fault == "wrong-store":
+            d["before"][1] = "b" * 64
+        if fault == "host":
+            window["host"] = "another"
+        if fault == "source":
+            window["source"] = {"root": "other"}
+        if fault == "other-operation":
+            d["operation"] = "unrelated"
+        if fault == "stale":
+            window["observed"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+        if fault == "scope":
+            plan["objective"] = "changed"
+        if fault == "escaped":
+            d["quarantine"] = str(tmp_path / "repo")
+        if fault == "approval":
+            d["original_grant_sha256"] = "b" * 64
+
+    path = _b14_grant(original, slot, monkeypatch, modify=alter)
+    vault = tmp_path / "vault"
+    first = vault / "src/app.py"
+    if fault == "writable":
+        first.chmod(0o644)
+    if fault == "missing-file":
+        first.chmod(0o644)
+        first.unlink()
+    if fault == "hardlink":
+        os.link(first, tmp_path / "second")
+    if fault == "extra":
+        _write_lf(vault / "hidden", "unlisted")
+    if fault == "drift":
+        _write_lf(tmp_path / "repo/.git/info/unapproved", "unapproved")
+    if fault == "normal":
+        _write_lf(slot / "interruption-01.json", "{}")
+    if fault == "worker-output":
+        _write_lf(
+            slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-01/worker_receipt.json", "{}"
+        )
+    if fault == "trust-pin":
+        monkeypatch.setenv("AIPC_APPROVED_PLAN_TRUST_SHA256", "a" * 64)
+    if fault == "original":
+        original.write_bytes(original.read_bytes() + b"\n")
+    if fault == "empty-dir":
+        (vault / "unexpected").mkdir()
+    if fault == "foreign":
+        _write_lf(slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-01/result", "{}")
+    if fault == "sidecar":
+        first_grant = json.loads(original.read_bytes())["milestone_trust_context"]["record_path"]
+        _write_lf(Path(f"{first_grant}.sha256"), "broken")
+    if fault == "tampered-report":
+        _write_lf(tmp_path / "window-2.report", "changed")
+    if fault == "forged":
+        auth = json.loads(path.read_bytes())["milestone_trust_context"]
+        record = Path(auth["record_path"])
+        record.write_bytes(record.read_bytes() + b"\n")
+    before = _b14_read(slot)
+    with pytest.raises((ControllerError, MilestoneAuthorizationError, FileNotFoundError)):
+        run_approved_plan_lifecycle(path)
+    assert before == _b14_read(slot)
+    assert not (slot / "administrative-01/operations/close.json").exists()
+
+
+def test_b14_unresolved_controls(tmp_path, monkeypatch):
+    from aipc.controller.milestone_authorization import ExternalProjectPlan
+    from aipc.recovery import administrative as admin
+
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch)
+    auth = json.loads(path.read_bytes())["milestone_trust_context"]
+    plan = ExternalProjectPlan.model_validate_json(Path(auth["approved_plan_path"]).read_bytes())
+    proof = plan.administrative.evidence
+    evidence = json.loads(proof.read_bytes())
+    for key in admin.CONTROLS:
+        changed = evidence | {"controls": evidence["controls"] | {key: "UNKNOWN"}}
+        _write_lf(proof, json.dumps(changed))
+        decision = plan.administrative.model_copy(update={"incident_sha256": _b14_digest(proof)})
+        with pytest.raises(ControllerError, match="containment"):
+            admin.check_window(plan.model_copy(update={"administrative": decision}))
+
+
+@pytest.mark.parametrize("cut", ["before", "intent", "project", "queue", "ledger"])
+def test_b14_resume_closure(tmp_path, monkeypatch, cut):
+    from aipc.controller import task_queue
+    from aipc.recovery import administrative as admin
+
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch)
+    target, name = {
+        "before": (admin.RecoveryJournal, "write"),
+        "intent": (admin.RecoveryJournal, "write"),
+        "project": (admin.StateManager, "save"),
+        "queue": (task_queue.PersistentTaskQueue, "_save"),
+        "ledger": (admin, "write_json_atomic"),
+    }[cut]
+    real = getattr(target, name)
+
+    def interrupt(*args, **kwargs):
+        if cut != "before":
+            real(*args, **kwargs)
+        raise OSError("interrupted write")
+
+    with monkeypatch.context() as stop:
+        stop.setattr(target, name, interrupt)
+        with pytest.raises(OSError, match="interrupted write"):
+            run_approved_plan_lifecycle(path)
+    workspace = tmp_path / "workspace"
+    check = verify_workspace_git_quiescence(workspace)
+    assert check.checks["queue_quiescence"] == (cut == "ledger")
+    assert _b14_read(slot)[2]["milestone_worker_invocations_consumed"] == 1
+    if cut == "queue":
+        # Backup and restore only disposable files on the same signed paths.
+        import shutil
+
+        snapshot = tmp_path / "snapshot"
+        shutil.copytree(workspace, snapshot)
+        proof = tmp_path / "window-2.report"
+        old = proof.read_bytes()
+        proof.write_bytes(b"changed")
+        saved = _b14_read(slot)
+        with pytest.raises(ControllerError):
+            run_approved_plan_lifecycle(path)
+        assert saved == _b14_read(slot)
+        proof.write_bytes(old)
+        retained = tmp_path / "interrupted"
+        workspace.rename(retained)
+        shutil.copytree(snapshot, workspace)
+    result = run_approved_plan_lifecycle(path)
+    assert result["settlement"] == "ADMINISTRATIVELY_CLOSED"
+    assert verify_workspace_git_quiescence(workspace).checks["queue_quiescence"]
+    state, queue, ledger = _b14_read(slot)
+    assert ledger["milestone_worker_invocations_consumed"] == 1
+    assert len(ledger["authority_history"]) == 1
+    assert queue["tasks"][0]["status"] == "BLOCKED"
+    assert state["status"] == "WAITING_HUMAN"
+    if cut == "intent":
+        unrelated = workspace / "projects/other/runtime/state/canonical_queue.json"
+        _write_lf(unrelated, json.dumps({"tasks": [{"task_id": "other", "status": "RUNNING"}]}))
+        assert not verify_workspace_git_quiescence(workspace).checks["queue_quiescence"]
+
+
+def test_b14_exclusive_process(tmp_path, monkeypatch):
+    import sys
+
+    from aipc.project.workspace_git_checkpoint import acquire_controller_lock
+
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch)
+    before = _b14_read(slot)
+    with acquire_controller_lock(tmp_path / "workspace/controller.lock"):
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "tools.sanitized_exec",
+                sys.executable,
+                "-B",
+                "-m",
+                "aipc",
+                "--run-approved-plan",
+                str(path),
+            ],
+            timeout=90,
+            capture_output=True,
+            check=False,
+        )
+        assert child.returncode != 0
+        assert b"exclusive controller lock" in child.stdout + child.stderr
+        assert before == _b14_read(slot)
+    assert run_approved_plan_lifecycle(path)["worker_invocations"] == 0
+    assert _b14_read(slot)[2]["milestone_worker_invocations_consumed"] == 1
+
+
+@pytest.mark.parametrize("behavior", ["revise", "missing", "cisl", "quota", "timeout", "pending"])
+def test_b14_second_and_last_attempt(tmp_path, monkeypatch, behavior):
+    from aipc.adapters import subscription_worker as worker
+    from aipc.controller import plan_runner
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    first = _b14_read(slot)[1]["tasks"][0]["attempts"][0]
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, behavior)
+
+    def verify(*args, **kwargs):
+        receipt = _v142a_verify(*args, **kwargs)
+        if behavior == "cisl" and len(calls) < 3:
+            return receipt.model_copy(
+                update=dict(
+                    exit_codes=(1,),
+                    passed=False,
+                    log_text=f"FAILED test_{len(calls)} - AssertionError\n1 failed\n",
+                    tests_summary=DomainTestSummary(total=1, passed=0, failed=1, skipped=0),
+                )
+            )
+        return receipt
+
+    def run():
+        return run_approved_plan_lifecycle(path, cisl_verifier=verify)
+
+    if behavior in {"timeout", "quota"}:
+
+        async def stop(*args, **kwargs):
+            calls.append("worker")
+            if behavior == "timeout":
+                raise TimeoutError("fixture")
+            raise worker.ProviderInterruption(worker.ProviderCondition.QUOTA_EXHAUSTED)
+
+        monkeypatch.setattr(worker, "_owned_worker_cli", stop)
+        error = worker.AgentTimeoutError if behavior == "timeout" else worker.ProviderInterruption
+        with pytest.raises(error):
+            run()
+        assert calls == ["worker"]
+    elif behavior == "pending":
+
+        def crash(*args, **kwargs):
+            raise OSError("cut after review")
+
+        with monkeypatch.context() as interruption:
+            interruption.setattr(plan_runner, "_transition_project_terminal", crash)
+            with pytest.raises(OSError, match="cut after review"):
+                run()
+        assert not verify_workspace_git_quiescence(tmp_path / "workspace").checks[
+            "queue_quiescence"
+        ]
+        result = run()
+        assert result["reconciled_completion"] and result["worker_invocations"] == 0
+        assert calls == ["worker", "reviewer"]
+    elif behavior == "missing":
+        with pytest.raises(ControllerError, match="Worker model"):
+            run()
+        assert calls == ["worker"]
+    else:
+        result = run()
+        assert calls == ["worker"] * (3 if behavior == "cisl" else 1) + ["reviewer"]
+        if behavior == "revise":
+            assert result["gate_outcome"] != "PASS"
+            assert _b14_read(slot)[1]["tasks"][0]["attempts"][1]["review_verdict"] == "REVISE"
+        else:
+            assert result["gate_outcome"] == "PASS"
+    state, queue, budget = _b14_read(slot)
+    one, two = queue["tasks"][0]["attempts"]
+    assert one == first and two["attempt"] == 2
+    charged = 1 + calls.count("worker")
+    assert budget["milestone_worker_invocations_consumed"] == charged <= 4
+    saved = list(calls)
+    with pytest.raises(ControllerError):
+        run()
+    assert calls == saved
+    assert _b14_read(slot) == (state, queue, budget)
+
+
+@pytest.mark.parametrize("cut", ["queue", "project", "ledger"])
+def test_b14_resume_continuation(tmp_path, monkeypatch, cut):
+    from aipc.controller import task_queue
+    from aipc.recovery import administrative as admin
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    target, name = {
+        "queue": (task_queue.PersistentTaskQueue, "_save"),
+        "project": (admin.StateManager, "save"),
+        "ledger": (admin, "write_json_atomic"),
+    }[cut]
+    real = getattr(target, name)
+
+    def interrupt(*args, **kwargs):
+        real(*args, **kwargs)
+        raise OSError("before dispatch")
+
+    def run():
+        return run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+
+    with monkeypatch.context() as stop:
+        stop.setattr(target, name, interrupt)
+        with pytest.raises(OSError, match="before dispatch"):
+            run()
+    assert not verify_workspace_git_quiescence(tmp_path / "workspace").checks["queue_quiescence"]
+    saved = _b14_read(slot)
+    assert saved[2]["milestone_worker_invocations_consumed"] == 1
+    assert calls == []
+    if cut == "project":
+        witness = tmp_path / "window-2.report"
+        data = witness.read_bytes()
+        witness.write_bytes(b"tampered")
+        with pytest.raises(ControllerError):
+            run()
+        assert _b14_read(slot) == saved and calls == []
+        witness.write_bytes(data)
+    assert run()["gate_outcome"] == "PASS"
+    assert calls == ["worker", "reviewer"]
+
+
+@pytest.mark.parametrize("change", ["nonce", "quarantine", "digest", "budget", "model", "intent"])
+def test_b14_reject_other_grant(tmp_path, monkeypatch, change):
+    from aipc.controller.milestone_authorization import MilestoneAuthorizationError
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    saved = _b14_read(slot)
+
+    def alter(plan, window, record):
+        decision = plan["administrative"]
+        if change == "nonce":
+            prior = json.loads((tmp_path / "window-2.json").read_bytes())
+            window["nonce"] = decision["nonce"] = prior["nonce"]
+            report = tmp_path / "window-3.report"
+            body = json.loads(report.read_bytes())
+            _write_lf(report, json.dumps(body | {"nonce": prior["nonce"]}))
+            window["report_sha256"] = _b14_digest(report)
+        if change == "quarantine":
+            _write_lf(tmp_path / "vault/extra", "unexpected")
+        if change == "digest":
+            decision["previous_closure_sha256"] = "b" * 64
+        if change == "budget":
+            record["budget_limits"]["outer_recovery_worker_invocations"] = 0
+        if change == "model":
+            plan["identity_policy"]["worker"]["model"] = "unqualified"
+        if change == "intent":
+            old = json.loads(previous.read_bytes())
+            _write_lf(previous, json.dumps(old | {"authentication": "a" * 64}))
+            decision["previous_closure_sha256"] = _b14_digest(previous)
+
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    with pytest.raises((ControllerError, MilestoneAuthorizationError, ValueError)):
+        path = _b14_grant(original, slot, monkeypatch, previous=previous, modify=alter)
+        run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+    assert saved == _b14_read(slot) and calls == []
+    assert not previous.with_name("continue.json").exists()
+
+
+def test_b14_clean_successor_only(tmp_path, monkeypatch):
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    saved = _b14_read(slot)
+    spec = json.loads(path.read_bytes())
+    repo = tmp_path / "successor"
+
+    def reject():
+        with pytest.raises((ControllerError, ValueError)):
+            run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+        assert saved == _b14_read(slot) and not calls
+        assert not previous.with_name("continue.json").exists()
+
+    for key, replacement in (
+        ("worker_model", ""),
+        ("reviewer_model", "unauthorized"),
+        ("source_branch", "unauthorized"),
+        ("enable_cisl", False),
+        ("max_inner_correction_passes", 3),
+        ("timeout_seconds", 601),
+    ):
+        _pin_v142(path, spec | {key: replacement}, monkeypatch)
+        reject()
+    _pin_v142(path, spec, monkeypatch)
+    for name in (".git/hooks/extra", "extra", "src/app.py"):
+        member = repo / name
+        old = member.read_bytes() if member.is_file() else None
+        _write_lf(member, "unexpected")
+        reject()
+        if old is None:
+            member.unlink()
+        else:
+            member.write_bytes(old)
+    (tmp_path / "codex.exe").write_bytes(b"substitution")
+    reject()
+
+
+def test_b14_engine_identity(tmp_path, monkeypatch):
+    from aipc.recovery import administrative as admin
+
+    root = tmp_path / "controller"
+    module = root / "src/aipc/recovery/administrative.py"
+    _write_lf(module, "# inert\n")
+    _git(root, "init")
+    _git(root, "add", "src")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "fixture")
+    monkeypatch.setattr(admin, "__file__", str(module))
+    proof = admin.engine_identity()
+    assert proof["commit"] == _git(root, "rev-parse", "HEAD")
+    assert proof["tree"] == _git(root, "rev-parse", "HEAD^{tree}")
+    _write_lf(module, "# dirty\n")
+    with pytest.raises(ValueError):
+        admin.engine_identity()
+    _git(root, "update-index", "--assume-unchanged", "src/aipc/recovery/administrative.py")
+    with pytest.raises(ValueError):
+        admin.engine_identity()

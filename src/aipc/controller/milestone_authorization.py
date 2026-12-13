@@ -524,6 +524,37 @@ class ExternalTimeoutRecovery(CanonicalRecord):
     reviewer_timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=1800)]
 
 
+class AdministrativeDecision(CanonicalRecord):
+    """Purpose-specific authority. The historical invocation remains unverified."""
+
+    purpose: Literal[
+        "administrative-close-interrupted-attempt", "continue-after-administrative-closure"
+    ]
+    historical_termination: Literal["UNKNOWN"]
+    historical_effects: Literal["UNKNOWN"]
+    residual_risk: Literal["EXPLICITLY_ACCEPTED"]
+    original_root: Path
+    original_spec: Path
+    original_spec_sha256: Sha256Hex
+    original_grant_sha256: Sha256Hex
+    evidence: Path
+    incident_sha256: Sha256Hex
+    quarantine: Path
+    partial: dict[NonBlank, Sha256Hex] = Field(min_length=1)
+    nonce: str = Field(pattern="^[a-f0-9]{32}$")
+    before: tuple[Sha256Hex, Sha256Hex, Sha256Hex]
+    attempt_id: Identifier
+    claim: NonBlank
+    operation: NonBlank
+    reservation: NonBlank
+    previous_closure_sha256: Sha256Hex | None = None
+
+    @property
+    def action(self):
+        # Reuse only accounting and dispatch routing. Never satisfy a timeout grant.
+        return "recover" if self.purpose == "continue-after-administrative-closure" else "close"
+
+
 class ExternalProjectBinding(CanonicalRecord):
     projects_root: Path
     candidate_root: Path
@@ -551,10 +582,17 @@ class ExternalProjectPlan(CanonicalRecord):
     environment_template_sha256: Sha256Hex | None = None
     prior_project_state_sha256: Sha256Hex | None = None
     timeout_recovery: ExternalTimeoutRecovery | None = None
+    administrative: AdministrativeDecision | None = None
+
+    @property
+    def recovery_authority(self):
+        return self.timeout_recovery or self.administrative
 
     @model_serializer(mode="wrap")
     def omit_absent_verification_requirements(self, handler):
         data = handler(self)
+        if self.administrative is None:
+            data.pop("administrative", None)
         if self.identity_policy is None:
             data.pop("identity_policy", None)
         if self.timeout_recovery is None:
@@ -1193,6 +1231,12 @@ def load_external_project_definition(plan: ExternalProjectPlan) -> ProjectDefini
                 "External project configuration differs from approval"
             )
         data = yaml.load(raw.decode("utf-8"), Loader=_UniqueKeyLoader)
+        decision = plan.administrative
+        if decision and decision.action == "recover":
+            # An authenticated workspace overlay preserves the original PROJECT.yaml.
+            if Path(data["project"]["workspace"]) != decision.original_root:
+                raise MilestoneAuthorizationError("Administrative registration drift")
+            data["project"]["workspace"] = str(plan.external_project.candidate_root)
         return ProjectDefinition.model_validate(data)
     except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
         raise MilestoneAuthorizationError("Invalid external project registration") from exc
@@ -1239,7 +1283,25 @@ def _verify_external_project_plan(
         if any(type(value) is not int for value in limits.values()):
             raise MilestoneAuthorizationError("External invocation limits must be integers")
         budget = ExternalInvocationLimits.model_validate(limits)
-        recovery = plan.timeout_recovery
+        recovery = plan.recovery_authority
+        if plan.administrative:
+            decision = plan.administrative
+            continuing = decision.action == "recover"
+            if (
+                plan.timeout_recovery is not None
+                or plan.identity_policy is None
+                and continuing
+                or bool(decision.previous_closure_sha256) != continuing
+                or ctx.expected_revision != (3 if continuing else 2)
+                or (plan.project_id, plan.milestone_id, plan.phase_id, plan.task_id)
+                != ("gas-okx", "storage-recovery-s0", "phase-s0", "gas-aipc-001")
+                or (plan.external_project.candidate_root == decision.original_root) == continuing
+                or decision.attempt_id != f"att-01-{plan.task_id}"
+                or budget.aggregate_worker_invocations != 4
+                or budget.automatic_outer_repairs != 1
+                or budget.independent_task_reviews != 2
+            ):
+                raise MilestoneAuthorizationError("Invalid administrative authority")
         if budget.outer_recovery_worker_invocations != int(
             recovery is not None and recovery.action == "recover"
         ):

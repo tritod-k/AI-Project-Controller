@@ -152,8 +152,8 @@ def _hash_model(model):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _checked_intent(journal, auth, name):
-    entry = journal.read(journal.path(name), _Settlement)
+def _checked_intent(journal, auth, name, record_type=_Settlement):
+    entry = journal.read(journal.path(name), record_type)
     _require(
         hmac.compare_digest(
             _mac(auth, entry.model_dump(exclude={"authentication"})), entry.authentication
@@ -164,7 +164,7 @@ def _checked_intent(journal, auth, name):
 
 
 def recovery_route(plan, task, route, operation):
-    recovery = plan.timeout_recovery
+    recovery = plan.recovery_authority
     if recovery is None:
         _require(route != "RECOVERY_WORKER_DISPATCH", "missing recovery grant")
         return False
@@ -175,7 +175,8 @@ def recovery_route(plan, task, route, operation):
         and task.status == "ELIGIBLE"
         and task.attempts[0].attempt_id == recovery.attempt_id
         and task.attempts[0].dispatch_stage == "INTERRUPTED"
-        and task.attempts[0].failure_reason == "TIMEOUT"
+        and task.attempts[0].failure_reason
+        == ("ADMINISTRATIVE_CLOSURE_UNKNOWN" if plan.administrative else "TIMEOUT")
         and route == "RECOVERY_WORKER_DISPATCH"
         and operation == f"{plan.task_id}-recovery-02",
         "recovery operation does not match the interrupted attempt",
@@ -237,6 +238,10 @@ def reconcile_timeout(grant, auth, spec, layout, project, queue, ledger, policy,
 
     plan = grant.external_plan
     recovery = plan.timeout_recovery
+    _require(
+        not os.path.lexists(plan.state_dir / "administrative-01"),
+        "administrative disposition excludes timeout settlement",
+    )
     journal = RecoveryJournal(plan.state_dir / "timeout-recovery")
     with _acquire_queue_ledger_lock(queue, ledger), _acquire_ledger_lock(ledger.path):
         data = _check_revision(grant, auth, spec, layout, timeouts)

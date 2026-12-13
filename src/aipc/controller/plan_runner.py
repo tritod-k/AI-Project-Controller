@@ -548,7 +548,7 @@ def _run_approved_plan(
             raise ControllerError("CONTAINER_CLEANUP_ADMISSION_UNAVAILABLE") from exc
     _assert_no_unresolved_container_cleanup(*cleanup_dirs)
 
-    recovery = external_plan.timeout_recovery if external_plan is not None else None
+    recovery = external_plan.recovery_authority if external_plan is not None else None
     completion_pending = False
     if external_plan is not None and (recovery is None or recovery.action == "recover"):
         from aipc.controller.task_queue import TaskQueueSnapshot
@@ -587,10 +587,19 @@ def _run_approved_plan(
                 raise ControllerError("Explicit identity selectors required")
         worker_invoker = bind_subscription_worker(worker_provider, worker_model, qual_report)
 
+    if completion_pending and external_plan.administrative:
+        from aipc.recovery.administrative import verify_continuation
+
+        verify_continuation(external_plan, auth_ctx)
     if recovery is not None and not completion_pending:
         from aipc.recovery.external_timeout import reconcile_timeout
 
-        action = reconcile_timeout(
+        reconcile = reconcile_timeout
+        if external_plan.administrative:
+            from aipc.recovery.administrative import reconcile_administrative
+
+            reconcile = reconcile_administrative
+        action = reconcile(
             grant,
             auth_ctx,
             spec,
@@ -601,9 +610,9 @@ def _run_approved_plan(
             loaded_policy,
             operational_timeouts(spec),
         )
-        if action == "settle":
+        if action in ("settle", "close"):
             return {
-                "settlement": "SETTLED",
+                "settlement": "SETTLED" if action == "settle" else "ADMINISTRATIVELY_CLOSED",
                 "gate_outcome": "NOT_RUN",
                 "worker_invocations": 0,
                 "reviewer_invocations": 0,
@@ -1244,6 +1253,10 @@ def _run_approved_plan(
                     raise ControllerError(
                         "External review Candidate no longer matches verified work"
                     )
+                if external_plan.administrative:
+                    from aipc.recovery.administrative import verify_continuation
+
+                    verify_continuation(external_plan, auth_ctx)
                 contributors.update(receipt.contributing_sessions)
                 contributors.add(receipt.session_id)
             gate_decision = reviewer_gate.evaluate(

@@ -1518,8 +1518,21 @@ class PersistentTaskQueue:
 
                 plan = self._verify_external_snapshot(snap)
                 recovering = recovery_route(plan, target, route, operation_id)
+                if plan.administrative:
+                    from aipc.controller.milestone_authorization import (
+                        load_and_verify_milestone_authorization,
+                    )
+                    from aipc.recovery.administrative import dispatch_guard
+
+                    auth = self._milestone_trust_context
+                    dispatch_guard(plan, auth, load_and_verify_milestone_authorization(auth))
                 if recovering and (
-                    provider != plan.timeout_recovery.worker_provider
+                    provider
+                    != (
+                        plan.identity_policy.worker.provider
+                        if plan.administrative
+                        else plan.timeout_recovery.worker_provider
+                    )
                     or worker_id != target.attempts[0].worker_id
                 ):
                     raise ControllerError("Recovery actor differs from approval")
@@ -2252,8 +2265,9 @@ class PersistentTaskQueue:
         """Close the interrupted attempt without a fabricated Worker or review result."""
         task = snap.tasks[0]
         plan = grant.external_plan
-        recovery = plan.timeout_recovery
+        recovery = plan.recovery_authority
         attempt = task.attempts[0]
+        reason = "ADMINISTRATIVE_CLOSURE_UNKNOWN" if plan.administrative else "TIMEOUT"
         resume = recovery.action == "recover"
         if (
             task.current_attempt != 1
@@ -2278,8 +2292,8 @@ class PersistentTaskQueue:
             attempt = attempt.model_copy(
                 update={
                     "dispatch_stage": "INTERRUPTED",
-                    "failure_reason": "TIMEOUT",
-                    "completed_at": grant.record.issued_at,
+                    "failure_reason": reason,
+                    "completed_at": None if plan.administrative else grant.record.issued_at,
                 }
             )
         identity = {
@@ -2291,7 +2305,7 @@ class PersistentTaskQueue:
                 "attempts": (attempt,),
                 "status": QueuedTaskStatus.ELIGIBLE if resume else QueuedTaskStatus.BLOCKED,
                 "active_attempt_id": None,
-                "interruption_reason": "TIMEOUT",
+                "interruption_reason": reason,
                 "recovery_cleared_for_attempt": 2 if resume else None,
                 "contract_history": (*task.contract_history, task.contract),
                 "contract": task.contract.model_copy(update=identity),
