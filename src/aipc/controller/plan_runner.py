@@ -832,6 +832,7 @@ def _run_approved_plan(
     required_fixes: list[str] = []
     last_review_id: str | None = None
     last_report: dict[str, Any] = {}
+    contributors: set[str] = set()
 
     for attempt_num in range(2 if recovery else 1, max_outer_attempts + 1):
         _assert_no_unresolved_container_cleanup(
@@ -1243,12 +1244,16 @@ def _run_approved_plan(
                     raise ControllerError(
                         "External review Candidate no longer matches verified work"
                     )
+                contributors.update(receipt.contributing_sessions)
+                contributors.add(receipt.session_id)
             gate_decision = reviewer_gate.evaluate(
                 review_ctx,
                 expected_candidate_sha=candidate_sha,
                 worker_agent_id=worker_agent_name,
                 worker_provider_family=worker_family,
                 worker_session_id=receipt.session_id,
+                additional_excluded_sessions=tuple(sorted(contributors - {receipt.session_id})),
+                require_reported_model=external_plan is not None and identity is None,
                 inherited_chat_history=False,
                 read_only_sandbox=True,
                 explicit_binding_id=reviewer_binding_id,

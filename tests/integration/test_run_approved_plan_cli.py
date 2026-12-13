@@ -2841,7 +2841,7 @@ def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTO
         tmp_path,
         external_identity=_EXTERNAL_IDENTITIES[1],
         monkeypatch=monkeypatch,
-        identity_policy=policy,
+        identity_policy=None if assurance == "legacy" else policy,
     )
     spec = json.loads(path.read_bytes())
     spec.update(
@@ -2909,7 +2909,25 @@ def _v142a_verify(*args, **kwargs):
 
 
 @pytest.mark.parametrize(
-    "fault", ["ok", "agy", "strict", "wrong", "review-wrong", "review-missing"]
+    "fault",
+    [
+        "ok",
+        "agy",
+        "strict",
+        "wrong",
+        "review-wrong",
+        "review-missing",
+        "legacy-codex-ok",
+        "legacy-codex-missing",
+        "legacy-codex-wrong",
+        "legacy-codex-conflict",
+        "legacy-agy-ok",
+        "legacy-agy-missing",
+        "legacy-agy-wrong",
+        "legacy-agy-conflict",
+        "multi-pass",
+        "multi-reused",
+    ],
 )
 def test_v142a_native_policy(tmp_path, monkeypatch, fault):
     import asyncio
@@ -2917,12 +2935,14 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
 
     from aipc.review import subscription_reviewer_gate as gate
 
-    agy = fault in ("agy", "review-missing")
+    legacy = fault.startswith("legacy-")
+    multi = fault.startswith("multi-")
+    agy = fault in ("agy", "review-missing") or "-agy-" in fault
     path, repo, _, policy = _v142a_signed(
         tmp_path,
         monkeypatch,
         reviewer="gemini-antigravity" if agy else "codex",
-        assurance="STRICT" if fault == "strict" else "SELECTOR_BOUND",
+        assurance="legacy" if legacy else "STRICT" if fault == "strict" else "SELECTOR_BOUND",
     )
     calls = []
     request_ids = []
@@ -2936,17 +2956,23 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
     monkeypatch.setattr(gate, "_assemble_defensive_reviewer_prompt", prompt)
 
     async def fixture(*argv, **kwargs):
-        role = "worker" if not calls else "reviewer"
+        role = "worker" if not calls or (multi and len(calls) == 1) else "reviewer"
         calls.append(role)
         rule = policy[role]
-        assert len(calls) <= 2 and argv[0] == rule["executable"]
+        assert len(calls) <= 2 + int(multi) and argv[0] == rule["executable"]
         flag = "--model" if rule["provider"] != "codex" else "-m"
         assert argv[argv.index(flag) + 1] == rule["model"]
         if flag == "-m":
-            assert "--ignore-user-config" in argv
+            assert ("--ignore-user-config" in argv) == (not legacy)
         frames = _v142a_events()
         if role == "worker":
             _write_lf(repo / "src/app.py", "def add(a, b):\n    return a + b\n")
+            if legacy:
+                frames[0]["model"] = rule["model"]
+            if multi and len(calls) == 1:
+                _write_lf(repo / "src/app.py", "def add(a, b):\n    return b\n")
+            if multi and len(calls) == 2:
+                frames[0]["thread_id"] = "00000000-0000-4000-8000-000000000003"
             if fault == "wrong":
                 frames[0]["model"] = "gpt-5-codex"
         else:
@@ -2968,12 +2994,19 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
                 )
             )
             frames[0]["thread_id"] = "00000000-0000-4000-8000-000000000002"
+            if fault == "multi-reused":
+                frames[0]["thread_id"] = _v142a_events()[0]["thread_id"]
             frames[2]["item"]["text"] = answer
             if agy:
                 result = dict(status="SUCCESS", conversation_id="agy-actual", response=answer)
                 if fault == "agy":
                     result["model"] = rule["model"]
                 frames = [dict(event="result", result=result)]
+            if legacy and not fault.endswith("-missing"):
+                target = frames[0]["result"] if agy else frames[1]
+                target["model"] = "other" if fault.endswith("-wrong") else rule["model"]
+                if fault.endswith("-conflict"):
+                    frames[0]["model"] = "conflict"
             if fault == "review-wrong":
                 frames[1]["model"] = "different"
         data = "\n".join(map(json.dumps, frames)).encode()
@@ -2987,8 +3020,32 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
             run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
         assert calls == ["worker"]
         return
-    result = run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
-    assert calls == ["worker", "reviewer"]
+
+    def verify(*args, **kwargs):
+        receipt = _v142a_verify(*args, **kwargs)
+        if multi and len(calls) == 1:
+            return receipt.model_copy(
+                update={
+                    "exit_codes": (1,),
+                    "passed": False,
+                    "log_text": "FAILED add\n",
+                    "tests_summary": DomainTestSummary(total=1, passed=0, failed=1, skipped=0),
+                }
+            )
+        return receipt
+
+    result = run_approved_plan_lifecycle(path, cisl_verifier=verify)
+    assert calls == ["worker"] * (1 + int(multi)) + ["reviewer"]
+    if legacy:
+        assert result["worker_model"] == policy["worker"]["model"]
+        assert (result["gate_outcome"] == "PASS") == fault.endswith("-ok")
+        if fault.endswith("-ok"):
+            assert result["reviewer_model"] == policy["reviewer"]["model"]
+        return
+    if multi:
+        assert result["cisl_passes"] == 1
+        assert (result["gate_outcome"] == "PASS") == (fault == "multi-pass")
+        return
     assert result["worker_model"] == "UNVERIFIED"
     assert result["backend_model_verified"] is False
     if fault.startswith("review-"):
@@ -3058,3 +3115,24 @@ def _test_signed_checkpoint(path, policy, repo, checkpoint):
     owner._grant_digest = "a" * 64
     with pytest.raises(ControllerError, match="checkpoint identity"):
         replay()
+
+
+def test_v142a_agy_pin_between_qualification_and_binding(tmp_path, monkeypatch):
+    from aipc.adapters import subscription_worker as worker
+
+    exe = tmp_path / "agy.exe"
+    exe.write_bytes(b"qualified")
+    exe.chmod(0o755)
+    monkeypatch.setattr(worker, "find_agy_executable", lambda: exe)
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    report = _make_fake_qual_report().model_copy(
+        update={
+            "cli_executable": str(exe),
+            "cli_identity": (str(exe), digest),
+        }
+    )
+    args = ("gemini-antigravity", "gemini-4-hydrogen-medium", report)
+    assert worker.bind_subscription_worker(*args).keywords["binding"] == (exe, digest)
+    exe.write_bytes(b"replacement")
+    with pytest.raises(ControllerError):
+        worker.bind_subscription_worker(*args)

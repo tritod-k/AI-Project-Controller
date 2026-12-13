@@ -703,6 +703,7 @@ def test_cisl_mid_loop_restart_idempotency_no_double_charge(tmp_path: Path) -> N
     outcome = asyncio.run(auto_2.execute_worker_task(task))
     assert outcome.agent_result.status == AgentStatus.COMPLETED
     assert resumed_calls == 1
+    assert outcome.receipt.contributing_sessions == ("pass0", "pass2-resumed")
     assert len(invoked_prompts) + resumed_calls == 3
     assert outcome.receipt.inner_halt_reason == "INNER_VERIFICATION_PASSED"
     final_state = ledger.load(loaded_policy=policy, trust_context=trust_ctx)

@@ -835,6 +835,11 @@ def _reviewer_report(stdout, identity, session, provider):
                 raise ValueError("conflicting session")
             return reported
         values = [f["model"] for f in frames if "model" in f]
+        values.extend(
+            f["item"]["model"]
+            for f in frames
+            if isinstance(f.get("item"), dict) and "model" in f["item"]
+        )
         if provider == "agy":
             values.extend(
                 f["result"]["model"]
@@ -1166,7 +1171,7 @@ def qualified_reviewer_transport_factory(
     checked_exec = partial(
         _run_sanitized_subprocess_exec,
         executable_binding=(Path(pin[0]), pin[1]),
-        strict_output=policy is not None,
+        strict_output=True,
     )
     factory = build_cli_subscription_reviewer_transport_factory(
         subprocess_exec=checked_exec,
@@ -1261,6 +1266,7 @@ class IndependentSubscriptionReviewerGate:
         attempted_binding_ids: tuple[str, ...] = (),
         explicit_binding_id: str | None = None,
         additional_excluded_sessions: tuple[str, ...] = (),
+        require_reported_model: bool = False,
     ) -> SubscriptionReviewerGateDecision:
         """Execute independent subscription review, consensus check, and PhaseGate evaluation."""
         self._invocation_counts["gate_evaluations"] += 1
@@ -1676,7 +1682,12 @@ class IndependentSubscriptionReviewerGate:
         semantic_review = sub_reviewer.review(checked_ctx)
         recovering = getattr(checked_ctx, "recovery_approval_id", None) is not None
         require_native_session = (
-            bootstrap is not None or recovering or bool(checked_ctx.required_review_evidence)
+            bootstrap is not None
+            or recovering
+            or require_reported_model
+            or getattr(self.transport_factory, "signed_identity", None) is not None
+            or bool(additional_excluded_sessions)
+            or bool(checked_ctx.required_review_evidence)
         )
         has_completed_provider_response = semantic_review.verdict in ("PASS", "REVISE") or (
             semantic_review.verdict == "BLOCKED"
@@ -1694,6 +1705,10 @@ class IndependentSubscriptionReviewerGate:
             has_completed_provider_response or malformed_recovery_response
         ):
             actual_session = semantic_review.metadata.get("response_id")
+            reported = semantic_review.metadata.get("actual_model")
+            wrong_model = require_reported_model and (
+                not reported or reported == "UNVERIFIED" or reported != binding.model_id
+            )
             excluded_lower = {
                 session.casefold()
                 for session in (
@@ -1709,7 +1724,8 @@ class IndependentSubscriptionReviewerGate:
                 or actual_session.casefold() == reviewer_session_id.casefold()
             )
             if (
-                not isinstance(actual_session, str)
+                wrong_model
+                or not isinstance(actual_session, str)
                 or not actual_session.strip()
                 or is_synthetic
                 or actual_session.casefold() in excluded_lower
@@ -1731,8 +1747,12 @@ class IndependentSubscriptionReviewerGate:
                     read_only_sandbox=True,
                     inherited_chat_history=False,
                     gate_outcome="BLOCKED",
-                    rejection_code="SHARED_SESSION_REJECTED",
-                    reason=(
+                    rejection_code=(
+                        "REVIEWER_MALFORMED_OUTPUT" if wrong_model else "SHARED_SESSION_REJECTED"
+                    ),
+                    reason="External review lacks matching model evidence."
+                    if wrong_model
+                    else (
                         "External review requires a verified provider-observed "
                         "session identity distinct from worker, planner, and excluded sessions."
                     ),

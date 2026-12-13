@@ -297,6 +297,7 @@ class WorkerAutomationReceipt(CanonicalRecord):
     model_used: NonBlank  # Provider report only, or UNVERIFIED.
     backend_model_verified: Literal[False] = False
     identity_profile: dict[str, Any] | None = None
+    contributing_sessions: tuple[NonBlank, ...] = ()
     session_id: NonBlank
     candidate_worktree: NonBlank
     base_commit_sha: NonBlank
@@ -951,7 +952,12 @@ def bind_subscription_worker(provider, model, report) -> WorkerInvokerCallable:
         raise ControllerError("Unqualified Antigravity Worker executable")
     with exe.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return partial(invoke_antigravity_cli_worker, binding=(exe.resolve(), digest))
+    pin = report.cli_identity
+    if pin and pin != (str(exe.resolve()), digest):
+        raise ControllerError("Antigravity executable changed after qualification")
+    return partial(
+        invoke_antigravity_cli_worker, binding=(exe.resolve(), pin[1] if pin else digest)
+    )
 
 
 def _injected_transport(invoker: WorkerInvokerCallable | None) -> bool:
@@ -979,6 +985,8 @@ async def invoke_antigravity_cli_worker(
     from aipc.adapters.subscription_qualification import codex_binary_matches
 
     exe = find_agy_executable()
+    if identity and binding != (Path(identity.executable), identity.sha256):
+        raise ControllerError("Signed Worker executable binding mismatch")
     if binding is not None and (exe != binding[0] or not codex_binary_matches(binding)):
         raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
     if exe is None or not exe.is_file():
@@ -1134,6 +1142,13 @@ async def _owned_worker_cli(
     if os.name == "nt":
         exec_kwargs["creationflags"] = _CREATE_SUSPENDED
     try:
+        if identity:
+            from aipc.adapters.subscription_qualification import codex_binary_matches
+
+            if argv[0] != identity.executable or not codex_binary_matches(
+                (Path(identity.executable), identity.sha256)
+            ):
+                raise ControllerError("Worker executable changed before launch")
         proc = await asyncio.create_subprocess_exec(*argv, **exec_kwargs)
         owner = asyncio.current_task()
         owner.aipc_response_error = _UnresolvedWorkerResponse("WAITING_HUMAN: Worker response")
@@ -2448,6 +2463,7 @@ class AntigravitySubscriptionWorkerAutomation:
         inner_verifier_receipts: list[dict[str, Any]] = []
         inner_halt_reason: str | None = None
         inner_reservation_ids: list[str] = []
+        contributors: list[str] = []
 
         if not self._config.enable_cisl_inner_loop:
             ledger_pair: tuple[DurableRepairBudgetLedger, Any, PolicyTrustContext | None] | None = (
@@ -3003,6 +3019,8 @@ class AntigravitySubscriptionWorkerAutomation:
                         if pass_idx > 0:
                             inner_passes_attempted += 1
 
+                # Both fresh and authenticated restored passes contribute to this checkout.
+                contributors.append(inv_res.session_id)
                 files_changed, diff_text = self._collect_git_changes_and_diff(
                     worktree,
                     sanitized_env,
@@ -3522,6 +3540,7 @@ class AntigravitySubscriptionWorkerAutomation:
             inner_verifier_receipts=tuple(inner_verifier_receipts),
             inner_halt_reason=inner_halt_reason,
             inner_reservation_ids=tuple(inner_reservation_ids),
+            contributing_sessions=tuple(contributors),
         )
         if self._config.enable_cisl_inner_loop and candidate_sha != base_sha:
             from aipc.storage.json_store import write_json_atomic
@@ -3558,6 +3577,7 @@ class AntigravitySubscriptionWorkerAutomation:
         inner_verifier_receipts: tuple[dict[str, Any], ...] = (),
         inner_halt_reason: str | None = None,
         inner_reservation_ids: tuple[str, ...] = (),
+        contributing_sessions: tuple[str, ...] = (),
         forensic_violation_evidence_path: str | None = None,
     ) -> AutomatedWorkerOutcome:
         initial_receipt = WorkerAutomationReceipt(
@@ -3571,6 +3591,7 @@ class AntigravitySubscriptionWorkerAutomation:
             model_requested=self._config.model_requested,
             model_used=model_used,
             identity_profile=self._identity.model_dump(mode="json") if self._identity else None,
+            contributing_sessions=contributing_sessions,
             session_id=session_id,
             candidate_worktree=str(Path(self._config.candidate_worktree).resolve()),
             base_commit_sha=base_sha,
