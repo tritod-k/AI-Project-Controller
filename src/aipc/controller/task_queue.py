@@ -1393,10 +1393,14 @@ class PersistentTaskQueue:
         except Exception as exc:
             raise ControllerError(f"corrupted or invalid task queue state: {exc}") from exc
 
-    def _save(self, snapshot: TaskQueueSnapshot) -> None:
+    def _save(self, snapshot: TaskQueueSnapshot, *, dispatch_authority=None) -> None:
         payload = snapshot.model_dump(mode="json")
         assert_no_secrets(payload)
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        if dispatch_authority is not None:
+            from aipc.recovery.administrative import require_current
+
+            require_current(*dispatch_authority, before_dispatch=True)
         write_json_atomic(self._path, payload)
 
     def _refresh_eligibility(self, snapshot: TaskQueueSnapshot) -> TaskQueueSnapshot:
@@ -1750,10 +1754,13 @@ class PersistentTaskQueue:
 
             target = by_id[task_id]
             runtime_ctx = milestone_trust_context or self._milestone_trust_context
+            dispatch_authority = None
             if is_external_project_milestone(snap.milestone_id):
                 from aipc.controller.plan_runner import verify_external_checkout
 
                 plan = self._verify_external_snapshot(snap, runtime_ctx)
+                if plan.administrative:
+                    dispatch_authority = (plan, runtime_ctx)
                 verify_external_checkout(plan, target.last_candidate_sha or plan.base_commit_sha)
             strict_runtime = runtime_ctx is not None and runtime_ctx.expected_revision is not None
             if strict_runtime and runtime_source_sha is None:
@@ -2116,7 +2123,7 @@ class PersistentTaskQueue:
                     "interruption_reason": None,
                 }
             )
-            self._replace_task(snap, updated_target)
+            self._replace_task(snap, updated_target, dispatch_authority=dispatch_authority)
             return updated_target
 
     def capture_consumption_provenance(self, *, ledger, task_id):
@@ -3522,7 +3529,9 @@ class PersistentTaskQueue:
                 return item
         raise ControllerError(f"unknown task_id '{task_id}'")
 
-    def _replace_task(self, snap: TaskQueueSnapshot, updated: QueuedTaskRecord) -> None:
+    def _replace_task(
+        self, snap: TaskQueueSnapshot, updated: QueuedTaskRecord, *, dispatch_authority=None
+    ) -> None:
         replaced = tuple(
             updated if item.contract.task_id == updated.contract.task_id else item
             for item in snap.tasks
@@ -3530,7 +3539,10 @@ class PersistentTaskQueue:
         refreshed = self._refresh_eligibility(
             snap.model_copy(update={"tasks": replaced, "updated_at": self._clock()})
         )
-        self._save(refreshed)
+        if dispatch_authority is None:
+            self._save(refreshed)
+        else:
+            self._save(refreshed, dispatch_authority=dispatch_authority)
 
 
 class ConsistencyReconciliationResult(CanonicalRecord):

@@ -609,6 +609,7 @@ async def _run_sanitized_subprocess_exec(
     cleanup_timeout_seconds: float = 5.0,
     executable_binding: tuple[Path, str] | None = None,
     strict_output: bool = False,
+    before_launch: Callable[[], None] | None = None,
 ) -> tuple[int, str, str]:
     """Execute a sanitized subprocess without shell interpolation or inherited stdin."""
     assert_child_env_isolated(env)
@@ -635,6 +636,8 @@ async def _run_sanitized_subprocess_exec(
             argv[0] != str(executable_binding[0]) or not codex_binary_matches(executable_binding)
         ):
             raise LLMReviewError("response_identity")
+        if before_launch is not None:
+            before_launch()
         spawn_entered = True
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -1149,7 +1152,7 @@ def build_cli_subscription_reviewer_transport_factory(
 
 
 def qualified_reviewer_transport_factory(
-    report: ProviderRuntimeQualificationReport, *, policy=None
+    report: ProviderRuntimeQualificationReport, *, policy=None, before_launch=None
 ):
     """Keep the qualification-time path and digest until the actual read-only launch."""
     from functools import partial
@@ -1169,6 +1172,7 @@ def qualified_reviewer_transport_factory(
         _run_sanitized_subprocess_exec,
         executable_binding=(Path(pin[0]), pin[1]),
         strict_output=True,
+        before_launch=before_launch,
     )
     factory = build_cli_subscription_reviewer_transport_factory(
         subprocess_exec=checked_exec,

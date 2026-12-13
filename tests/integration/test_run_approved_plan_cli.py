@@ -4415,3 +4415,80 @@ def test_b17_worker_checkpoint_race(tmp_path, monkeypatch):
     with pytest.raises(ControllerError):
         run_approved_plan_lifecycle(path)
     assert artifact.read_bytes() == b"immutable" and calls == ["worker"]
+
+
+@pytest.mark.parametrize("cut", ["ledger", "queue", "reviewer"])
+@pytest.mark.parametrize("kind", ["containment", "grant"])
+def test_b19_expiry_during_dispatch(tmp_path, monkeypatch, cut, kind):
+    from aipc.controller import plan_runner, repair_budget, task_queue
+    from aipc.recovery import administrative as admin
+    from aipc.review import subscription_reviewer_gate as gate
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    load_grant = admin.load_and_verify_milestone_authorization
+    checkout = plan_runner.verify_external_checkout
+    binary_matches = gate.codex_binary_matches
+    before = []
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=11)
+
+    def expire():
+        assert not before
+        before.append(_b14_read(slot))
+        if kind == "containment":
+            monkeypatch.setattr(admin, "datetime", Later)
+        else:
+            monkeypatch.setattr(
+                admin,
+                "load_and_verify_milestone_authorization",
+                lambda auth: load_grant(auth, now=datetime.now(UTC) + timedelta(minutes=20)),
+            )
+
+    def slow_checkout(*args, **kwargs):
+        result = checkout(*args, **kwargs)
+        if not before:
+            expire()
+        return result
+
+    def slow_digest(pin):
+        result = binary_matches(pin)
+        assert result
+        if not before:
+            expire()
+        return result
+
+    if cut == "reviewer":
+        prompt = gate._assemble_defensive_reviewer_prompt
+
+        def prepare(request):
+            result = prompt(request)
+            monkeypatch.setattr(gate, "codex_binary_matches", slow_digest)
+            return result
+
+        monkeypatch.setattr(gate, "_assemble_defensive_reviewer_prompt", prepare)
+    else:
+        owner, method = (
+            (repair_budget.DurableRepairBudgetLedger, "reserve_attempt_budget")
+            if cut == "ledger"
+            else (task_queue.PersistentTaskQueue, "begin_dispatch")
+        )
+        native = getattr(owner, method)
+
+        def prepare_dispatch(*args, **kwargs):
+            monkeypatch.setattr(plan_runner, "verify_external_checkout", slow_checkout)
+            return native(*args, **kwargs)
+
+        monkeypatch.setattr(owner, method, prepare_dispatch)
+
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert calls == (["worker"] if cut == "reviewer" else [])
+    assert before == [_b14_read(slot)]
+    _, queue, ledger = before[0]
+    assert queue["tasks"][0]["current_attempt"] == (2 if cut == "reviewer" else 1)
+    assert ledger["milestone_worker_invocations_consumed"] == (2 if calls else 1)

@@ -1292,7 +1292,11 @@ def _run_approved_plan(
                 role_registry=reviewer_registry,
                 transport_factory=reviewer_transport_factory
                 or (
-                    qualified_reviewer_transport_factory(rev_report, policy=identity)
+                    qualified_reviewer_transport_factory(
+                        rev_report,
+                        policy=identity,
+                        **({"before_launch": check_continuation} if administrative else {}),
+                    )
                     if identity
                     else qualified_reviewer_transport_factory(rev_report)
                 ),

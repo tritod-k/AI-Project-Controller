@@ -860,6 +860,16 @@ class WorkerIdentityBlocked(RepairBudgetError):
     """Unresolved Worker evidence prohibits further dispatch."""
 
 
+def _write_dispatch_budget(path, updated, grant, policy):
+    """Keep the last check inside the lock, including failed dispatch rollback."""
+    payload = updated.model_dump(mode="json")
+    if grant and grant.external_plan and grant.external_plan.administrative:
+        from aipc.recovery.administrative import require_current
+
+        require_current(grant.external_plan, policy.milestone_trust_context, before_dispatch=True)
+    write_json_atomic(path, payload)
+
+
 def _guard_worker_identity(state, root_task, event_id, *, grant=None, policy=None):
     closed_claim = None
     if grant and grant.external_plan.administrative:
@@ -2797,7 +2807,7 @@ class DurableRepairBudgetLedger:
                     }
                 )
             )
-            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            _write_dispatch_budget(self._path, updated, grant, trust_context)
             return record
 
     def validate_consumption_provenance(
@@ -3643,7 +3653,10 @@ class DurableRepairBudgetLedger:
                     }
                 )
             )
-            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            if clean_reason == "atomic_dispatch_aborted_before_running":
+                _write_dispatch_budget(self._path, updated, grant, trust_context)
+            else:
+                write_json_atomic(self._path, updated.model_dump(mode="json"))
             return released
 
     def apply_extension_grant(
