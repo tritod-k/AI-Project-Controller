@@ -855,6 +855,8 @@ def _run_approved_plan(
     exclude_file.parent.mkdir(parents=True, exist_ok=True)
     existing_excl = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
     if ".aipc_cisl_test.log" not in existing_excl:
+        if administrative:
+            raise ControllerError("Administrative checkout changed after admission")
         exclude_file.write_text(
             existing_excl.rstrip("\n") + "\n.aipc_cisl_test.log\n", encoding="utf-8"
         )
@@ -935,7 +937,11 @@ def _run_approved_plan(
 
         # 3. Native Subscription Worker + C.6 Docker CISL inner verification & bounded correction
         worker_evidence_dir = layout.receipt_dir / f"{task_id}-worker-att-{attempt_num:02d}"
-        worker_evidence_dir.mkdir(parents=True, exist_ok=True)
+        if administrative:
+            from aipc.recovery.administrative import require_current
+
+            require_current(external_plan, auth_ctx, before_dispatch=True)
+        worker_evidence_dir.mkdir(parents=True, exist_ok=not administrative)
         worker_cfg = SubscriptionWorkerConfig(
             operating_profile="subscription_only",
             provider_id=worker_provider,  # type: ignore[arg-type]
@@ -1039,6 +1045,7 @@ def _run_approved_plan(
                 if not_cleanup_owner
                 else "CONTAINER_CLEANUP_UNRESOLVED"
             )
+            check_continuation()
             queue.record_attempt_outcome(
                 task_id,
                 candidate_sha=candidate_sha,
@@ -1049,6 +1056,7 @@ def _run_approved_plan(
                 gate_verdict="BLOCKED",
                 failure_reason=stop_code,
             )
+            check_continuation()
             proj_status = _transition_project_terminal(state_mgr, project_def, outcome="BLOCKED")
             status_md_path = render_current_status_md(
                 layout.project_root,
@@ -1134,6 +1142,7 @@ def _run_approved_plan(
                 gate_verdict="BLOCKED",
                 failure_reason=blocker,
             )
+            check_continuation()
             proj_status = _transition_project_terminal(state_mgr, project_def, outcome="BLOCKED")
             status_md_path = render_current_status_md(
                 layout.project_root,
@@ -1183,7 +1192,8 @@ def _run_approved_plan(
             if external_plan is not None:
                 raise ControllerError("Prior external Reviewer evidence cannot be replaced")
             shutil.rmtree(reviewer_evidence_dir)
-        reviewer_evidence_dir.mkdir(parents=True, exist_ok=True)
+        reviewer_evidence_dir.mkdir(parents=True, exist_ok=not administrative)
+        check_continuation()
 
         proj_state = state_mgr._update(
             project_def,
@@ -1194,8 +1204,12 @@ def _run_approved_plan(
 
         temp_test_log = repo_path / ".aipc_cisl_test.log"
         collected_dir = reviewer_evidence_dir / "collected_evidence"
+        temporary_owned = False
+        check_continuation()
         try:
-            temp_test_log.write_bytes(real_log_text.replace("\r\n", "\n").encode("utf-8"))
+            with temp_test_log.open("xb" if administrative else "wb") as stream:
+                temporary_owned = True
+                stream.write(real_log_text.replace("\r\n", "\n").encode("utf-8"))
             collector = EvidenceCollector(
                 EvidenceContext(run_id=proj_state.run_id, last_stable_checkpoint=attempt_base_sha)
             )
@@ -1203,7 +1217,7 @@ def _run_approved_plan(
                 task_req, agent_result, repo_path, collected_dir, native_docker=native_docker
             )
         finally:
-            if temp_test_log.exists():
+            if temporary_owned and temp_test_log.exists():
                 temp_test_log.unlink()
 
         manifest_dir = next(collected_dir.rglob("manifest.json")).parent.resolve()

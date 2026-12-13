@@ -413,16 +413,71 @@ def _intent(journal, auth, name):
     return intent
 
 
+def require_current(plan, auth, *, before_dispatch=False, before_review=False):
+    """Check the pinned decision and both clocks after potentially slow verification."""
+    grant = load_and_verify_milestone_authorization(auth)
+    d = plan.administrative
+    window = _read(d.evidence, d.incident_sha256)
+    root = plan.project_root / "runtime/audit/receipts"
+    original = _files(root / f"{plan.task_id}-worker-att-01")
+    _require(
+        original == {f"{plan.task_id}/": "directory", **window["prior_outputs"]},
+        "legacy evidence changed",
+    )
+    forbidden = ["review-att-01"]
+    if before_dispatch:
+        forbidden.append("worker-att-02")
+    if before_review:
+        task_dir = root / f"{plan.task_id}-worker-att-02" / plan.task_id
+        require_external_path(task_dir, label="active Worker evidence")
+    if before_dispatch or before_review:
+        forbidden.append("review-att-02")
+    for suffix in forbidden:
+        path = root / f"{plan.task_id}-{suffix}"
+        require_external_path(path, label="attempt evidence")
+        _require(not os.path.lexists(path), "conflicting attempt evidence")
+    end = grant.record.expires_at
+    now = datetime.now(UTC)
+    _require(
+        grant.external_plan == plan
+        and grant.record_sha256 == auth.expected_record_sha256
+        and grant.record.issued_at <= now < end
+        and datetime.fromisoformat(window["observed"])
+        <= now
+        < datetime.fromisoformat(window["valid_until"]),
+        "grant or containment expired",
+    )
+
+
+def retain_verification(plan, auth, reservation, folder, index, receipt):
+    """Evidence of work already done carries no permission to execute more work."""
+    from aipc.review.subscription_reviewer_gate import _write_json_exclusive_immutable
+
+    prefix = f"cisl_pass_{index:02d}"
+    data = dict(
+        grant=auth.expected_record_sha256,
+        task=plan.task_id,
+        attempt=2,
+        inner=index,
+        reservation=reservation.reservation_id,
+        claim=reservation.dispatch_claim_id,
+        checkpoint=file_hash(folder / f"{prefix}_checkpoint.json"),
+        receipt=receipt,
+    )
+    data["authentication"] = _mac(auth, data)
+    path = folder / f"{prefix}_verification.json"
+    require_external_path(path, label="CISL verification")
+    _write_json_exclusive_immutable(path, data)
+    _require(load_json(path) == data, "CISL verification readback failed")
+
+
 def verify_continuation(plan, auth):
     journal = _journal(plan)
     _predecessor(plan, auth, journal)
     intent = _intent(journal, auth, "continue")
     _require(intent.action == CONTINUE and intent.binding == _binding(plan), "invalid continuation")
-    _require(
-        load_and_verify_milestone_authorization(auth).record_sha256 == intent.grant,
-        "continuation grant expired or changed",
-    )
     check_window(plan)
+    require_current(plan, auth)
     return intent
 
 
@@ -445,6 +500,7 @@ def dispatch_guard(plan, auth, grant):
         "administrative continuation not committed",
     )
     verify_successor(plan)
+    require_current(plan, auth, before_dispatch=True)
 
 
 def _predecessor(plan, auth, journal):
@@ -638,9 +694,10 @@ def reconcile_administrative(grant, auth, spec, layout, project, queue, ledger, 
                 pin=os.environ["AIPC_APPROVED_PLAN_TRUST_SHA256"],
                 issued=grant.record.issued_at.isoformat(),
             )
-            journal.write(
-                path, _AdministrativeIntent(**details, authentication=_mac(auth, details))
-            )
+            prepared = _AdministrativeIntent(**details, authentication=_mac(auth, details))
+            _require(_observed(paths) == before and not os.path.lexists(path), "intent race")
+            require_current(plan, auth, before_dispatch=True)
+            journal.write(path, prepared)
             intent = _intent(journal, auth, name)
         writes = (
             lambda: manager.save(project, state),
@@ -660,10 +717,13 @@ def reconcile_administrative(grant, auth, spec, layout, project, queue, ledger, 
                 "authority or prefix changed",
             )
             _conditions(grant, auth, spec, layout, timeouts)
+            _require(_observed(paths) == _prefix(intent, order, index), "prefix race")
+            require_current(plan, auth, before_dispatch=True)
             writes[i]()
         _require(_observed(paths) == after, "administrative commit incomplete")
         _require(_intent(journal, auth, name) == intent, "intent readback conflict")
         check_window(plan)
+        require_current(plan, auth, before_dispatch=True)
         return d.action
 
 
@@ -691,4 +751,5 @@ def continued_claim(state, grant, auth, event_id):
             "unrelated administration event",
         )
         check_window(plan)
+        require_current(plan, auth, before_review=True)
     return d.claim

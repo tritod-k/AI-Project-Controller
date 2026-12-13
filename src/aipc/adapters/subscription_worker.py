@@ -978,6 +978,15 @@ def _injected_transport(invoker: WorkerInvokerCallable | None) -> bool:
     )
 
 
+def _administrative_execution(config):
+    auth = getattr(config, "milestone_trust_context", None)
+    if auth and auth.expected_revision == 3:
+        plan = load_and_verify_milestone_authorization(auth).external_plan
+        if plan and plan.administrative:
+            return plan
+    return None
+
+
 async def invoke_antigravity_cli_worker(
     task: TaskRequest,
     config: SubscriptionWorkerConfig,
@@ -1000,7 +1009,8 @@ async def invoke_antigravity_cli_worker(
     ev_dir.mkdir(parents=True, exist_ok=True)
     settings_path = ev_dir / "agy_worker_settings.json"
     rules = {"permissions": {"deny": list(DENY_RULES), "allow": list(ALLOW_RULES)}}
-    settings_path.write_text(json.dumps(rules), encoding="utf-8")
+    if not identity or _administrative_execution(config) is None:
+        settings_path.write_text(json.dumps(rules), encoding="utf-8")
     effort_args = ["--effort", config.reasoning_effort] if config.reasoning_effort else []
     argv = [
         str(exe),
@@ -1158,6 +1168,10 @@ async def _owned_worker_cli(
                 (Path(identity.executable), identity.sha256)
             ):
                 raise ControllerError("Worker executable changed before launch")
+            if plan := _administrative_execution(config):
+                from aipc.recovery.administrative import require_current
+
+                require_current(plan, config.milestone_trust_context, before_review=True)
         proc = await asyncio.create_subprocess_exec(*argv, **exec_kwargs)
         owner = asyncio.current_task()
         owner.aipc_response_error = _UnresolvedWorkerResponse("WAITING_HUMAN: Worker response")
@@ -1732,6 +1746,16 @@ class AntigravitySubscriptionWorkerAutomation:
             except OSError:
                 pass
 
+    _administrative = None
+
+    def _retain(self, path, text):
+        if self._administrative is None:
+            path.write_text(text, encoding="utf-8")
+            return
+        from aipc.review.subscription_reviewer_gate import _write_text_exclusive_no_symlink
+
+        _write_text_exclusive_no_symlink(path, text)
+
     def _write_retained_evidence(
         self,
         *,
@@ -1744,7 +1768,7 @@ class AntigravitySubscriptionWorkerAutomation:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         diff_file = out_dir / "git.diff"
-        diff_file.write_text(diff_text, encoding="utf-8")
+        self._retain(diff_file, diff_text)
         git_diff_path = str(diff_file)
 
         test_log_path: str | None = None
@@ -1757,7 +1781,7 @@ class AntigravitySubscriptionWorkerAutomation:
                     log_lines.append(cr.stdout)
                 if cr.stderr:
                     log_lines.append(cr.stderr)
-            test_log_file.write_text(_NL.join(log_lines) + _NL, encoding="utf-8")
+            self._retain(test_log_file, _NL.join(log_lines) + _NL)
             test_log_path = str(test_log_file)
 
         receipt_file = out_dir / "worker_receipt.json"
@@ -1768,9 +1792,9 @@ class AntigravitySubscriptionWorkerAutomation:
                 "receipt_json_path": str(receipt_file),
             }
         )
-        receipt_file.write_text(
+        self._retain(
+            receipt_file,
             json.dumps(updated_receipt.model_dump(mode="json"), indent=2, sort_keys=True),
-            encoding="utf-8",
         )
         return git_diff_path, test_log_path, str(receipt_file)
 
@@ -1816,10 +1840,7 @@ class AntigravitySubscriptionWorkerAutomation:
             "git_diff_text": diff_text,
             "file_hashes": file_hashes,
         }
-        forensic_file.write_text(
-            json.dumps(payload, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
+        self._retain(forensic_file, json.dumps(payload, indent=2, sort_keys=True))
         return str(forensic_file)
 
     @staticmethod
@@ -1904,7 +1925,7 @@ class AntigravitySubscriptionWorkerAutomation:
             payload["identity_tag"] = checkpoint_tag(
                 self._config.milestone_trust_context, self._grant_digest, payload
             )
-        ckpt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        self._retain(ckpt_file, json.dumps(payload, indent=2, sort_keys=True))
 
     def _restore_cisl_pass_checkpoint(
         self,
@@ -2225,13 +2246,15 @@ class AntigravitySubscriptionWorkerAutomation:
         if external and terminal is not None:
             raise MilestoneAuthorizationError("External Worker terminal replay is forbidden")
         admitted_sha = owner_turn = recovery_plan = None
-        administrative_plan = None
+        self._administrative = administrative_plan = None
 
         def check_window():
             if administrative_plan is not None:
-                from aipc.recovery.administrative import verify_continuation
+                from aipc.recovery.administrative import require_current, verify_continuation
 
-                verify_continuation(administrative_plan, self._config.milestone_trust_context)
+                auth = self._config.milestone_trust_context
+                verify_continuation(administrative_plan, auth)
+                require_current(administrative_plan, auth, before_review=True)
 
         if self._config.milestone_trust_context is None:
             if needs_external_trust:
@@ -2389,7 +2412,7 @@ class AntigravitySubscriptionWorkerAutomation:
                         from aipc.recovery.administrative import verify_successor
 
                         verify_successor(plan)
-                        administrative_plan = plan
+                        self._administrative = administrative_plan = plan
                         check_window()
                         selector = plan.identity_policy.worker
                         expected = selector.deadline, selector.provider, selector.model
@@ -2741,6 +2764,14 @@ class AntigravitySubscriptionWorkerAutomation:
             diff_text = ""
 
             for pass_idx in range(0, self._config.max_inner_correction_passes + 1):
+                if administrative_plan:
+                    folder = Path(self._config.evidence_output_dir)
+                    if not pass_idx and any(folder.iterdir()):
+                        raise ControllerError("Conflicting fresh Worker evidence")
+                    for suffix in ("checkpoint", "verification"):
+                        name = f"cisl_pass_{pass_idx:02d}_{suffix}.json"
+                        if os.path.lexists(folder / task.task_id / name):
+                            raise ControllerError("Conflicting Worker pass evidence")
                 check_window()
                 ev_id = f"cisl-inv-{task.task_id}-att-{task.attempt:02d}-pass-{pass_idx:02d}"
                 try:
@@ -3276,6 +3307,24 @@ class AntigravitySubscriptionWorkerAutomation:
                 check_window()
                 cisl_receipt = self._cisl_verifier(worktree, cisl_cmds, **cisl_kwargs)
                 inner_verifier_receipts.append(cisl_receipt.model_dump(mode="json"))
+                if administrative_plan:
+                    from aipc.recovery.administrative import retain_verification
+
+                    retain_verification(
+                        administrative_plan,
+                        self._config.milestone_trust_context,
+                        decision.reservation,
+                        folder / task.task_id,
+                        pass_idx,
+                        inner_verifier_receipts[-1],
+                    )
+                    if cisl_receipt.error_code == "CONTAINER_CLEANUP_UNRESOLVED":
+                        _persist_worker_unresolved_cleanup_markers(
+                            _canonical_cleanup_state_dirs_for_config(self._config),
+                            task=task,
+                            detail=cisl_receipt.log_text or cisl_receipt.error_code,
+                            cleanup_lease=self._cleanup_lease,
+                        )
                 check_window()
 
                 if cisl_receipt.error_code == "CONFIG_GUARD_VIOLATION":
@@ -3596,7 +3645,10 @@ class AntigravitySubscriptionWorkerAutomation:
         if self._config.enable_cisl_inner_loop and candidate_sha != base_sha:
             from aipc.storage.json_store import write_json_atomic
 
-            write_json_atomic(self._cisl_terminal_path(task), outcome.model_dump(mode="json"))
+            if administrative_plan:
+                self._retain(self._cisl_terminal_path(task), outcome.model_dump_json(indent=2))
+            else:
+                write_json_atomic(self._cisl_terminal_path(task), outcome.model_dump(mode="json"))
         return outcome
 
     def _build_outcome(

@@ -4221,3 +4221,196 @@ def test_b16_execution_expiry(tmp_path, monkeypatch, cut):
         run_approved_plan_lifecycle(path)
     assert _b14_read(slot) == (state, queue, ledger)
     assert len(calls) == (2 if cut == "inner" else 1)
+
+
+@pytest.mark.parametrize("continuing", [False, True])
+def test_b17_prior_evidence(tmp_path, monkeypatch, continuing):
+    if continuing:
+        original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    else:
+        original, slot = _legacy_b14(tmp_path, monkeypatch)
+        previous = None
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    receipts = slot.parents[2] / "audit/receipts"
+    saved = _b14_read(slot)
+    intent = slot / "administrative-01/operations" / ("continue.json" if previous else "close.json")
+    for name in ("review-att-01", "worker-att-02", "review-att-02"):
+        root = receipts / f"gas-aipc-001-{name}"
+        member = root / "gas-aipc-001/cisl_pass_00_checkpoint.json"
+        _write_lf(member, "pre-existing")
+        with pytest.raises(ControllerError, match="evidence"):
+            run_approved_plan_lifecycle(path)
+        assert member.read_bytes() == b"pre-existing"
+        assert not intent.exists() and saved == _b14_read(slot) and not calls
+        root.rename(tmp_path / name)
+
+
+@pytest.mark.parametrize("kind", ["grant", "containment"])
+@pytest.mark.parametrize("cut", [1, 2, 3, 4])
+def test_b17_slow_inventory(tmp_path, monkeypatch, kind, cut):
+    from aipc.recovery import administrative as admin
+
+    original, slot = _legacy_b14(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch)
+    before = _b14_read(slot)
+    partial_check = admin._partial
+    verify = admin.load_and_verify_milestone_authorization
+    visits = []
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=11)
+
+    def expired(auth):
+        return verify(auth, now=datetime.now(UTC) + timedelta(minutes=20))
+
+    def delay(plan):
+        result = partial_check(plan)
+        visits.append(1)
+        if len(visits) == cut:
+            if kind == "grant":
+                monkeypatch.setattr(admin, "load_and_verify_milestone_authorization", expired)
+            else:
+                monkeypatch.setattr(admin, "datetime", Later)
+        return result
+
+    monkeypatch.setattr(admin, "_partial", delay)
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert len(visits) == cut
+    assert (slot / "administrative-01/operations/close.json").exists() == (cut > 1)
+    after = _b14_read(slot)
+    assert [a != b for a, b in zip(after, before, strict=True)] == [cut > 2, cut > 3, False]
+    assert after[2]["milestone_worker_invocations_consumed"] == 1
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_b17_cisl_expiry_receipt(tmp_path, monkeypatch, failure):
+    from aipc.controller import plan_runner
+    from aipc.recovery import administrative as admin
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    returned = []
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=11)
+
+    def expire(*args, **kwargs):
+        receipt = _v142a_verify(*args, **kwargs)
+        if failure:
+            receipt = receipt.model_copy(
+                update=dict(
+                    passed=False,
+                    exit_codes=(1,),
+                    error_code="CONTAINER_CLEANUP_UNRESOLVED",
+                    log_text="fixture cleanup incomplete",
+                )
+            )
+        returned.append(receipt.model_dump(mode="json"))
+        monkeypatch.setattr(admin, "datetime", Later)
+        return receipt
+
+    monkeypatch.setattr(plan_runner, "run_cisl_container_snapshot_verifier", expire)
+    with pytest.raises(ControllerError, match="containment"):
+        run_approved_plan_lifecycle(path)
+    folder = slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-02/gas-aipc-001"
+    artifact = folder / "cisl_pass_00_verification.json"
+    payload = artifact.read_bytes()
+    data = json.loads(payload)
+    auth = MilestoneAuthorizationTrustContext.model_validate(
+        json.loads(path.read_bytes())["milestone_trust_context"]
+    )
+    assert data.pop("authentication") == admin._mac(auth, data)
+    assert data["receipt"] == returned[0]
+    assert data["grant"] == auth.expected_record_sha256
+    assert data["checkpoint"] == _b14_digest(folder / "cisl_pass_00_checkpoint.json")
+    saved = _b14_read(slot)
+    assert saved[2]["milestone_worker_invocations_consumed"] == 2
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert calls == ["worker"] and saved == _b14_read(slot)
+    assert artifact.read_bytes() == payload
+
+
+@pytest.mark.parametrize("fault", ["race", "grant", "containment"])
+def test_b17_before_dispatch(tmp_path, monkeypatch, fault):
+    from aipc.recovery import administrative as admin
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    real_dispatch = admin.dispatch_guard
+    verify = admin.verify_successor
+    load = admin.load_and_verify_milestone_authorization
+    unexpected = slot.parents[2] / "audit/receipts/gas-aipc-001-review-att-02"
+    snapshots = []
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=11)
+
+    def delay(plan):
+        verify(plan)
+        if fault == "race":
+            _write_lf(unexpected / "foreign", "untouched")
+        elif fault == "grant":
+
+            def expired(auth):
+                return load(auth, now=datetime.now(UTC) + timedelta(minutes=20))
+
+            patch.setattr(admin, "load_and_verify_milestone_authorization", expired)
+        else:
+            patch.setattr(admin, "datetime", Later)
+
+    def dispatch(*args):
+        snapshots.append(_b14_read(slot))
+        patch.setattr(admin, "verify_successor", delay)
+        return real_dispatch(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(admin, "dispatch_guard", dispatch)
+        with pytest.raises(ControllerError):
+            run_approved_plan_lifecycle(path)
+    assert snapshots == [_b14_read(slot)]
+    assert not calls and snapshots[0][2]["milestone_worker_invocations_consumed"] == 1
+    if fault == "race":
+        with pytest.raises(ControllerError, match="evidence"):
+            run_approved_plan_lifecycle(path)
+        assert not calls and snapshots == [_b14_read(slot)]
+        assert (unexpected / "foreign").read_bytes() == b"untouched"
+        unexpected.rename(tmp_path / "foreign")
+        assert run_approved_plan_lifecycle(path)["gate_outcome"] == "PASS"
+        assert calls == ["worker", "reviewer"]
+
+
+def test_b17_worker_checkpoint_race(tmp_path, monkeypatch):
+    from aipc.adapters import subscription_worker as worker
+    from aipc.review.subscription_reviewer_gate import SubscriptionReviewerGateError
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    adapter = worker.AntigravitySubscriptionWorkerAutomation
+    write = adapter._save_cisl_pass_checkpoint
+    folder = slot.parents[2] / "audit/receipts/gas-aipc-001-worker-att-02/gas-aipc-001"
+    artifact = folder / "cisl_pass_00_checkpoint.json"
+
+    def race(*args, **kwargs):
+        _write_lf(artifact, "immutable")
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_save_cisl_pass_checkpoint", race)
+    with pytest.raises(SubscriptionReviewerGateError, match="overwrite"):
+        run_approved_plan_lifecycle(path)
+    assert artifact.read_bytes() == b"immutable" and calls == ["worker"]
+    assert _b14_read(slot)[2]["milestone_worker_invocations_consumed"] == 2
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert artifact.read_bytes() == b"immutable" and calls == ["worker"]
