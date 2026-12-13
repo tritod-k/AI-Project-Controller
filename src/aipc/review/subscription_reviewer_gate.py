@@ -98,6 +98,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     ValidationError,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -169,6 +170,7 @@ from aipc.review.llm.models import (
     LLMReviewRequest,
     PTM2BootstrapReviewProposal,
     ReviewProposal,
+    _validate_review_timeout,
 )
 from aipc.review.llm.request import build_request
 from aipc.review.llm.reviewer import review_owns_process_cleanup
@@ -334,7 +336,8 @@ class SubscriptionReviewerGateConfig(CanonicalRecord):
     require_cross_provider_for_high_risk: StrictBool = True
     require_deterministic_objective_check: StrictBool = True
     reviewer_authority: NonBlank = "milestone-b-independent-subscription-reviewer"
-    timeout_seconds: StrictInt = Field(default=1800, ge=1, le=1800)
+    timeout_seconds: StrictInt = Field(default=60, ge=1, le=1800)
+    _timeout = field_validator("timeout_seconds")(_validate_review_timeout)
     max_prompt_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_output_bytes: StrictInt = Field(default=65536, ge=1024, le=524288)
     max_provider_invocations: Literal[1] | None = None

@@ -157,6 +157,8 @@ def _setup_fixture(
     strict_docker_image: str | None = None,
     multi_phase: bool = False,
     continuation: bool = False,
+    test_limits: dict[str, int] | None = None,
+    attempt_cap: int | None = None,
 ) -> tuple[Path, Path, Path]:
     repo = tmp_path / "repo"
     if not continuation:
@@ -340,6 +342,7 @@ def _setup_fixture(
                 max_attempts * 2 if external_aggregate_limit is None else external_aggregate_limit
             ),
         )
+        raw_rec["budget_limits"].update(test_limits or {})
     signed = sign_approval_record_hmac(
         raw_rec, hmac_key_path, forbidden_roots=(repo.resolve(), stable_root.resolve())
     )
@@ -403,7 +406,7 @@ def _setup_fixture(
                 objective="Add multiply(a, b) to src/app.py and test it.",
                 in_scope=in_scope,
                 validation_commands=validation_commands,
-                max_attempts=max_attempts,
+                max_attempts=max_attempts if attempt_cap is None else attempt_cap,
                 approval_id=approval_id,
                 approval_evidence_path=str(record_path.resolve()),
             ),
@@ -1276,9 +1279,10 @@ def test_v142_role_deadlines(settings, expected):
     before = json.dumps(settings)
     assert plan_runner.operational_timeouts(settings) == expected
     assert json.dumps(settings) == before
-    assert SubscriptionReviewerGateConfig.model_fields["timeout_seconds"].default == 1800
-    cfg = LLMReviewerConfig(reviewer_id="review", provider="codex", model="m", timeout_seconds=1800)
-    assert cfg.timeout_seconds == 1800
+    assert SubscriptionReviewerGateConfig.model_fields["timeout_seconds"].default == 60
+    assert (
+        LLMReviewerConfig(reviewer_id="review", provider="codex", model="m").timeout_seconds == 60
+    )
 
 
 @pytest.mark.parametrize("value", [0, 1801, -1, True, 1.5, "1800", None])
@@ -1351,7 +1355,7 @@ def _synthetic_providers(monkeypatch):
     monkeypatch.setattr(runner, "qualify_all_subscription_runtimes", lambda **_: suite)
 
 
-def _interrupt_owned(path, monkeypatch, *, write=True):
+def _interrupt_owned(path, monkeypatch, *, write=True, report=None):
     import sys
 
     from aipc.adapters.subscription_worker import _owned_worker_cli
@@ -1377,7 +1381,7 @@ def _interrupt_owned(path, monkeypatch, *, write=True):
 
     with pytest.raises(AgentTimeoutError):
         run_approved_plan_lifecycle(
-            path, qualification_report=_make_fake_qual_report(), worker_invoker=invoke
+            path, qualification_report=report or _make_fake_qual_report(), worker_invoker=invoke
         )
     incident = json.loads((state / "interruption-01.json").read_bytes())
     assert incident["termination"] == "REAPED"
@@ -1788,7 +1792,8 @@ def test_v142_codex_binary_required_before_settlement(tmp_path, monkeypatch, pro
         qualification, "_codex_package_binding", lambda: (exe, hashlib.sha256(b"").hexdigest())
     )
     monkeypatch.setattr(
-        plan_runner, "invoke_codex_cli_worker", lambda *_a, **_k: pytest.fail("launch")
+        "aipc.adapters.subscription_worker.invoke_codex_cli_worker",
+        lambda *_a, **_k: pytest.fail("launch"),
     )
     files = [
         slot / "canonical_queue.json",
@@ -1972,3 +1977,413 @@ def test_v142_codex_package_metadata(tmp_path, monkeypatch):
     package.version = version
     package.files = []
     assert qualification.qualified_codex_worker(report, model) is None
+
+
+def _catalog_v142(tmp_path, monkeypatch, **options):
+    path, repo, _ = _setup_fixture(
+        tmp_path,
+        external_identity=_EXTERNAL_IDENTITIES[1],
+        max_attempts=2,
+        multi_phase=True,
+        monkeypatch=monkeypatch,
+        **options,
+    )
+    _synthetic_providers(monkeypatch)
+    return path, repo
+
+
+def _race_recovery(path, role):
+    import time
+
+    from aipc.project.workspace_git_checkpoint import WorkspaceGitQuiescenceError
+
+    _synthetic_providers(pytest.MonkeyPatch())
+    started = path.with_suffix(".started")
+    rejected = path.with_suffix(".rejected")
+
+    def wait_for(flag):
+        deadline = time.monotonic() + 75
+        while not flag.exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"barrier timeout {flag}")
+            time.sleep(0.05)
+
+    async def stop_after_claim(task, config, env, model):
+        assert role == "owner" and config.provider_id == "codex"
+        started.touch(exist_ok=False)
+        wait_for(rejected)
+        raise RuntimeError("controlled stop after claim")
+
+    if role == "contender":
+        wait_for(started)
+        with pytest.raises(WorkspaceGitQuiescenceError, match="exclusive controller lock"):
+            run_approved_plan_lifecycle(path, worker_invoker=stop_after_claim)
+        rejected.touch(exist_ok=False)
+    else:
+        from aipc.domain.errors import AgentError
+
+        with pytest.raises(AgentError, match="Non-retryable operational execution failure"):
+            run_approved_plan_lifecycle(path, worker_invoker=stop_after_claim)
+
+
+def test_v142_two_process_recovery_single_claim(tmp_path, monkeypatch):
+    import sys
+
+    path, _ = _catalog_v142(tmp_path, monkeypatch)
+    path, slot = _interrupt_owned(path, monkeypatch)
+    revision = _recovery_revision(path, slot, monkeypatch)
+    command = [
+        sys.executable,
+        "-B",
+        "-m",
+        "tools.sanitized_exec",
+        sys.executable,
+        "-B",
+        "-c",
+        "import runpy, sys\nfrom pathlib import Path\n"
+        "runpy.run_path(sys.argv[1])['_race_recovery'](Path(sys.argv[2]),sys.argv[3])",
+        str(Path(__file__).resolve()),
+        str(revision),
+    ]
+    with (
+        subprocess.Popen([*command, "contender"], stderr=subprocess.PIPE) as contender,
+        subprocess.Popen([*command, "owner"], stderr=subprocess.PIPE) as owner,
+    ):
+        errors = [child.communicate(timeout=135)[1] for child in (contender, owner)]
+        assert (owner.returncode, contender.returncode) == (0, 0), errors
+    ledger = slot / "repair_budget_ledger.json"
+    before = ledger.read_bytes()
+    state = json.loads(before)
+    assert state["milestone_worker_invocations_consumed"] == 2
+    calls = [r for r in state["reservations"].values() if r["bucket"] == "RECOVERY_INVOCATION"]
+    assert len(calls) == 1 and calls[0]["dispatch_claim_id"]
+    attempts = json.loads((slot / "canonical_queue.json").read_bytes())["tasks"][0]["attempts"]
+    assert [row["provider"] for row in attempts] == ["gemini-antigravity", "codex"]
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(revision, worker_invoker=lambda *_: pytest.fail("duplicate"))
+    assert ledger.read_bytes() == before
+
+
+def test_v142_independent_recovery_counters(tmp_path, monkeypatch):
+    from aipc.controller import plan_runner, repair_budget
+
+    path, _ = _catalog_v142(tmp_path, monkeypatch)
+    path, slot = _interrupt_owned(path, monkeypatch)
+    revision = _recovery_revision(path, slot, monkeypatch)
+    spec = json.loads(revision.read_bytes())
+    grant = plan_runner.load_and_verify_milestone_authorization(
+        MilestoneAuthorizationTrustContext.model_validate(spec["milestone_trust_context"])
+    )
+    policy = plan_runner.load_policy_trust_context(
+        PolicyTrustContext.model_validate(spec["policy_trust_context"])
+    )
+    raw = slot / "repair_budget_ledger.json"
+    before = raw.read_bytes()
+    ledger = DurableRepairBudgetLedger(raw)
+    incident = json.loads((slot / "interruption-01.json").read_bytes())
+    project = partial(
+        ledger._timeout_postimage, grant=grant, interruption=incident, policy=policy, settled=False
+    )
+    # Positive control on the same interrupted operation. Never replace the persisted ledger.
+    state = repair_budget.RepairBudgetLedgerState.model_validate_json(before)
+    assert project(state).milestone_worker_invocations_consumed == 1
+    for cap in ("root", "global", "aggregate"):
+        data = json.loads(before)
+        root = data["registered_roots"][spec["task_id"]]
+        assert (
+            min(
+                root["worker_invocations_limit"],
+                data["milestone_worker_invocations_limit"],
+                data["global_worker_invocations_limit"],
+            )
+            > 1
+        )
+        if cap == "root":
+            root.update(
+                base_limit=0,
+                effective_limit=0,
+                max_inner_corrections_per_outer_attempt=0,
+                worker_invocations_limit=1,
+            )
+        elif cap == "global":
+            data["global_worker_invocations_consumed"] = data["global_worker_invocations_limit"]
+        else:
+            data["milestone_worker_invocations_limit"] = 1
+        data["state_digest"] = None
+        bounded = repair_budget._with_digest(
+            repair_budget.RepairBudgetLedgerState.model_validate(data)
+        )
+        with pytest.raises(RepairBudgetError, match="retained charge conflict"):
+            project(bounded)
+        assert raw.read_bytes() == before
+
+
+def test_v142_attempt_exhausted_without_other_exhaustion(tmp_path, monkeypatch):
+    path, _ = _catalog_v142(tmp_path, monkeypatch, attempt_cap=1)
+    path, slot = _interrupt_owned(path, monkeypatch)
+    revision = _recovery_revision(path, slot, monkeypatch)
+    ledger = slot / "repair_budget_ledger.json"
+    before = ledger.read_bytes()
+    with pytest.raises(ControllerError, match="attempt budget conflict"):
+        run_approved_plan_lifecycle(
+            revision, worker_invoker=lambda *_: pytest.fail("extra attempt")
+        )
+    assert before == ledger.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [{"independent_task_reviews": 1}, {"automatic_outer_repairs": 0}, {"cisl_corrections": 0}],
+)
+def test_v142_independent_role_admission(tmp_path, monkeypatch, limits):
+    # Native admission bounds every planned attempt before even the initial call.
+    if "cisl_corrections" not in limits:
+        with pytest.raises(ControllerError, match="External Queue differs from signed plan"):
+            _catalog_v142(tmp_path, monkeypatch, test_limits=limits)
+        assert not list(tmp_path.rglob("canonical_queue.json"))
+        return
+    path, _ = _catalog_v142(tmp_path, monkeypatch, test_limits=limits)
+    spec = json.loads(path.read_bytes())
+    spec.update(timeout_policy="v1.4.2")
+    if "cisl_corrections" in limits:
+        spec.update(max_inner_correction_passes=1)
+    _pin_v142(path, spec, monkeypatch)
+    with pytest.raises(ControllerError, match="signed limits"):
+        run_approved_plan_lifecycle(path, worker_invoker=lambda *_: pytest.fail("over budget"))
+    auth = spec["milestone_trust_context"]
+    slot = Path(auth["trusted_external_root"]) / "runtime/state/phases" / auth["required_phase_id"]
+    assert not json.loads((slot / "repair_budget_ledger.json").read_bytes())["reservations"]
+
+
+@pytest.mark.parametrize(
+    "target,exhausted",
+    [("gemini-antigravity", False), ("gemini-antigravity", True), ("codex", False)],
+)
+def test_v142_bound_target_recovery(tmp_path, monkeypatch, target, exhausted):
+    import asyncio
+
+    from aipc.adapters import subscription_qualification as qualification
+    from aipc.adapters import subscription_worker as worker
+    from aipc.controller import plan_runner
+    from aipc.review import subscription_reviewer_gate as gate
+    from aipc.review.llm.models import LLMReviewerConfig
+
+    path, repo = _catalog_v142(tmp_path, monkeypatch)
+    providers = plan_runner.qualify_all_subscription_runtimes().providers
+    models = {
+        "codex": "codex-subscription-default",
+        "gemini-antigravity": "gemini-4-hydrogen-medium",
+    }
+    origin = next(name for name in models if name != target)
+    spec = json.loads(path.read_bytes())
+    spec.update(worker_provider=origin, worker_model=models[origin])
+    _pin_v142(path, spec, monkeypatch)
+    path, slot = _interrupt_owned(path, monkeypatch, report=providers[origin])
+    route = dict(
+        worker_provider=target,
+        worker_model=models[target],
+        reviewer_provider=origin,
+        reviewer_model=models[origin],
+    )
+    revision = _recovery_revision(path, slot, monkeypatch, changes=route)
+    _pin_v142(revision, {**json.loads(revision.read_bytes()), **route}, monkeypatch)
+    exe = tmp_path / "offline.exe"
+    exe.touch()
+    exe.chmod(0o755)
+    monkeypatch.setattr(worker, "find_agy_executable", lambda: exe)
+    monkeypatch.setattr(
+        qualification, "_codex_package_binding", lambda: (exe, hashlib.sha256(b"").hexdigest())
+    )
+    metadata = {"cli_executable": str(exe)}
+    if target == "codex":
+        metadata.update(
+            sdk_version=qualification.CODEX_PINNED_SDK_VERSION,
+            runtime_version=qualification.CODEX_PINNED_SDK_VERSION,
+        )
+    if exhausted:
+        metadata.update(model_eligibility={models[target]: "QUOTA_EXHAUSTED"})
+    providers[target] = providers[target].model_copy(update=metadata)
+    launches, deadlines = [], []
+
+    async def offline(task, config, env, model, argv, ev_dir, *, codex=False):
+        launches.append((config.provider_id, model))
+        assert Path(argv[0]) == exe and task.timeout_seconds == 1800
+        assert codex == (target == "codex")
+        if not codex:
+            assert argv[argv.index("--print-timeout") + 1] == "1800s"
+        assert (repo / "src/app.py").read_bytes() == b"# pending\n"
+        _write_lf(
+            repo / "src/app.py",
+            "def add(a, b):\n    return a+b\n\ndef multiply(a, b):\n    return a*b\n",
+        )
+        raw = ev_dir / ("codex-offline.jsonl" if codex else "agy-offline.json")
+        _write_lf(raw, "{}\n")
+        return WorkerInvocationResponse(
+            session_id="sess-recovered",
+            model_used=model,
+            summary="Added multiply helper.",
+            raw_output_ref=str(raw),
+        )
+
+    monkeypatch.setattr(worker, "_owned_worker_cli", offline)
+    ledger = slot / "repair_budget_ledger.json"
+    if exhausted:
+        before = ledger.read_bytes()
+        with pytest.raises(ControllerError, match="Unqualified Antigravity"):
+            run_approved_plan_lifecycle(revision)
+        assert not launches and ledger.read_bytes() == before
+        assert not (slot / "timeout-recovery/operations/recover-01.json").exists()
+        return
+
+    def verify(*args, **kwargs):
+        return ContainerSnapshotVerificationReceipt(
+            container_image=kwargs["container_image"],
+            container_runtime="docker",
+            commands_executed=tuple(args[1]),
+            exit_codes=(0,),
+            passed=True,
+            log_text="2 passed in 0.05s\n",
+            tests_summary=DomainTestSummary(total=2, passed=2, failed=0, skipped=0),
+            host_git_diff_check_passed=True,
+            host_git_diff_output="",
+            pre_snapshot_hashes={},
+            post_snapshot_hashes={},
+            snapshot_immutable=True,
+        )
+
+    real_wait = asyncio.wait_for
+
+    async def observed_wait(fut, timeout):
+        if getattr(fut, "__qualname__", "").endswith("Reviewer.review"):
+            deadlines.append(timeout)
+        return await real_wait(fut, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", observed_wait)
+    cli = []
+
+    class Reviewer:
+        def __init__(self, config):
+            self.cfg = config
+
+        async def review(self, request):
+            config = self.cfg.llm_config
+            assert config.model == models[origin] and config.timeout_seconds == 1800
+            if origin == "gemini-antigravity":
+
+                async def probe(argv, cwd, env, stdin, timeout):
+                    cli.append((argv[argv.index("--print-timeout") + 1], timeout))
+                    return 0, json.dumps({"event": "result", "result": {"response": "ok"}}), ""
+
+                runner = gate._build_agy_cli_runner(
+                    self.cfg, subprocess_exec=probe, agy_executable=exe
+                )
+                await runner(request, {}, "offline")
+            payload = dict(
+                request_id=request.request_id,
+                verdict="PASS",
+                risks=[],
+                blocker=None,
+                criteria=[
+                    dict(
+                        criterion_id="ac-01",
+                        status="PASS",
+                        reason="Verified multiply.",
+                        evidence_ids=["test_log"],
+                        required_fix=None,
+                    )
+                ],
+            )
+            return LLMReviewRawResult(
+                request_id=request.request_id,
+                provider=config.provider,
+                response_id="resp-offline",
+                model=config.model,
+                status="completed",
+                payload=json.dumps(payload),
+                usage={},
+            )
+
+    result = run_approved_plan_lifecycle(
+        revision,
+        cisl_verifier=verify,
+        reviewer_transport_factory=lambda *args, **kw: Reviewer(args[1]),
+    )
+    assert result["gate_outcome"] == "PASS", result.get("terminal_blocker")
+    assert launches == [(target, models[target])] and deadlines == [1800]
+    if target == "codex":
+        assert cli == [("1800s", 1800)]
+    assert all(result[k] == v for k, v in route.items())
+    attempts = json.loads((slot / "canonical_queue.json").read_bytes())["tasks"][0]["attempts"]
+    assert [a["provider"] for a in attempts] == [origin, target]
+    assert attempts[0]["dispatch_stage"] == "INTERRUPTED" and attempts[1]["gate_verdict"] == "PASS"
+    assert json.loads(ledger.read_bytes())["milestone_worker_invocations_consumed"] == 2
+    with pytest.raises(ValueError):
+        LLMReviewerConfig(reviewer_id="review", provider="codex", model="m", timeout_seconds=1800)
+
+
+@pytest.mark.parametrize("fault", ["internal", "pin", "scope", "expiry", "legacy", "oversize"])
+def test_v142_version_is_not_authority(tmp_path, monkeypatch, fault):
+    if fault == "internal":
+        path, _, _ = _setup_fixture(tmp_path)
+    else:
+        path, _ = _catalog_v142(tmp_path, monkeypatch)
+    spec = json.loads(path.read_bytes())
+    auth = spec["milestone_trust_context"]
+    spec.update(timeout_policy="v1.4.2")
+    if fault == "scope":
+        spec["task_id"] = "outside-the-plan"
+    if fault == "legacy":
+        del spec["timeout_policy"]
+        spec.update(timeout_seconds=1201)
+    if fault == "oversize":
+        spec.update(reviewer_timeout_seconds=1801)
+    if fault == "expiry":
+        record_path = Path(auth["record_path"])
+        record = json.loads(record_path.read_bytes())
+        record["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        signed = sign_approval_record_hmac(record, Path(auth["hmac_key_path"]))
+        digest = hashlib.sha256(_write_lf(record_path, json.dumps(signed) + "\n")).hexdigest()
+        _write_lf(Path(f"{record_path}.sha256"), f"{digest}  {record_path.name}\n")
+        auth["expected_record_sha256"] = digest
+        spec["policy_trust_context"]["milestone_trust_context"] = auth
+    _pin_v142(path, spec, monkeypatch)
+    if fault == "pin":
+        path.write_bytes(path.read_bytes() + b"\n")
+    files = [
+        p
+        for name in ("canonical_queue.json", "repair_budget_ledger.json")
+        for p in tmp_path.rglob(name)
+    ]
+    before = [p.read_bytes() for p in files]
+    with pytest.raises((ControllerError, MilestoneAuthorizationError)) as refusal:
+        run_approved_plan_lifecycle(path, worker_invoker=lambda *_: pytest.fail("unauthorized"))
+    expected = {
+        "internal": "authenticated external",
+        "pin": "independent Controller pin",
+        "legacy": "Legacy Reviewer",
+        "expiry": "expired",
+        "oversize": "operational timeout",
+    }
+    if fault in expected:
+        assert expected[fault] in str(refusal.value)
+    assert len(files) >= 2 and before == [p.read_bytes() for p in files]
+
+
+def test_v142_qualified_executable_cannot_be_replaced(tmp_path, monkeypatch):
+    import asyncio
+
+    from aipc.adapters import subscription_worker as worker
+    from aipc.controller.errors import ProviderInterruption
+
+    exe = tmp_path / "offline.exe"
+    exe.touch()
+    exe.chmod(0o755)
+    monkeypatch.setattr(worker, "find_agy_executable", lambda: exe)
+    report = _make_fake_qual_report().model_copy(update={"cli_executable": str(exe)})
+    model = "gemini-4-hydrogen-medium"
+    invoke = worker.bind_subscription_worker("gemini-antigravity", model, report)
+    exe.write_bytes(b"replacement")
+    with pytest.raises(ProviderInterruption):
+        asyncio.run(invoke(None, None, {}, model))
+    with pytest.raises(ControllerError, match="Unsupported"):
+        worker.bind_subscription_worker("unknown", model, report)

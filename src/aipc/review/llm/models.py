@@ -1,5 +1,7 @@
 """Private reviewer contracts. These are not public communication schemas."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -13,6 +15,25 @@ from pydantic import (
 
 from aipc.domain.models import CanonicalRecord, NonBlank
 from aipc.review.models import Digest
+
+_approved_deadline: ContextVar[int | None] = ContextVar("approved_deadline", default=None)
+
+
+@contextmanager
+def _approved_reviewer_deadline(seconds: int):
+    """Limit extended validation to one admitted native review and its nested models."""
+    token = _approved_deadline.set(seconds)
+    try:
+        yield
+    finally:
+        _approved_deadline.reset(token)
+
+
+def _validate_review_timeout(value):
+    if value > 1200 and value != _approved_deadline.get():
+        raise ValueError("Reviewer timeout exceeds the generic 1200 second ceiling")
+    return value
+
 
 Identity = Annotated[
     str, StringConstraints(strict=True, min_length=1, max_length=128, pattern=r"\S")
@@ -33,6 +54,7 @@ class LLMReviewerConfig(CanonicalRecord):
         None
     )
     timeout_seconds: Annotated[float, Field(gt=0, le=1800)] = 60.0
+    _timeout = field_validator("timeout_seconds")(_validate_review_timeout)
     max_output_tokens: Annotated[StrictInt, Field(ge=128, le=8192)] = 4096
     store: StrictBool = False
     schema_retries: Annotated[StrictInt, Field(ge=0, le=2)] = 1

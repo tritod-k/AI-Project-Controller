@@ -918,6 +918,38 @@ def _terminate_worker_process_tree(
                 pass
 
 
+def bind_subscription_worker(provider, model, report) -> WorkerInvokerCallable:
+    """Bind only the requested qualified executable, before recovery can settle."""
+    from functools import partial
+
+    from aipc.adapters.subscription_qualification import qualified_codex_worker
+
+    if provider == "codex":
+        binding = qualified_codex_worker(report, model)
+        if binding is None:
+            raise ControllerError("Unqualified Codex Worker executable or unavailable subscription")
+        return partial(invoke_codex_cli_worker, binding=binding)
+    if provider != "gemini-antigravity":
+        raise ControllerError("Unsupported subscription Worker provider")
+    exe = find_agy_executable()
+    if (
+        report is None
+        or report.provider_id != provider
+        or report.auth_mode != "antigravity_subscription"
+        or not report.available
+        or not report.subscription_auth_present
+        or not evaluate_runtime_eligibility(report, role="worker", requested_model=model).eligible
+        or not report.cli_executable
+        or exe is None
+        or not exe.is_file()
+        or Path(report.cli_executable) != exe
+    ):
+        raise ControllerError("Unqualified Antigravity Worker executable")
+    with exe.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return partial(invoke_antigravity_cli_worker, binding=(exe.resolve(), digest))
+
+
 def _injected_transport(invoker: WorkerInvokerCallable | None) -> bool:
     """Only an out-of-band injected callable can opt into an output-free fixture."""
     from functools import partial
@@ -936,8 +968,14 @@ async def invoke_antigravity_cli_worker(
     config: SubscriptionWorkerConfig,
     env: Mapping[str, str],
     resolved_model: str,
+    *,
+    binding: tuple[Path, str] | None = None,
 ) -> WorkerInvocationResponse:
+    from aipc.adapters.subscription_qualification import codex_binary_matches
+
     exe = find_agy_executable()
+    if binding is not None and (exe != binding[0] or not codex_binary_matches(binding)):
+        raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
     if exe is None or not exe.is_file():
         raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
     ev_dir = Path(config.evidence_output_dir).resolve() / task.task_id

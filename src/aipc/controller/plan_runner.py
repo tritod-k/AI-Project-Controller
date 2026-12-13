@@ -46,7 +46,6 @@ from aipc.adapters.gemini.antigravity_transport import (
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
     evaluate_runtime_eligibility,
-    qualified_codex_worker,
     qualify_all_subscription_runtimes,
     to_runtime_observation,
 )
@@ -55,8 +54,7 @@ from aipc.adapters.subscription_worker import (
     SubscriptionWorkerConfig,
     WorkerAutomationReceipt,
     _guard_cleanup_marker_writes,
-    invoke_antigravity_cli_worker,
-    invoke_codex_cli_worker,
+    bind_subscription_worker,
 )
 from aipc.agents.role_registry import (
     RoleBasedModelRegistry,
@@ -516,6 +514,11 @@ def _run_approved_plan(
             }
         )
 
+    if external_plan is None and "timeout_policy" in spec:
+        raise ControllerError("Versioned timeout requires authenticated external execution")
+    worker_seconds, reviewer_seconds = operational_timeouts(spec)
+    if "timeout_policy" not in spec and not 1 <= reviewer_seconds <= 1200:
+        raise ControllerError("Legacy Reviewer timeout outside authorized bounds")
     loaded_policy = load_policy_trust_context(policy_ctx)
     ledger = DurableRepairBudgetLedger(layout.budget_ledger_path)
     queue = PersistentTaskQueue(
@@ -549,22 +552,18 @@ def _run_approved_plan(
         )
     suite_providers: dict[str, ProviderRuntimeQualificationReport] = {}
     qual_report = qualification_report
-    codex_binding = None
+    worker_provider = str(spec.get("worker_provider", "gemini-antigravity"))
+    worker_model = str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
     if (
         not completion_pending
         and (recovery is None or recovery.action == "recover")
-        and spec.get("worker_provider") == "codex"
         and worker_invoker is None
     ):
         if qual_report is None:
             suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
             suite_providers = dict(suite.providers)
-            qual_report = suite_providers.get("codex")
-        codex_binding = qualified_codex_worker(
-            qual_report, str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
-        )
-        if codex_binding is None:
-            raise ControllerError("Unqualified Codex Worker executable or unavailable subscription")
+            qual_report = suite_providers.get(worker_provider)
+        worker_invoker = bind_subscription_worker(worker_provider, worker_model, qual_report)
 
     if recovery is not None and not completion_pending:
         from aipc.recovery.external_timeout import reconcile_timeout
@@ -677,13 +676,10 @@ def _run_approved_plan(
         ):
             raise ControllerError("External phase requires previously completed dependencies")
 
-    worker_provider = str(spec.get("worker_provider", "gemini-antigravity"))
-    worker_model = str(spec.get("worker_model", "gemini-4-hydrogen-medium"))
     worker_agent_name = str(spec.get("worker_agent_name", "aipc-implementation-worker"))
     reviewer_provider = str(spec.get("reviewer_provider", "gemini-antigravity"))
     reviewer_model = str(spec.get("reviewer_model", "gemini-4-hydrogen-medium"))
     independence_policy = str(spec.get("reviewer_independence_policy", "prefer_cross_provider"))
-    worker_seconds, reviewer_seconds = operational_timeouts(spec)
     enable_cisl = bool(spec.get("enable_cisl", True))
     inner_default = external_limits.cisl_corrections if external_limits is not None else 1
     inner_limit = spec.get("max_inner_correction_passes", inner_default)
@@ -903,12 +899,7 @@ def _run_approved_plan(
         worker = AntigravitySubscriptionWorkerAutomation(
             worker_cfg,
             qualification_report=qual_report,
-            worker_invoker=worker_invoker
-            or (
-                partial(invoke_codex_cli_worker, binding=codex_binding)
-                if worker_provider == "codex"
-                else invoke_antigravity_cli_worker
-            ),
+            worker_invoker=worker_invoker,
             cisl_verifier=cisl_verifier,
             cleanup_lease=cleanup_lease,
         )
@@ -1191,45 +1182,50 @@ def _run_approved_plan(
         )
 
         # 6. Fresh, isolated, read-only Reviewer Gate
-        gate_cfg = SubscriptionReviewerGateConfig(
-            operating_profile="subscription_only",
-            candidate_worktree=str(repo_path),
-            evidence_output_dir=str(reviewer_evidence_dir.resolve()),
-            independence_policy=independence_policy,  # type: ignore[arg-type]
-            high_risk_change=False,
-            require_cross_provider_for_high_risk=False,
-            require_deterministic_objective_check=True,
-            reviewer_authority="aipc-native-fresh-readonly-reviewer",
-            timeout_seconds=reviewer_seconds,
-            max_prompt_bytes=131072,
-            max_output_bytes=65536,
-            # One transport call per external attempt. Admission has already bounded
-            # the total number of attempts by the signed review allowance.
-            max_provider_invocations=1 if external_plan is not None else None,
-            allow_api_key_fallback=False,
-        )
-        reviewer_gate = IndependentSubscriptionReviewerGate(
-            config=gate_cfg,
-            role_registry=reviewer_registry,
-            transport_factory=reviewer_transport_factory,
-            exclusive_receipt_creation=external_plan is not None,
-            durable_attempt_audit=True,
-        )
-        if external_plan is not None:
-            # Recheck current grant and registration before spending a review slot.
-            queue.load()
-            if _git_clean_run(repo_path, "rev-parse", "HEAD") != candidate_sha:
-                raise ControllerError("External review Candidate no longer matches verified work")
-        gate_decision = reviewer_gate.evaluate(
-            review_ctx,
-            expected_candidate_sha=candidate_sha,
-            worker_agent_id=worker_agent_name,
-            worker_provider_family=worker_family,
-            worker_session_id=receipt.session_id,
-            inherited_chat_history=False,
-            read_only_sandbox=True,
-            explicit_binding_id=reviewer_binding_id,
-        )
+        from aipc.review.llm.models import _approved_reviewer_deadline
+
+        with _approved_reviewer_deadline(reviewer_seconds):
+            gate_cfg = SubscriptionReviewerGateConfig(
+                operating_profile="subscription_only",
+                candidate_worktree=str(repo_path),
+                evidence_output_dir=str(reviewer_evidence_dir.resolve()),
+                independence_policy=independence_policy,  # type: ignore[arg-type]
+                high_risk_change=False,
+                require_cross_provider_for_high_risk=False,
+                require_deterministic_objective_check=True,
+                reviewer_authority="aipc-native-fresh-readonly-reviewer",
+                timeout_seconds=reviewer_seconds,
+                max_prompt_bytes=131072,
+                max_output_bytes=65536,
+                # One transport call per external attempt. Admission has already bounded
+                # the total number of attempts by the signed review allowance.
+                max_provider_invocations=1 if external_plan is not None else None,
+                allow_api_key_fallback=False,
+            )
+            reviewer_gate = IndependentSubscriptionReviewerGate(
+                config=gate_cfg,
+                role_registry=reviewer_registry,
+                transport_factory=reviewer_transport_factory,
+                exclusive_receipt_creation=external_plan is not None,
+                durable_attempt_audit=True,
+            )
+            if external_plan is not None:
+                # Recheck current grant and registration before spending a review slot.
+                queue.load()
+                if _git_clean_run(repo_path, "rev-parse", "HEAD") != candidate_sha:
+                    raise ControllerError(
+                        "External review Candidate no longer matches verified work"
+                    )
+            gate_decision = reviewer_gate.evaluate(
+                review_ctx,
+                expected_candidate_sha=candidate_sha,
+                worker_agent_id=worker_agent_name,
+                worker_provider_family=worker_family,
+                worker_session_id=receipt.session_id,
+                inherited_chat_history=False,
+                read_only_sandbox=True,
+                explicit_binding_id=reviewer_binding_id,
+            )
         for event, count in reviewer_gate.invocation_counts.items():
             reviewer_accounting[event] += count
         if external_plan is not None:
