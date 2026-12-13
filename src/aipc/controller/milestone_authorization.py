@@ -31,6 +31,7 @@ from aipc.controller.errors import ControllerError
 from aipc.domain.models import CanonicalRecord, NonBlank, PositiveInt
 from aipc.evidence.models import DockerCriterion
 from aipc.hardening.secrets import assert_no_secrets
+from aipc.provider_identity import IdentityPolicy
 from aipc.version.models import Identifier
 
 if TYPE_CHECKING:
@@ -533,6 +534,7 @@ class ExternalProjectBinding(CanonicalRecord):
 
 
 class ExternalProjectPlan(CanonicalRecord):
+    identity_policy: IdentityPolicy | None = None
     project_id: Identifier
     milestone_id: Identifier
     phase_id: Identifier
@@ -553,6 +555,8 @@ class ExternalProjectPlan(CanonicalRecord):
     @model_serializer(mode="wrap")
     def omit_absent_verification_requirements(self, handler):
         data = handler(self)
+        if self.identity_policy is None:
+            data.pop("identity_policy", None)
         if self.timeout_recovery is None:
             data.pop("timeout_recovery", None)
         if not self.docker_criteria:
@@ -1228,6 +1232,9 @@ def _verify_external_project_plan(
         plan_bytes = resolved_plan.read_bytes()
         if not hmac.compare_digest(hashlib.sha256(plan_bytes).hexdigest(), scope.plan_sha256):
             raise MilestoneAuthorizationError("External approved plan digest mismatch")
+        from aipc.storage.json_store import _invalid_constant, _unique_object
+
+        json.loads(plan_bytes, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
         plan = ExternalProjectPlan.model_validate_json(plan_bytes)
         if any(type(value) is not int for value in limits.values()):
             raise MilestoneAuthorizationError("External invocation limits must be integers")

@@ -608,6 +608,7 @@ async def _run_sanitized_subprocess_exec(
     on_launch: Callable[[], None] | None = None,
     cleanup_timeout_seconds: float = 5.0,
     executable_binding: tuple[Path, str] | None = None,
+    strict_output: bool = False,
 ) -> tuple[int, str, str]:
     """Execute a sanitized subprocess without shell interpolation or inherited stdin."""
     assert_child_env_isolated(env)
@@ -733,7 +734,7 @@ async def _run_sanitized_subprocess_exec(
         raise
     return (
         int(proc.returncode or 0),
-        (stdout_b or b"").decode("utf-8", errors="replace"),
+        (stdout_b or b"").decode("utf-8", errors="strict" if strict_output else "replace"),
         (stderr_b or b"").decode("utf-8", errors="replace"),
     )
 
@@ -804,7 +805,9 @@ def _codex_bootstrap_output(stdout: str) -> tuple[str, str]:
     messages: list[str] = []
     completed = False
     try:
-        for line in stdout.splitlines():
+        for line in stdout.split("\n"):
+            if not line.strip(" \t\r"):
+                continue
             event = json.loads(line)
             if event.get("type") == "thread.started":
                 threads.append(str(UUID(event["thread_id"])))
@@ -821,6 +824,32 @@ def _codex_bootstrap_output(stdout: str) -> tuple[str, str]:
         raise LLMReviewError("response_identity") from exc
 
 
+def _reviewer_report(stdout, identity, session, provider):
+    from aipc.provider_identity import frames_from
+
+    try:
+        frames = frames_from(stdout)
+        if identity:
+            actual, reported = identity.inspect_response(frames, "reviewer")
+            if actual != session:
+                raise ValueError("conflicting session")
+            return reported
+        values = [f["model"] for f in frames if "model" in f]
+        if provider == "agy":
+            values.extend(
+                f["result"]["model"]
+                for f in frames
+                if isinstance(f.get("result"), dict) and "model" in f["result"]
+            )
+        if not values:
+            return "UNVERIFIED"
+        if any(not isinstance(v, str) or not v.strip() or v != values[0] for v in values):
+            raise ValueError("ambiguous model")
+        return values[0]
+    except (TypeError, ValueError, KeyError) as exc:
+        raise LLMReviewError("response_identity") from exc
+
+
 def _build_codex_cli_runner(
     reviewer_config: SubscriptionReviewerConfig,
     *,
@@ -828,6 +857,7 @@ def _build_codex_cli_runner(
     additional_read_dirs: tuple[Path, ...] = (),
     codex_executable: Path | str | None = None,
     require_codex_session: bool = False,
+    identity=None,
     on_launch: Callable[[], None] | None = None,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
     """Build a fresh ephemeral read-only `codex exec` CLI runner for subscription review."""
@@ -894,6 +924,8 @@ def _build_codex_cli_runner(
             ]
             for add_dir in add_dirs:
                 argv.extend(["--add-dir", str(add_dir)])
+            if identity:
+                argv.extend(identity.codex_options())
             if effective_model is not None:
                 argv.extend(["-m", effective_model])
             if require_codex_session or request.manifest.bootstrap_author_id is not None:
@@ -927,7 +959,11 @@ def _build_codex_cli_runner(
             request_id=request.request_id,
             provider=reviewer_config.llm_config.provider,
             response_id=session_id,
-            model=reviewer_config.llm_config.model,
+            model=(
+                _reviewer_report(stdout_text, identity, session_id, "codex")
+                if require_codex_session
+                else "UNVERIFIED"
+            ),
             status="completed" if payload_text else "failed",
             payload=payload_text or None,
         )
@@ -941,6 +977,7 @@ def _build_agy_cli_runner(
     *,
     subprocess_exec: SubprocessExecCallable,
     agy_executable: Path | str | None = None,
+    identity=None,
     on_launch: Callable[[], None] | None = None,
 ) -> Callable[[LLMReviewRequest, Mapping[str, str], str], Awaitable[LLMReviewRawResult]]:
     """Build a fresh isolated read-only `--mode plan --sandbox` AGY CLI runner."""
@@ -1018,7 +1055,7 @@ def _build_agy_cli_runner(
 
         response_text = ""
         conv_id = None
-        for line in stdout_text.splitlines():
+        for line in stdout_text.split("\n"):
             if not line.strip():
                 continue
             try:
@@ -1036,7 +1073,7 @@ def _build_agy_cli_runner(
             request_id=request.request_id,
             provider=reviewer_config.llm_config.provider,
             response_id=conv_id,
-            model=reviewer_config.llm_config.model,
+            model=_reviewer_report(stdout_text, identity, conv_id, "agy"),
             status="completed" if payload_text else "failed",
             payload=payload_text or None,
         )
@@ -1052,6 +1089,7 @@ def build_cli_subscription_reviewer_transport_factory(
     codex_executable: Path | str | None = None,
     agy_executable: Path | str | None = None,
     require_codex_session: bool = False,
+    identity=None,
 ) -> TransportFactoryCallable:
     """Build a provider-neutral factory producing sanitized Codex/AGY CLI transports."""
     exec_fn = subprocess_exec or _run_sanitized_subprocess_exec
@@ -1076,6 +1114,7 @@ def build_cli_subscription_reviewer_transport_factory(
                     additional_read_dirs=additional_read_dirs,
                     codex_executable=codex_executable,
                     require_codex_session=require_codex_session,
+                    identity=identity,
                     on_launch=_notify_launch,
                 ),
             )
@@ -1094,6 +1133,7 @@ def build_cli_subscription_reviewer_transport_factory(
                     reviewer_config,
                     subprocess_exec=exec_fn,
                     agy_executable=agy_executable,
+                    identity=identity,
                     on_launch=_notify_agy_launch,
                 ),
             )
@@ -1106,7 +1146,9 @@ def build_cli_subscription_reviewer_transport_factory(
     return _factory
 
 
-def qualified_reviewer_transport_factory(report: ProviderRuntimeQualificationReport):
+def qualified_reviewer_transport_factory(
+    report: ProviderRuntimeQualificationReport, *, policy=None
+):
     """Keep the qualification-time path and digest until the actual read-only launch."""
     from functools import partial
 
@@ -1122,16 +1164,23 @@ def qualified_reviewer_transport_factory(report: ProviderRuntimeQualificationRep
     ):
         raise LLMReviewError("response_identity")
     checked_exec = partial(
-        _run_sanitized_subprocess_exec, executable_binding=(Path(pin[0]), pin[1])
+        _run_sanitized_subprocess_exec,
+        executable_binding=(Path(pin[0]), pin[1]),
+        strict_output=policy is not None,
     )
     factory = build_cli_subscription_reviewer_transport_factory(
         subprocess_exec=checked_exec,
         codex_executable=pin[0],
         agy_executable=pin[0],
         require_codex_session=True,
+        identity=policy.reviewer if policy else None,
     )
 
     def bound(binding, config):
+        if policy:
+            policy.reviewer.require_runtime(
+                report, binding.provider_id, binding.model_id, config.llm_config.timeout_seconds
+            )
         if (
             binding.provider_id != report.provider_id
             or binding.provider_family != report.provider_family
@@ -1141,6 +1190,7 @@ def qualified_reviewer_transport_factory(report: ProviderRuntimeQualificationRep
             raise LLMReviewError("response_identity")
         return factory(binding, config)
 
+    bound.signed_identity = policy
     return bound
 
 
@@ -1831,6 +1881,14 @@ class IndependentSubscriptionReviewerGate:
 
         merged_meta = dict(semantic_review.metadata)
         merged_meta.update(aggregated_review.metadata)
+        policy = getattr(self.transport_factory, "signed_identity", None)
+        if policy:
+            merged_meta["provider_identity"] = policy.evidence(
+                "reviewer",
+                semantic_review.metadata.get("review_request_id"),
+                reviewer_session_id,
+                semantic_review.metadata.get("actual_model") or "UNVERIFIED",
+            )
         merged_meta.update(
             {
                 "candidate_commit_sha": candidate_sha,

@@ -96,13 +96,13 @@ from aipc.hardening.env_isolation import (
 )
 from aipc.hardening.secrets import assert_no_secrets
 from aipc.normalization.validation import validate_agent_result
+from aipc.provider_identity import checkpoint_tag, frames_from
 from aipc.recovery.models import ProviderCondition
 from aipc.review.context import context_fingerprint, digest, review_provenance
 from aipc.review.errors import PhaseGateError, ReviewContextError
 from aipc.review.governance_policy import PolicyTrustContext
 from aipc.review.llm.subscription_transports import snapshot_candidate_workspace
 from aipc.review.reviewer import bind_review
-from aipc.storage.json_store import _invalid_constant, _unique_object
 
 _NL = chr(10)
 _BS = chr(92)
@@ -296,6 +296,7 @@ class WorkerAutomationReceipt(CanonicalRecord):
     model_requested: NonBlank
     model_used: NonBlank  # Provider report only, or UNVERIFIED.
     backend_model_verified: Literal[False] = False
+    identity_profile: dict[str, Any] | None = None
     session_id: NonBlank
     candidate_worktree: NonBlank
     base_commit_sha: NonBlank
@@ -973,6 +974,7 @@ async def invoke_antigravity_cli_worker(
     resolved_model: str,
     *,
     binding: tuple[Path, str] | None = None,
+    identity=None,
 ) -> WorkerInvocationResponse:
     from aipc.adapters.subscription_qualification import codex_binary_matches
 
@@ -1005,6 +1007,11 @@ async def invoke_antigravity_cli_worker(
         "-p",
         task.prompt,
     ]
+    if identity:
+        argv[argv.index("--settings") + 1] = json.dumps(rules)
+        return await _owned_worker_cli(
+            task, config, env, resolved_model, argv, ev_dir, identity=identity
+        )
     return await _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir)
 
 
@@ -1015,6 +1022,7 @@ async def invoke_codex_cli_worker(
     resolved_model: str,
     *,
     binding: tuple[Path, str] | None,
+    identity=None,
 ) -> WorkerInvocationResponse:
     from aipc.adapters.subscription_qualification import codex_binary_matches
     from aipc.hardening.env_isolation import assert_argv_no_credentials
@@ -1060,8 +1068,14 @@ async def invoke_codex_cli_worker(
         argv.extend(["-c", option])
     if resolved_model != "codex-subscription-default":
         argv.extend(["-m", resolved_model])
+    if identity:
+        argv.extend(identity.codex_options())
     argv.append("-")
     assert_argv_no_credentials(argv)
+    if identity:
+        return await _owned_worker_cli(
+            task, config, env, resolved_model, argv, ev_dir, codex=True, identity=identity
+        )
     return await _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, codex=True)
 
 
@@ -1081,19 +1095,33 @@ class _WorkerModelFailure(ControllerError):
     """A response with unresolved model identity cannot be retried."""
 
 
-def _check_worker_model(response, authorized, *, raw=None):
+def _check_worker_model(response, authorized, *, raw=None, identity=None):
     if response is None:
         return
     reported = getattr(response, "model_used", None)
+    if identity is not None:
+        if identity.model != authorized:
+            raise _WorkerModelFailure("Worker selector conflict")
+        if raw is not None:
+            try:
+                bound = identity.inspect_response(frames_from(raw), "worker")
+            except ValueError as exc:
+                raise _WorkerModelFailure("Invalid Worker model evidence") from exc
+            if bound != (response.session_id, reported):
+                raise _WorkerModelFailure("Worker model or session mismatch")
+        if reported == "UNVERIFIED" and identity.assurance == "SELECTOR_BOUND":
+            return
     if not reported or reported == "UNVERIFIED" or reported != authorized:
         raise _WorkerModelFailure("WAITING_HUMAN: Worker model missing or unauthorized")
     if raw is not None:
-        frames = [json.loads(line) for line in raw.splitlines() if line.lstrip().startswith(b"{")]
+        frames = frames_from(raw)
         if _reported_worker_model(frames) != authorized:
             raise _WorkerModelFailure("WAITING_HUMAN: Worker model inconsistent with raw output")
 
 
-async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, codex=False):
+async def _owned_worker_cli(
+    task, config, env, resolved_model, argv, ev_dir, *, codex=False, identity=None
+):
     job_obj = _WindowsKillOnCloseJob(strict=(os.name == "nt"))
     exec_kwargs: dict[str, Any] = {
         "cwd": str(Path(config.candidate_worktree).resolve()),
@@ -1145,7 +1173,7 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
     io = asyncio.create_task(
         proc.communicate(task.prompt.encode("utf-8")) if codex else proc.communicate()
     )
-    interrupted = False
+    confirmed = interrupted = False
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
             asyncio.shield(io),
@@ -1173,13 +1201,16 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
                     with (ev_dir / f"interrupted-{suffix}.bin").open("xb") as stream:
                         if stream.write(raw) != len(raw):
                             raise OSError("Incomplete interrupted output")
-                interrupted = in_flight and b"{" not in stdout_b and b"[" not in stdout_b
+                # Only a live child stopped by the watchdog with a fully drained, silent
+                # channel can yield the ordinary no-response timeout disposition.
+                interrupted = in_flight and bool(proc.returncode) and stdout_b == stderr_b == b""
             except TimeoutError:
                 interrupted = False
             finally:
                 transport = getattr(proc, "_transport", None)
                 if transport is not None and hasattr(transport, "close"):
                     transport.close()
+        confirmed = interrupted
         raise
     finally:
         try:
@@ -1187,14 +1218,18 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
                 _terminate_pid_tree(proc.pid, env, require_tree_kill=True, job_obj=job_obj)
         finally:
             job_obj.close()
-        if interrupted and proc.returncode is not None:
+        if confirmed and proc.returncode is not None:
             owner.aipc_reaped_pid = proc.pid
             owner.aipc_response_error = None
     try:
-        strict = dict(object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
-        events = [json.loads(x, **strict) for x in stdout_b.decode().splitlines() if x.strip()]
+        events = frames_from(stdout_b)
         observed_model = _reported_worker_model(events)
-        if observed_model == "UNVERIFIED" or observed_model != resolved_model:
+        try:
+            if identity:
+                observed_model = identity.reported(events)
+            elif observed_model == "UNVERIFIED" or observed_model != resolved_model:
+                raise ValueError("unverified identity")
+        except ValueError:
             owner.aipc_response_error = _WorkerModelFailure("WAITING_HUMAN: Worker model")
     finally:
         prefix, suffix = ("codex-", ".jsonl") if codex else ("agy-", ".json")
@@ -1205,6 +1240,10 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
                 raise OSError("Incomplete Worker output")
             raw_file = Path(stream.name)
     if codex:
+        if identity:
+            if isinstance(owner.aipc_response_error, _WorkerModelFailure):
+                raise owner.aipc_response_error
+            identity.inspect_response(events, "worker")
         threads = [e["thread_id"] for e in events if e.get("type") == "thread.started"]
         if (
             proc.returncode != 0
@@ -1228,7 +1267,7 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
             "RESOURCE_EXHAUSTED": ProviderCondition.QUOTA_EXHAUSTED,
             "RATE_LIMITED": ProviderCondition.RATE_LIMITED,
         }.get(payload["error"])
-        if condition:
+        if condition and not stderr_b:
             interruption = ProviderInterruption(condition, pre_start_clean=False)
             owner.aipc_response_error = None
             raise interruption
@@ -1236,6 +1275,12 @@ async def _owned_worker_cli(task, config, env, resolved_model, argv, ev_dir, *, 
         raise RuntimeError("Worker process failed")
     if payload.get("status") != "SUCCESS":
         raise RuntimeError(str(payload.get("error") or payload.get("response") or "agy failed"))
+    if identity:
+        if isinstance(owner.aipc_response_error, _WorkerModelFailure):
+            raise owner.aipc_response_error
+        identity.inspect_response(events, "worker")
+    if len(events) != 1 or payload.get("error"):
+        raise RuntimeError("Ambiguous Worker output")
     conv_id = (payload.get("conversation_id") or "").strip()
     if not conv_id:
         raise RuntimeError("agy worker output missing conversation_id")
@@ -1357,6 +1402,9 @@ class AntigravitySubscriptionWorkerAutomation:
     @property
     def config(self) -> SubscriptionWorkerConfig:
         return self._config
+
+    _identity = None
+    _grant_digest = None
 
     def _prepare_sanitized_env(self) -> dict[str, str]:
         env = build_sanitized_child_env(self._base_env)
@@ -1817,6 +1865,16 @@ class AntigravitySubscriptionWorkerAutomation:
             payload["injected_transport"] = True
         else:
             raise ControllerError("WAITING_HUMAN: missing native CISL output")
+        if self._identity:
+            _check_worker_model(
+                inv_res,
+                self._identity.model,
+                raw=Path(inv_res.raw_output_ref).read_bytes(),
+                identity=self._identity,
+            )
+            payload["identity_tag"] = checkpoint_tag(
+                self._config.milestone_trust_context, self._grant_digest, payload
+            )
         ckpt_file.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
     def _restore_cisl_pass_checkpoint(
@@ -1841,9 +1899,24 @@ class AntigravitySubscriptionWorkerAutomation:
         ckpt_file = ev_task_dir / f"cisl_pass_{pass_idx:02d}_checkpoint.json"
         if not ckpt_file.is_file():
             return None
-        payload = json.loads(ckpt_file.read_text(encoding="utf-8"))
+        from aipc.storage.json_store import _invalid_constant, _unique_object
+
+        payload = json.loads(
+            ckpt_file.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_constant,
+        )
         if not isinstance(payload, dict):
             return None
+        identity = getattr(self, "_identity", None)
+        if identity:
+            tag = payload.pop("identity_tag", None)
+            if tag != checkpoint_tag(
+                self._config.milestone_trust_context, self._grant_digest, payload
+            ):
+                raise ControllerError("Unverified Worker checkpoint identity")
+        elif "identity_tag" in payload:
+            raise ControllerError("Worker identity policy required")
         ckpt_res_id = payload.get("reservation_id")
         ckpt_claim_id = payload.get("dispatch_claim_id")
         if (
@@ -1899,6 +1972,7 @@ class AntigravitySubscriptionWorkerAutomation:
             inv_res,
             self._config.model_requested.strip(),
             raw=Path(ref).read_bytes() if ref else None,
+            identity=identity,
         )
         if validate_only:
             return inv_res
@@ -1931,6 +2005,12 @@ class AntigravitySubscriptionWorkerAutomation:
     ) -> WorkerInvocationResponse | None:
         async def _invoke() -> WorkerInvocationResponse:
             assert self._worker_invoker is not None
+            if self._identity:
+                response = await self._worker_invoker(
+                    task, self._config, sanitized_env, resolved_model, identity=self._identity
+                )
+                _check_worker_model(response, resolved_model, identity=self._identity)
+                return response
             return await self._worker_invoker(task, self._config, sanitized_env, resolved_model)
 
         fut = asyncio.ensure_future(_invoke())
@@ -2110,6 +2190,7 @@ class AntigravitySubscriptionWorkerAutomation:
             phase_id=task.phase_id,
             task_id=task.task_id,
         )
+        self._identity = self._grant_digest = None
         terminal = self._replay_cisl_terminal(task, worktree, sanitized_env)
         if external and terminal is not None:
             raise MilestoneAuthorizationError("External Worker terminal replay is forbidden")
@@ -2230,6 +2311,19 @@ class AntigravitySubscriptionWorkerAutomation:
                         raise MilestoneAuthorizationError(
                             "External Worker requires signed plan limits"
                         )
+                    if plan.identity_policy:
+                        self._identity = plan.identity_policy.worker
+                        self._grant_digest = verified_auth.record_sha256
+                        provider = self._config.provider_id
+                        self._identity.require_runtime(
+                            self._qualification_report,
+                            provider,
+                            self._config.model_requested,
+                            task.timeout_seconds,
+                        )
+                        self._worker_invoker = bind_subscription_worker(
+                            provider, self._identity.model, self._qualification_report
+                        )
                     expected_sha = (
                         plan.base_commit_sha
                         if task.attempt == 1 or plan.timeout_recovery is not None
@@ -2297,6 +2391,8 @@ class AntigravitySubscriptionWorkerAutomation:
         ):
             raise MilestoneAuthorizationError("Runtime checkout drifted from the approved baseline")
         resolved_model = self._verify_runtime_qualification(worktree_is_clean=worktree_is_clean)
+        if self._identity and resolved_model != self._identity.model:
+            raise ControllerError("Worker identity fallback denied")
         started_at = datetime.now(UTC)
         prompt_sha256 = hashlib.sha256(task.prompt.encode("utf-8")).hexdigest()
         prompt_excerpt = task.prompt.strip()[:200]
@@ -2416,7 +2512,7 @@ class AntigravitySubscriptionWorkerAutomation:
                     pre_snap=pre_snap,
                     base_sha=base_sha,
                 )
-                _check_worker_model(inv_res, resolved_model)
+                _check_worker_model(inv_res, resolved_model, identity=self._identity)
             except _UnresolvedWorkerResponse:
                 raise
             except Exception as exc:
@@ -2826,7 +2922,7 @@ class AntigravitySubscriptionWorkerAutomation:
                                 pre_snap=pre_snap,
                                 base_sha=base_sha,
                             )
-                            _check_worker_model(inv_res, resolved_model)
+                            _check_worker_model(inv_res, resolved_model, identity=self._identity)
                         except _UnresolvedWorkerResponse:
                             raise
                         except Exception as exc:
@@ -3474,6 +3570,7 @@ class AntigravitySubscriptionWorkerAutomation:
             prompt_excerpt=prompt_excerpt,
             model_requested=self._config.model_requested,
             model_used=model_used,
+            identity_profile=self._identity.model_dump(mode="json") if self._identity else None,
             session_id=session_id,
             candidate_worktree=str(Path(self._config.candidate_worktree).resolve()),
             base_commit_sha=base_sha,

@@ -1389,3 +1389,83 @@ def test_m05r_native_boundary(tmp_path, monkeypatch, codex, fault):
         )
     assert ledger.path.read_bytes() == snapshot and calls == [model]
     assert ledger.load(**ctx).milestone_worker_invocations_consumed == 1
+
+
+@pytest.mark.parametrize("codex", [True, False])
+@pytest.mark.parametrize("content", ["\u2028", "\u2029", "\u0085"])
+def test_v142a_lf(tmp_path, codex, content):
+    import os
+    import sys
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+
+    frames = (
+        [dict(type="thread.started", thread_id="real"), dict(type="turn.completed")]
+        if codex
+        else [dict(status="SUCCESS", conversation_id="real")]
+    )
+    frames[0].update(model="explicit", response=f"before{content}after")
+    data = "\r\n".join(json.dumps(f, ensure_ascii=False) for f in frames).encode()
+    argv = [sys.executable, "-B", "-c", f"import sys;sys.stdout.buffer.write({data!r})"]
+    response = asyncio.run(
+        worker._owned_worker_cli(
+            SimpleNamespace(prompt="fixture", timeout_seconds=20),
+            SimpleNamespace(candidate_worktree=str(tmp_path)),
+            dict(os.environ),
+            "explicit",
+            argv,
+            tmp_path,
+            codex=codex,
+        )
+    )
+    assert response.model_used == "explicit" and Path(response.raw_output_ref).read_bytes() == data
+
+
+@pytest.mark.parametrize("codex", [True, False])
+@pytest.mark.parametrize("data", [b"\xff", b'"partial', b"12", b'{"x":', b"fixture active\n", b""])
+def test_v142a_partial(tmp_path, monkeypatch, codex, data):
+    import sys
+
+    from aipc.adapters import subscription_worker as worker
+    from aipc.domain.errors import AgentTimeoutError
+
+    task, build, ledger, ctx = _m05_fixture(tmp_path)
+    task = task.model_copy(update={"timeout_seconds": 2})
+    child = f"import sys,time;sys.stdout.buffer.write({data!r});sys.stdout.flush();time.sleep(35)"
+    calls = []
+
+    async def invoke(request, cfg, env, model):
+        calls.append(model)
+        return await worker._owned_worker_cli(
+            request, cfg, env, model, [sys.executable, "-B", "-c", child], tmp_path, codex=codex
+        )
+
+    expected = worker.ControllerError if data else AgentTimeoutError
+    with pytest.raises(expected) as failure:
+        asyncio.run(build(invoke).execute_worker_task(task))
+    assert (tmp_path / "interrupted-stdout.bin").read_bytes() == data
+    state = ledger.load(**ctx)
+    (reservation,) = state.reservations.values()
+    assert state.milestone_worker_invocations_consumed == len(calls) == 1
+    if not data:
+        assert failure.value.reaped_pid and reservation.interruption_kind == "OPERATIONAL"
+        return
+    assert reservation.status == "RESERVED"
+    assert isinstance(failure.value, worker._UnresolvedWorkerResponse)
+    before = ledger.path.read_bytes()
+
+    async def never(*args):
+        pytest.fail("pending response retried")
+
+    _assert_unobserved(asyncio.run(build(never).execute_worker_task(task)))
+    with pytest.raises(RepairBudgetError, match="identity"):
+        ledger.reserve_attempt_budget(
+            **ctx,
+            task_id=task.task_id,
+            attempt_id="att-02",
+            attempt=2,
+            operation_id="fallback",
+            candidate_sha=reservation.candidate_sha,
+        )
+    assert ledger.path.read_bytes() == before

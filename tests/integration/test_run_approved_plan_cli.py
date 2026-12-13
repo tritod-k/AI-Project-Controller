@@ -159,6 +159,7 @@ def _setup_fixture(
     continuation: bool = False,
     test_limits: dict[str, int] | None = None,
     attempt_cap: int | None = None,
+    identity_policy=None,
 ) -> tuple[Path, Path, Path]:
     repo = tmp_path / "repo"
     if not continuation:
@@ -259,6 +260,8 @@ def _setup_fixture(
         "in_scope": list(in_scope),
         "validation_commands": validation_commands,
     }
+    if identity_policy is not None:
+        plan_payload["identity_policy"] = identity_policy
     if external_identity:
         plan_payload["external_project"] = {
             "projects_root": str(projects_root.resolve()),
@@ -1373,7 +1376,7 @@ def _interrupt_owned(path, monkeypatch, *, write=True, report=None):
         "import time,subprocess,sys,pathlib\n"
         "subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(60)'])\n"
         + ("pathlib.Path('src/app.py').write_bytes(b'# pending\\n')\n" if write else "")
-        + "print('fixture active',flush=True)\ntime.sleep(60)\n"
+        + "time.sleep(60)\n"  # No provider response before the owned deadline.
     )
 
     async def invoke(task, config, env, model):
@@ -1834,7 +1837,7 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
         if codex
         else worker.invoke_antigravity_cli_worker
     )
-    owner = SimpleNamespace(_config=config, _worker_invoker=invoker)
+    owner = SimpleNamespace(_config=config, _worker_invoker=invoker, _identity=None)
     adapter = worker.AntigravitySubscriptionWorkerAutomation
     outputs = []
     for index in range(2):
@@ -2525,7 +2528,7 @@ def test_v142_m04_worker_deadline(tmp_path, monkeypatch, seconds):
 
     monkeypatch.setattr(asyncio, "wait_for", watch)
     monkeypatch.setattr(worker, "_owned_worker_cli", capture)
-    owner = SimpleNamespace(_worker_invoker=invoke, _config=cfg, _active_tasks={})
+    owner = SimpleNamespace(_worker_invoker=invoke, _config=cfg, _active_tasks={}, _identity=None)
     asyncio.run(
         worker.AntigravitySubscriptionWorkerAutomation._invoke_worker_with_guards(
             owner,
@@ -2676,3 +2679,382 @@ def test_v142_m04_native_model_provenance(tmp_path, codex, reported):
     else:
         with pytest.raises(ControllerError, match="Worker model"):
             worker._check_worker_model(result, "approved", raw=raw)
+
+
+def _v142a_rule(path, **changes):
+    values = dict(
+        assurance="SELECTOR_BOUND",
+        provider="codex",
+        version="0.160.0",
+        model="gpt-5.3-codex",
+        executable=str(path),
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        deadline=600,
+    )
+    return values | changes
+
+
+def _v142a_events():
+    return [
+        {"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000001"},
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {"type": "agent_message", "id": "x", "text": "ok"}},
+        {
+            "type": "turn.completed",
+            "usage": dict(
+                input_tokens=2,
+                cached_input_tokens=0,
+                reasoning_output_tokens=0,
+                output_tokens=1,
+            ),
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "strict",
+        "present",
+        "wrong",
+        "null",
+        "conflict",
+        "default",
+        "alias",
+        "version",
+        "provider",
+        "literal",
+        "missing-session",
+        "duplicate",
+        "post",
+        "no-turn",
+        "mixed",
+        "failed",
+        "truncated",
+        "wrong-session",
+        "unknown-mode",
+        "bad-usage",
+        "bad-item",
+        "extra-message",
+        "item-model",
+    ],
+)
+def test_v142a_policy_contract(tmp_path, fault):
+    from aipc.provider_identity import RoleIdentity
+
+    exe = tmp_path / "cli"
+    exe.write_bytes(b"fixture")
+    rule = _v142a_rule(exe)
+    frames = _v142a_events()
+    if fault in ("default", "alias", "version", "provider", "unknown-mode"):
+        key, value = {
+            "default": ("model", "codex-subscription-default"),
+            "alias": ("model", "latest"),
+            "version": ("version", "0.159.0"),
+            "provider": ("provider", "gemini-antigravity"),
+            "unknown-mode": ("assurance", "AUTO"),
+        }[fault]
+        with pytest.raises(ValueError):
+            RoleIdentity.model_validate(rule | {key: value})
+        return
+    if fault == "strict":
+        rule["assurance"] = "STRICT"
+    obj = RoleIdentity.model_validate(rule)
+    if fault == "bad-usage":
+        frames[-1]["usage"]["input_tokens"] = True
+    if fault == "bad-item":
+        frames[2]["item"] = {}
+    if fault == "item-model":
+        frames[2]["item"]["model"] = "other"
+    if fault == "extra-message":
+        frames.insert(2, frames[2])
+    if fault in ("present", "conflict"):
+        frames[0]["model"] = obj.model
+    if fault in ("wrong", "conflict"):
+        frames[1]["model"] = "other"
+    if fault == "literal":
+        frames[1]["model"] = "UNVERIFIED"
+    if fault == "null":
+        frames[0]["model"] = None
+    if fault == "missing-session":
+        frames[0].pop("thread_id")
+    if fault == "wrong-session":
+        frames[0]["thread_id"] = "synthetic"
+    if fault == "duplicate":
+        frames.insert(1, frames[0])
+    if fault == "post":
+        frames.append(frames[-1])
+    if fault == "no-turn":
+        frames.pop(1)
+    if fault == "mixed":
+        frames.insert(2, {"status": "SUCCESS"})
+    if fault == "failed":
+        frames.insert(2, {"type": "turn.failed"})
+    if fault == "truncated":
+        frames.pop()
+    if fault in ("missing", "present"):
+        assert obj.inspect_response(frames, "worker") == (
+            frames[0]["thread_id"],
+            "UNVERIFIED" if fault == "missing" else obj.model,
+        )
+    else:
+        with pytest.raises(ValueError):
+            obj.inspect_response(frames, "worker")
+
+
+def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTOR_BOUND"):
+    from aipc.adapters import subscription_qualification as qual
+    from aipc.controller import plan_runner
+
+    exe = tmp_path / "codex.exe"
+    agy = tmp_path / "agy.exe"
+    for binary in (exe, agy):
+        binary.write_bytes(binary.name.encode())
+        binary.chmod(0o755)
+    _synthetic_providers(monkeypatch)
+    providers = plan_runner.qualify_all_subscription_runtimes().providers
+    worker = _v142a_rule(exe, assurance=assurance)
+    other = _v142a_rule(
+        agy,
+        assurance="STRICT",
+        provider="gemini-antigravity",
+        model="gemini-4-hydrogen-medium",
+        version="1.5.30",
+    )
+    review = other if reviewer != "codex" else worker
+    for rule in (worker, other):
+        provider = rule["provider"]
+        providers[provider] = providers[provider].model_copy(
+            update=dict(
+                runtime_version=rule["version"],
+                sdk_version=rule["version"] if provider == "codex" else None,
+                cli_executable=rule["executable"],
+                cli_identity=(rule["executable"], rule["sha256"]),
+                model_eligibility={rule["model"]: "QUALIFIED"},
+                supported_model_ids=(rule["model"],),
+            )
+        )
+    monkeypatch.setattr(qual, "_codex_package_binding", lambda: (exe, worker["sha256"]))
+    policy = dict(version="native-cli-v1", worker=worker, reviewer=review)
+    path, repo, plan = _setup_fixture(
+        tmp_path,
+        external_identity=_EXTERNAL_IDENTITIES[1],
+        monkeypatch=monkeypatch,
+        identity_policy=policy,
+    )
+    spec = json.loads(path.read_bytes())
+    spec.update(
+        worker_model=worker["model"],
+        worker_provider=worker["provider"],
+        reviewer_provider=reviewer,
+        reviewer_model=review["model"],
+        timeout_seconds=600,
+    )
+    _pin_v142(path, spec, monkeypatch)
+    return path, repo, plan, policy
+
+
+@pytest.mark.parametrize(
+    "fault", ["plan", "selector", "spec", "default", "reviewer", "deadline", "digest", "injection"]
+)
+def test_v142a_signed_before_spend(tmp_path, monkeypatch, fault):
+    import asyncio
+
+    from aipc.controller.milestone_authorization import MilestoneAuthorizationError
+
+    path, repo, plan, policy = _v142a_signed(tmp_path, monkeypatch)
+    spec = json.loads(path.read_bytes())
+    kw = {}
+    if fault == "plan":
+        plan.write_bytes(plan.read_bytes().replace(b"SELECTOR_BOUND", b"STRICT"))
+    if fault == "selector":
+        spec["worker_model"] = "gpt-5-codex"
+    if fault == "spec":
+        spec["identity_policy"] = policy
+    if fault == "default":
+        spec.pop("worker_model")
+    if fault == "reviewer":
+        spec["reviewer_model"] = "codex-subscription-default"
+    if fault == "deadline":
+        spec["timeout_seconds"] = 599
+    if fault == "digest":
+        Path(policy["worker"]["executable"]).write_bytes(b"replaced")
+    if fault == "injection":
+        kw["worker_invoker"] = object()
+    _pin_v142(path, spec, monkeypatch)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **k: pytest.fail("dispatch"))
+    with pytest.raises((ControllerError, MilestoneAuthorizationError)):
+        run_approved_plan_lifecycle(path, **kw)
+    assert not list(repo.rglob("worker_receipt.json"))
+    for ledger in tmp_path.rglob("repair_budget_ledger.json"):
+        assert json.loads(ledger.read_bytes())["milestone_worker_invocations_consumed"] == 0
+
+
+def _v142a_verify(*args, **kwargs):
+    return ContainerSnapshotVerificationReceipt(
+        container_image=kwargs["container_image"],
+        container_runtime="docker",
+        commands_executed=tuple(kwargs.get("commands", ("python3 -m pytest -q",))),
+        exit_codes=(0,),
+        passed=True,
+        log_text="2 passed in 0.05s\n",
+        tests_summary=DomainTestSummary(total=2, passed=2, failed=0, skipped=0),
+        host_git_diff_check_passed=True,
+        host_git_diff_output="",
+        pre_snapshot_hashes={},
+        post_snapshot_hashes={},
+        snapshot_immutable=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "agy", "strict", "wrong", "review-wrong", "review-missing"]
+)
+def test_v142a_native_policy(tmp_path, monkeypatch, fault):
+    import asyncio
+    import sys
+
+    from aipc.review import subscription_reviewer_gate as gate
+
+    agy = fault in ("agy", "review-missing")
+    path, repo, _, policy = _v142a_signed(
+        tmp_path,
+        monkeypatch,
+        reviewer="gemini-antigravity" if agy else "codex",
+        assurance="STRICT" if fault == "strict" else "SELECTOR_BOUND",
+    )
+    calls = []
+    request_ids = []
+    real_exec = asyncio.create_subprocess_exec
+    assemble = gate._assemble_defensive_reviewer_prompt
+
+    def prompt(req):
+        request_ids.append(req.request_id)
+        return assemble(req)
+
+    monkeypatch.setattr(gate, "_assemble_defensive_reviewer_prompt", prompt)
+
+    async def fixture(*argv, **kwargs):
+        role = "worker" if not calls else "reviewer"
+        calls.append(role)
+        rule = policy[role]
+        assert len(calls) <= 2 and argv[0] == rule["executable"]
+        flag = "--model" if rule["provider"] != "codex" else "-m"
+        assert argv[argv.index(flag) + 1] == rule["model"]
+        if flag == "-m":
+            assert "--ignore-user-config" in argv
+        frames = _v142a_events()
+        if role == "worker":
+            _write_lf(repo / "src/app.py", "def add(a, b):\n    return a + b\n")
+            if fault == "wrong":
+                frames[0]["model"] = "gpt-5-codex"
+        else:
+            answer = json.dumps(
+                dict(
+                    request_id=request_ids[-1],
+                    verdict="PASS",
+                    criteria=[
+                        dict(
+                            criterion_id="ac-01",
+                            status="PASS",
+                            reason="Verified fixture.",
+                            evidence_ids=["test_log"],
+                            required_fix=None,
+                        )
+                    ],
+                    risks=[],
+                    blocker=None,
+                )
+            )
+            frames[0]["thread_id"] = "00000000-0000-4000-8000-000000000002"
+            frames[2]["item"]["text"] = answer
+            if agy:
+                result = dict(status="SUCCESS", conversation_id="agy-actual", response=answer)
+                if fault == "agy":
+                    result["model"] = rule["model"]
+                frames = [dict(event="result", result=result)]
+            if fault == "review-wrong":
+                frames[1]["model"] = "different"
+        data = "\n".join(map(json.dumps, frames)).encode()
+        return await real_exec(
+            sys.executable, "-B", "-c", f"import sys;sys.stdout.buffer.write({data!r})", **kwargs
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fixture)
+    if fault in ("strict", "wrong"):
+        with pytest.raises(ControllerError, match="Worker model"):
+            run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+        assert calls == ["worker"]
+        return
+    result = run_approved_plan_lifecycle(path, cisl_verifier=_v142a_verify)
+    assert calls == ["worker", "reviewer"]
+    assert result["worker_model"] == "UNVERIFIED"
+    assert result["backend_model_verified"] is False
+    if fault.startswith("review-"):
+        assert result["gate_outcome"] != "PASS"
+        return
+    assert result["gate_outcome"] == "PASS"
+    assert result["reviewer_model"] == (
+        rule_name := (policy["reviewer"]["model"] if agy else "UNVERIFIED")
+    )
+    receipt = json.loads(Path(result["gate_receipt_path"]).read_bytes())
+    evidence = receipt["review_result"]["metadata"]["provider_identity"]
+    assert evidence["reported"] == rule_name
+    assert evidence["profile"] == policy["reviewer"]
+    assert evidence["invocation"] == request_ids[-1] and not evidence["backend_verified"]
+    checkpoint = next(tmp_path.rglob("cisl_pass_00_checkpoint.json"))
+    assert json.loads(checkpoint.read_bytes())["identity_tag"]
+    if fault == "ok":
+        _test_signed_checkpoint(path, policy, repo, checkpoint)
+
+
+def _test_signed_checkpoint(path, policy, repo, checkpoint):
+    from types import SimpleNamespace
+
+    from aipc.adapters import subscription_worker as worker
+    from aipc.controller import plan_runner
+    from aipc.provider_identity import RoleIdentity
+
+    ctx = MilestoneAuthorizationTrustContext.model_validate(
+        json.loads(path.read_bytes())["milestone_trust_context"]
+    )
+    rule = RoleIdentity.model_validate(policy["worker"])
+    owner = SimpleNamespace(
+        _identity=rule,
+        _grant_digest=plan_runner.load_and_verify_milestone_authorization(ctx).record_sha256,
+        _config=SimpleNamespace(
+            provider_id=rule.provider,
+            model_requested=rule.model,
+            evidence_output_dir=checkpoint.parent.parent,
+            milestone_trust_context=ctx,
+        ),
+    )
+    data = json.loads(checkpoint.read_bytes())
+    restore = worker.AntigravitySubscriptionWorkerAutomation._restore_cisl_pass_checkpoint
+
+    def replay():
+        return restore(
+            owner,
+            worktree=repo,
+            task_id=checkpoint.parent.name,
+            pass_idx=0,
+            expected_reservation_id=data["reservation_id"],
+            expected_claim_id=data["dispatch_claim_id"],
+            validate_only=True,
+        )
+
+    assert replay().model_used == "UNVERIFIED"
+    for key, value in (
+        ("identity_tag", None),
+        ("saved_files", {"src/app.py": "YWJj"}),
+        ("invocation_response", data["invocation_response"] | {"model_used": rule.model}),
+        ("invocation_response", data["invocation_response"] | {"session_id": "stale"}),
+    ):
+        checkpoint.write_text(json.dumps(data | {key: value}), encoding="utf-8")
+        with pytest.raises(ControllerError, match="checkpoint identity"):
+            replay()
+    checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    owner._grant_digest = "a" * 64
+    with pytest.raises(ControllerError, match="checkpoint identity"):
+        replay()

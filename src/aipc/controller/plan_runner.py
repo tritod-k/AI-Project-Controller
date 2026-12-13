@@ -518,6 +518,15 @@ def _run_approved_plan(
     if external_plan is None and "timeout_policy" in spec:
         raise ControllerError("Versioned timeout requires authenticated external execution")
     worker_seconds, reviewer_seconds = operational_timeouts(spec)
+    identity = external_plan.identity_policy if external_plan else None
+    if "identity_policy" in spec or (
+        identity
+        and any(
+            x is not None
+            for x in (qualification_report, worker_invoker, reviewer_transport_factory)
+        )
+    ):
+        raise ControllerError("Identity policy requires signed plan and native transports")
     if "timeout_policy" not in spec and not 1 <= reviewer_seconds <= 1200:
         raise ControllerError("Legacy Reviewer timeout outside authorized bounds")
     loaded_policy = load_policy_trust_context(policy_ctx)
@@ -564,6 +573,18 @@ def _run_approved_plan(
             suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
             suite_providers = dict(suite.providers)
             qual_report = suite_providers.get(worker_provider)
+        if identity:
+            identity.worker.require_runtime(
+                qual_report, worker_provider, worker_model, worker_seconds
+            )
+            identity.reviewer.require_runtime(
+                suite_providers.get(spec.get("reviewer_provider")),
+                spec.get("reviewer_provider"),
+                spec.get("reviewer_model"),
+                reviewer_seconds,
+            )
+            if not spec.get("worker_model") or not spec.get("worker_provider"):
+                raise ControllerError("Explicit identity selectors required")
         worker_invoker = bind_subscription_worker(worker_provider, worker_model, qual_report)
 
     if recovery is not None and not completion_pending:
@@ -1207,7 +1228,11 @@ def _run_approved_plan(
                 config=gate_cfg,
                 role_registry=reviewer_registry,
                 transport_factory=reviewer_transport_factory
-                or qualified_reviewer_transport_factory(rev_report),
+                or (
+                    qualified_reviewer_transport_factory(rev_report, policy=identity)
+                    if identity
+                    else qualified_reviewer_transport_factory(rev_report)
+                ),
                 exclusive_receipt_creation=external_plan is not None,
                 durable_attempt_audit=True,
             )
@@ -1327,7 +1352,13 @@ def _run_approved_plan(
             "cisl_passes": receipt.inner_passes_attempted,
             "cisl_halt_reason": receipt.inner_halt_reason,
             "reviewer_provider": gate_decision.session_audit.reviewer_provider_id,
-            "reviewer_model": gate_decision.session_audit.reviewer_model_id,
+            "reviewer_model_requested": gate_decision.session_audit.reviewer_model_id,
+            "reviewer_model": (
+                gate_decision.review_result.metadata.get("actual_model") or "UNVERIFIED"
+                if gate_decision.review_result
+                else "UNVERIFIED"
+            ),
+            "backend_model_verified": False,
             "reviewer_independence_level": gate_decision.session_audit.independence_level,
             "review_verdict": review_verdict,
             "gate_outcome": raw_gate,
