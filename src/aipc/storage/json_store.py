@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,9 @@ def load_json(path: Path) -> Any:
         raise StateError(f"Cannot load state JSON: {path}") from exc
 
 
-def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+def write_json_atomic(
+    path: Path, data: dict[str, Any], *, before_replace: Callable[[], None] | None = None
+) -> None:
     """Readers observe a complete old/new file; fsync precedes atomic replacement."""
     temporary: Path | None = None
     try:
@@ -52,6 +55,8 @@ def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
             stream.write(serialized)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, path)
     except (OSError, ValueError, TypeError) as exc:
         raise StateError(f"Cannot atomically save state: {path}") from exc

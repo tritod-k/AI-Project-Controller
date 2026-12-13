@@ -1174,6 +1174,7 @@ async def _owned_worker_cli(
                 require_current(plan, config.milestone_trust_context, before_review=True)
         proc = await asyncio.create_subprocess_exec(*argv, **exec_kwargs)
         owner = asyncio.current_task()
+        owner.aipc_worker_started = True
         owner.aipc_response_error = _UnresolvedWorkerResponse("WAITING_HUMAN: Worker response")
     except Exception:
         job_obj.close()
@@ -2053,6 +2054,7 @@ class AntigravitySubscriptionWorkerAutomation:
         pre_changes: list[FileChange],
         pre_snap: Mapping[str, str],
         base_sha: str,
+        launch: list[bool] | None = None,
     ) -> WorkerInvocationResponse | None:
         async def _invoke() -> WorkerInvocationResponse:
             assert self._worker_invoker is not None
@@ -2075,6 +2077,12 @@ class AntigravitySubscriptionWorkerAutomation:
         except Exception as exc:
             if failure := getattr(fut, "aipc_response_error", None):
                 raise failure from None
+            if (
+                launch is not None
+                and not getattr(fut, "aipc_worker_started", False)
+                and isinstance(exc, ControllerError)
+            ):
+                raise
             post_changes, _ = self._collect_git_changes_and_diff(
                 worktree,
                 sanitized_env,
@@ -2110,6 +2118,8 @@ class AntigravitySubscriptionWorkerAutomation:
                 ) from None
             raise AgentError(reason) from None
         finally:
+            if launch is not None and getattr(fut, "aipc_worker_started", False):
+                launch.append(True)
             self._active_tasks.pop(task.task_id, None)
 
     def _cisl_terminal_path(self, task: TaskRequest) -> Path:
@@ -3000,10 +3010,12 @@ class AntigravitySubscriptionWorkerAutomation:
                         if pass_idx > 0:
                             inner_passes_attempted += 1
                     else:
+                        check_window()
+                        launch = [] if administrative_plan is not None else None
                         try:
-                            check_window()
                             inv_res = await self._invoke_worker_with_guards(
                                 task=current_task,
+                                **({"launch": launch} if launch is not None else {}),
                                 worktree=worktree,
                                 sanitized_env=sanitized_env,
                                 resolved_model=resolved_model,
@@ -3015,6 +3027,9 @@ class AntigravitySubscriptionWorkerAutomation:
                         except _UnresolvedWorkerResponse:
                             raise
                         except Exception as exc:
+                            if launch is not None and not launch:
+                                # A reservation is not proof of subprocess creation.
+                                raise
                             ledger.mark_worker_invocation_interrupted(
                                 identity_failure=isinstance(exc, _WorkerModelFailure),
                                 reservation_id=decision.reservation.reservation_id,

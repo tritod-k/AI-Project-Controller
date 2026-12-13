@@ -41,11 +41,11 @@ class RecoveryJournal:
         except (StateError, ValidationError, EvidencePathError) as exc:
             raise RecoveryError("recovery record missing or corrupt; preserve it") from exc
 
-    def write(self, path, record):
+    def write(self, path, record, *, before_replace=None):
         self.safe(path)
         try:
             checked = type(record).model_validate(record)
-            write_json_atomic(path, checked.model_dump(mode="json"))
+            write_json_atomic(path, checked.model_dump(mode="json"), before_replace=before_replace)
         except (StateError, ValidationError) as exc:
             raise RecoveryError("recovery publication failed; preserve partial state") from exc
 

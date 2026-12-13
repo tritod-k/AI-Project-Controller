@@ -860,14 +860,23 @@ class WorkerIdentityBlocked(RepairBudgetError):
     """Unresolved Worker evidence prohibits further dispatch."""
 
 
-def _write_dispatch_budget(path, updated, grant, policy):
-    """Keep the last check inside the lock, including failed dispatch rollback."""
+def _write_dispatch_budget(path, updated, grant, policy, *, invocation=False):
+    """Check authority under lock after fsync. Keep actual response accounting separate."""
     payload = updated.model_dump(mode="json")
-    if grant and grant.external_plan and grant.external_plan.administrative:
-        from aipc.recovery.administrative import require_current
+    if not (grant and grant.external_plan and grant.external_plan.administrative):
+        write_json_atomic(path, payload)
+        return
+    from aipc.recovery.administrative import require_current
 
-        require_current(grant.external_plan, policy.milestone_trust_context, before_dispatch=True)
-    write_json_atomic(path, payload)
+    def authorize_write():
+        require_current(
+            grant.external_plan,
+            policy.milestone_trust_context,
+            before_dispatch=not invocation,
+            before_review=invocation,
+        )
+
+    write_json_atomic(path, payload, before_replace=authorize_write)
 
 
 def _guard_worker_identity(state, root_task, event_id, *, grant=None, policy=None):
@@ -2269,7 +2278,7 @@ class DurableRepairBudgetLedger:
                     }
                 )
             )
-            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            _write_dispatch_budget(self._path, updated, grant, trust_context, invocation=True)
             return BudgetReservationDecision(
                 allowed=True,
                 idempotent_replay=False,
@@ -3501,7 +3510,7 @@ class DurableRepairBudgetLedger:
             updated = _with_digest(
                 state.model_copy(update={"reservations": new_reservations, "updated_at": now})
             )
-            write_json_atomic(self._path, updated.model_dump(mode="json"))
+            _write_dispatch_budget(self._path, updated, grant, trust_context, invocation=True)
             return consumed
 
     def release_attempt_budget(

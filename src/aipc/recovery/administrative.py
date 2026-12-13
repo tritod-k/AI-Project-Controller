@@ -574,7 +574,11 @@ def reconcile_administrative(grant, auth, spec, layout, project, queue, ledger, 
             snap = snap.model_copy(update={"reconciliation_required": False})
         (task,) = snap.tasks
         (attempt,) = task.attempts
-        manager = StateManager(paths[0])
+
+        def authorize_write():
+            require_current(plan, auth, before_dispatch=True)
+
+        manager = StateManager(paths[0], before_replace=authorize_write)
         state = manager.load(project)
         (call,) = (r for r in budget.reservations.values() if r.bucket == "INITIAL_INVOCATION")
         actor = original.get("worker_agent_name", "aipc-implementation-worker")
@@ -697,13 +701,15 @@ def reconcile_administrative(grant, auth, spec, layout, project, queue, ledger, 
             prepared = _AdministrativeIntent(**details, authentication=_mac(auth, details))
             _require(_observed(paths) == before and not os.path.lexists(path), "intent race")
             require_current(plan, auth, before_dispatch=True)
-            journal.write(path, prepared)
+            journal.write(path, prepared, before_replace=authorize_write)
             intent = _intent(journal, auth, name)
         writes = (
             lambda: manager.save(project, state),
-            lambda: queue._save(snap),
-            lambda: write_json_atomic(ledger.path, budget.model_dump(mode="json")),
-            lambda: queue._save(pending),
+            lambda: queue._save(snap, before_replace=authorize_write),
+            lambda: write_json_atomic(
+                ledger.path, budget.model_dump(mode="json"), before_replace=authorize_write
+            ),
+            lambda: queue._save(pending, before_replace=authorize_write),
         )
         start = next(j for j in range(len(order) + 1) if seen == _prefix(intent, order, j))
         for index, i in enumerate(order):

@@ -4492,3 +4492,165 @@ def test_b19_expiry_during_dispatch(tmp_path, monkeypatch, cut, kind):
     _, queue, ledger = before[0]
     assert queue["tasks"][0]["current_attempt"] == (2 if cut == "reviewer" else 1)
     assert ledger["milestone_worker_invocations_consumed"] == (2 if calls else 1)
+
+
+def _b20_expire(patch, grant):
+    from aipc.recovery import administrative as admin
+
+    if grant:
+        load = admin.load_and_verify_milestone_authorization
+        patch.setattr(
+            admin,
+            "load_and_verify_milestone_authorization",
+            lambda auth: load(auth, now=datetime.now(UTC) + timedelta(minutes=20)),
+        )
+    else:
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(minutes=11)
+
+        patch.setattr(admin, "datetime", Later)
+
+
+@pytest.mark.parametrize(
+    "target,ordinal,grant",
+    [
+        ("close", 1, True),
+        ("project", 1, False),
+        ("queue", 1, True),
+        ("ledger", 1, False),
+        ("continue", 1, False),
+        ("dispatch", 2, True),
+        ("running", 3, False),
+        ("invocation", 3, False),
+        ("invocation", 3, True),
+        ("review_state", 2, False),
+    ],
+)
+def test_b20_atomic_expiry(tmp_path, monkeypatch, target, ordinal, grant):
+    from aipc.storage import json_store
+
+    resume = target not in {"close", "project", "queue", "ledger"}
+    if resume:
+        original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    else:
+        original, slot = _legacy_b14(tmp_path, monkeypatch)
+        previous = None
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    project, queue, ledger = _b14_state(slot)
+    destination = {
+        "project": project,
+        "review_state": project,
+        "queue": queue,
+        "running": queue,
+        "ledger": ledger,
+        "dispatch": ledger,
+        "invocation": ledger,
+    }.get(target, slot / "administrative-01/operations" / f"{target}.json")
+    paths = {*_b14_state(slot), destination}
+
+    def snapshot():
+        return {p: p.read_bytes() if p.exists() else None for p in paths}
+
+    temporary = json_store.tempfile.NamedTemporaryFile
+    sync = json_store.os.fsync
+    owned = []
+    before = []
+
+    def prepare(*args, **kwargs):
+        stream = temporary(*args, **kwargs)
+        if (
+            kwargs.get("prefix") == f".{destination.name}."
+            and Path(kwargs["dir"]) == destination.parent
+        ):
+            owned.append(stream)
+            if len(owned) == ordinal and grant:
+                before.append(snapshot())
+                _b20_expire(patch, True)
+        return stream
+
+    def flush(fd):
+        sync(fd)
+        if len(owned) == ordinal and not owned[-1].closed and owned[-1].fileno() == fd:
+            assert Path(owned[-1].name).stat().st_size
+            if not grant:
+                before.append(snapshot())
+                _b20_expire(patch, False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store.tempfile, "NamedTemporaryFile", prepare)
+        patch.setattr(json_store.os, "fsync", flush)
+        with pytest.raises(ControllerError):
+            run_approved_plan_lifecycle(path)
+    assert before == [snapshot()]
+    assert len(owned) == ordinal
+    assert all(not Path(file.name).exists() for file in owned)
+    assert calls == (["worker"] if target == "review_state" else [])
+    assert _b14_read(slot)[2]["milestone_worker_invocations_consumed"] == 1 + len(calls)
+    if target == "project":
+        assert run_approved_plan_lifecycle(path)["settlement"] == "ADMINISTRATIVELY_CLOSED"
+        assert not calls
+
+
+@pytest.mark.parametrize("point", ["reserved", "digest", "grant"])
+def test_b20_denied_before_worker_launch(tmp_path, monkeypatch, point):
+    from aipc.adapters import subscription_qualification
+    from aipc.controller.repair_budget import DurableRepairBudgetLedger
+
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "pass")
+    native = DurableRepairBudgetLedger.reserve_worker_invocation
+    matches = subscription_qualification.codex_binary_matches
+    snapshots = []
+    checked = []
+
+    def digest(binding):
+        verified = matches(binding)
+        assert verified
+        checked.append(verified)
+        if len(checked) == 2:
+            _b20_expire(patch, point == "grant")
+        return verified
+
+    def reserve(*args, **kwargs):
+        decision = native(*args, **kwargs)
+        assert decision.allowed and not decision.idempotent_replay
+        snapshots.append(_b14_read(slot))
+        if point == "reserved":
+            _b20_expire(patch, False)
+        else:
+            patch.setattr(subscription_qualification, "codex_binary_matches", digest)
+        return decision
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DurableRepairBudgetLedger, "reserve_worker_invocation", reserve)
+        with pytest.raises(ControllerError):
+            run_approved_plan_lifecycle(path)
+    assert point == "reserved" or len(checked) == 2
+    assert not calls and snapshots == [_b14_read(slot)]
+    ledger = snapshots[0][2]
+    assert ledger["milestone_worker_invocations_consumed"] == 2
+    entry = ledger["reservations"][
+        ledger["event_to_reservation"]["cisl-inv-gas-aipc-001-att-02-pass-00"]
+    ]
+    assert entry["status"] == "RESERVED" and entry["consumed_at"] is None
+    with pytest.raises(ControllerError):
+        run_approved_plan_lifecycle(path)
+    assert not calls and snapshots == [_b14_read(slot)]
+
+
+def test_b20_launched_failure_keeps_charge(tmp_path, monkeypatch):
+    original, slot, previous = _b14_closed(tmp_path, monkeypatch)
+    path = _b14_grant(original, slot, monkeypatch, previous=previous)
+    calls = _b14_cli(tmp_path, monkeypatch, "missing")
+    with pytest.raises(ControllerError, match="Worker model"):
+        run_approved_plan_lifecycle(path)
+    ledger = _b14_read(slot)[2]
+    assert calls == ["worker"] and ledger["milestone_worker_invocations_consumed"] == 2
+    key = ledger["event_to_reservation"]["cisl-inv-gas-aipc-001-att-02-pass-00"]
+    assert ledger["reservations"][key]["status"] == "INTERRUPTED"
+    assert ledger["reservations"][key]["consumed_at"] is not None
