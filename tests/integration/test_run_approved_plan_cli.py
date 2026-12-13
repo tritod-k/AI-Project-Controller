@@ -1826,7 +1826,8 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
     root = tmp_path / "evidence"
     folder = root / "fixture"
     folder.mkdir(parents=True)
-    config = SimpleNamespace(
+    config = worker.SubscriptionWorkerConfig(
+        auth_mode="codex_subscription" if codex else "antigravity_subscription",
         candidate_worktree=str(tmp_path),
         evidence_output_dir=str(root),
         provider_id=provider,
@@ -1838,8 +1839,8 @@ def test_v142_codex_cisl_outputs_are_per_invocation(tmp_path, provider):
         if codex
         else worker.invoke_antigravity_cli_worker
     )
-    owner = SimpleNamespace(_config=config, _worker_invoker=invoker, _identity=None)
     adapter = worker.AntigravitySubscriptionWorkerAutomation
+    owner = adapter(config, worker_invoker=invoker)
     outputs = []
     for index in range(2):
         sid, model = f"fixture-{index}", config.model_requested
