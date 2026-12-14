@@ -96,10 +96,10 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 For the existing Commander-designated Windows installation, use these paths instead of the installation example.
 
 ```powershell
-$workspace = 'H:\AIPC_Operational_Workspace'
+$workspace = 'H:\AIPC\AIPC_Operational_Workspace'
 $projects = Join-Path $workspace 'projects'
-$stable = 'H:\AIPC_Workspace\stable_c'
-$py = 'H:\AIPC_Workspace\.venv_stable\Scripts\python.exe'
+$stable = 'H:\AIPC\AIPC_Workspace\stable_c'
+$py = 'H:\AIPC\AIPC_Workspace\.venv_stable\Scripts\python.exe'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:PYTHONPATH = Join-Path $stable 'src'
 Set-Location -LiteralPath $stable
@@ -178,7 +178,7 @@ Add --verify-evidence when evidence hashes need checking. Inspect CURRENT_STATUS
 
 ## Guide for AI supervisors
 
-Codex, Antigravity or another local coding assistant can act as the outer supervisor. Start the session in the active Operational Workspace and read its local policies. On the designated Windows installation use H:\AIPC_Operational_Workspace.
+Codex, Antigravity or another local coding assistant can act as the outer supervisor. Start the session in the active Operational Workspace and read its local policies. On the designated Windows installation use H:\AIPC\AIPC_Operational_Workspace.
 
 Use the following starter prompt (replace the project ID and objective):
 
