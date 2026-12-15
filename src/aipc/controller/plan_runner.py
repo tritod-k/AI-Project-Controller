@@ -585,7 +585,13 @@ def _run_approved_plan(
         and worker_invoker is None
     ):
         if qual_report is None:
-            suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
+            discover = identity is not None and any(
+                rule.provider == "gemini-antigravity"
+                for rule in (identity.worker, identity.reviewer)
+            )
+            suite = qualify_all_subscription_runtimes(
+                operating_profile="subscription_only", discover_agy_models=discover
+            )
             suite_providers = dict(suite.providers)
             qual_report = suite_providers.get(worker_provider)
         if identity:
@@ -597,6 +603,7 @@ def _run_approved_plan(
                 spec.get("reviewer_provider"),
                 spec.get("reviewer_model"),
                 reviewer_seconds,
+                role="reviewer",
             )
             if not spec.get("worker_model") or not spec.get("worker_provider"):
                 raise ControllerError("Explicit identity selectors required")
@@ -1428,6 +1435,7 @@ def _run_approved_plan(
             "base_sha": initial_base_sha,
             "candidate_sha": candidate_sha,
             "worker_provider": receipt.provider_id,
+            "worker_model_requested": receipt.model_requested,
             "worker_model": receipt.model_used,
             "worker_invocations": total_worker_invocations,
             "reviewer_invocations": reviewer_accounting["transport_invocations"],

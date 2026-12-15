@@ -191,7 +191,11 @@ def require_qualified_docker_verifier(
 
 
 def qualify_antigravity_runtime(
-    config=None, *, executable: Path | None = None, security_verified: bool = False
+    config=None,
+    *,
+    executable: Path | None = None,
+    security_verified: bool = False,
+    require_selector: bool = False,
 ) -> AntigravityQualificationResult:
     """Dynamically verify Antigravity CLI executable, version, security flags, and configuration."""
     exe = executable or find_agy_executable()
@@ -218,7 +222,7 @@ def qualify_antigravity_runtime(
         )
 
     cache_key = (str(Path(exe).resolve()), mtime)
-    cached = _cli_compat_cache.get(cache_key)
+    cached = None if require_selector else _cli_compat_cache.get(cache_key)
 
     if cached is None:
         # 1. Verify compatible semantic version; capabilities remain mandatory.
@@ -251,7 +255,11 @@ def qualify_antigravity_runtime(
                     env=sanitized_env,
                 )
                 help_text = (help_res.stdout or "") + (help_res.stderr or "")
-                missing = [flag for flag in REQUIRED_AGY_FLAGS if flag not in help_text]
+                required = REQUIRED_AGY_FLAGS
+                if require_selector:
+                    required += ("--model", "--print", "--print-timeout")
+                flags = set(help_text.split())
+                missing = [flag for flag in required if flag not in flags]
                 if help_res.returncode != 0 or missing:
                     cached = (
                         False,
@@ -262,7 +270,8 @@ def qualify_antigravity_runtime(
                     cached = (True, version_str, "qualified")
         except (subprocess.TimeoutExpired, OSError) as exc:
             cached = (False, None, f"failed executing agy qualification probe: {exc}")
-        _cli_compat_cache[cache_key] = cached
+        if not require_selector:
+            _cli_compat_cache[cache_key] = cached
 
     cli_compatible, version_str, reason = cached
 

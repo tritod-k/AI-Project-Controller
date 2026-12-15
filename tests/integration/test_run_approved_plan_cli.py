@@ -2805,7 +2805,9 @@ def test_v142a_policy_contract(tmp_path, fault):
             obj.inspect_response(frames, "worker")
 
 
-def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTOR_BOUND"):
+def _v142a_signed(
+    tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTOR_BOUND", agy_pair=False
+):
     from aipc.adapters import subscription_qualification as qual
     from aipc.controller import plan_runner
 
@@ -2824,6 +2826,9 @@ def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTO
         model="gemini-4-hydrogen-medium",
         version="1.5.30",
     )
+    if agy_pair:
+        other.update(assurance="SELECTOR_BOUND", version="1.5.31")
+        monkeypatch.setattr("aipc.adapters.subscription_worker.find_agy_executable", lambda: agy)
     review = other if reviewer != "codex" else worker
     for rule in (worker, other):
         provider = rule["provider"]
@@ -2838,6 +2843,8 @@ def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTO
             )
         )
     monkeypatch.setattr(qual, "_codex_package_binding", lambda: (exe, worker["sha256"]))
+    if agy_pair:
+        worker = other
     policy = dict(version="native-cli-v1", worker=worker, reviewer=review)
     path, repo, plan = _setup_fixture(
         tmp_path,
@@ -2935,6 +2942,9 @@ def _v142a_verify(*args, **kwargs):
         "legacy-codex-session",
         "legacy-codex-worker-conflict",
         "signed-nested",
+        "agy-pair",
+        "agy-pair-reuse",
+        "agy-pair-conflict",
         "multi-pass",
         "multi-reused",
     ],
@@ -2947,12 +2957,14 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
 
     legacy = fault.startswith("legacy-")
     multi = fault.startswith("multi-")
-    agy = fault in ("agy", "review-missing") or "-agy-" in fault
+    pair = fault.startswith("agy-pair")
+    agy = pair or fault in ("agy", "review-missing") or "-agy-" in fault
     path, repo, _, policy = _v142a_signed(
         tmp_path,
         monkeypatch,
         reviewer="gemini-antigravity" if agy else "codex",
         assurance="legacy" if legacy else "STRICT" if fault == "strict" else "SELECTOR_BOUND",
+        agy_pair=pair,
     )
     calls = []
     request_ids = []
@@ -2972,6 +2984,11 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
         assert len(calls) <= 2 + int(multi) and argv[0] == rule["executable"]
         flag = "--model" if rule["provider"] != "codex" else "-m"
         assert argv[argv.index(flag) + 1] == rule["model"]
+        if pair:
+            assert "--sandbox" in argv and "--settings" in argv
+            assert argv[argv.index("--mode") + 1] == (
+                "accept-edits" if role == "worker" else "plan"
+            )
         if flag == "-m":
             assert ("--ignore-user-config" in argv) == (not legacy)
         frames = _v142a_events()
@@ -2989,6 +3006,8 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
                 frames[0]["thread_id"] = "00000000-0000-4000-8000-000000000003"
             if fault == "wrong":
                 frames[0]["model"] = "gpt-5-codex"
+            if pair:
+                frames = [dict(conversation_id="agy-work", status="SUCCESS", response="Done")]
         else:
             answer = json.dumps(
                 dict(
@@ -3013,6 +3032,10 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
             frames[2]["item"]["text"] = answer
             if agy:
                 result = dict(status="SUCCESS", conversation_id="agy-actual", response=answer)
+                if fault == "agy-pair-reuse":
+                    result["conversation_id"] = "agy-work"
+                if fault == "agy-pair-conflict":
+                    result["model"] = "different"
                 if fault == "agy":
                     result["model"] = rule["model"]
                 frames = [dict(event="result", result=result)]
@@ -3081,6 +3104,24 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
         return
     assert result["worker_model"] == "UNVERIFIED"
     assert result["backend_model_verified"] is False
+    if pair:
+        assert result["worker_model_requested"] == policy["worker"]["model"]
+        if fault != "agy-pair":
+            assert result["gate_outcome"] != "PASS"
+            return
+        assert result["gate_outcome"] == "PASS"
+        assert result["reviewer_independence_level"] == "reduced_independence"
+        assert result["reviewer_model"] == "UNVERIFIED"
+        receipt = json.loads(Path(result["gate_receipt_path"]).read_bytes())
+        evidence = receipt["review_result"]["metadata"]["provider_identity"]
+        assert evidence["profile"] == policy["reviewer"]
+        assert evidence["reported"] == "UNVERIFIED" and not evidence["backend_verified"]
+        checkpoint = next(tmp_path.rglob("cisl_pass_00_checkpoint.json"))
+        _test_signed_checkpoint(path, policy, repo, checkpoint)
+        terminal = json.loads(next(tmp_path.rglob("worker_receipt.json")).read_bytes())
+        assert terminal["model_used"] == "UNVERIFIED"
+        assert terminal["identity_profile"] == policy["worker"]
+        return
     if fault.startswith("review-"):
         assert result["gate_outcome"] != "PASS"
         return

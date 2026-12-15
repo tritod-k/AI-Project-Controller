@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import re
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -131,25 +132,28 @@ class RoleIdentity(CanonicalRecord):
 
     @model_validator(mode="after")
     def validate_profile(self):
-        codex = self.provider == "codex"
+        from aipc.adapters.codex.transport import SDK_VERSION
+        from aipc.adapters.gemini.doctor import is_compatible_agy_version
+
+        compatible = (
+            self.version == SDK_VERSION
+            if self.provider == "codex"
+            else is_compatible_agy_version(self.version)
+        )
         if (
             not Path(self.executable).is_absolute()
-            or self.version != ("0.160.0" if codex else "1.5.30")
-            or not codex
-            and self.assurance != "STRICT"
-            or self.model
-            not in (
-                ("gpt-5.3-codex", "gpt-5-codex", "o4-mini")
-                if codex
-                else ("gemini-4-hydrogen-medium", "gemini-3.8-flash-medium")
-            )
+            or not compatible
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", self.model)
+            or self.model.casefold()
+            in {"auto", "default", "latest", "unverified", "codex-subscription-default"}
         ):
             raise ValueError("unassessed identity profile or implicit selector")
         return self
 
-    def require_runtime(self, report, provider, model, seconds):
+    def require_runtime(self, report, provider, model, seconds, *, role="worker"):
         from aipc.adapters.subscription_qualification import (
             codex_binary_matches,
+            evaluate_runtime_eligibility,
             qualified_codex_worker,
         )
         from aipc.controller.errors import ControllerError
@@ -164,6 +168,7 @@ class RoleIdentity(CanonicalRecord):
             or report.cli_executable != self.executable
             or not report.available
             or not report.subscription_auth_present
+            or not evaluate_runtime_eligibility(report, role=role, requested_model=model).eligible
             or not codex_binary_matches(pin)
             or (provider == "codex" and qualified_codex_worker(report, model) != pin)
         ):
@@ -271,6 +276,8 @@ class IdentityPolicy(CanonicalRecord):
             "version": self.version,
             "role": role,
             "profile": rule.model_dump(mode="json"),
+            "model_requested": rule.model,
+            "model_reported": reported,
             "invocation": invocation,
             "session": session,
             "reported": reported,

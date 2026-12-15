@@ -16,6 +16,7 @@ import importlib.metadata
 import importlib.util
 import os
 import shutil
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Self
@@ -484,6 +485,30 @@ def _probe_codex_sdk_and_bundled_binary() -> tuple[bool, str | None, str | None]
     return sdk_installed, sdk_ver, cli_path
 
 
+def _agy_selectors(executable: Path, env: Mapping[str, str]) -> tuple[str, ...]:
+    """Read only the ID column of the official CLI's tab-separated model inventory."""
+    try:
+        result = subprocess.run(
+            [str(executable), "models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=env,
+            timeout=20,
+            check=True,
+            encoding="utf-8",
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ()
+    if result.returncode:
+        return ()
+    return tuple(
+        key
+        for row in result.stdout.splitlines()
+        for key, sep, label in [row.partition("\t")]
+        if sep and label.strip() and key and key == key.strip()
+    )
+
+
 def qualify_antigravity_subscription_runtime(
     *,
     operating_profile: str = "subscription_only",
@@ -493,6 +518,7 @@ def qualify_antigravity_subscription_runtime(
     executable: Path | None = None,
     home_dir: Path | None = None,
     qualification_override: AntigravityQualificationResult | None = None,
+    discover_models: bool = False,
     oauth_present_override: bool | None = None,
     desktop_present_override: bool | None = None,
     supported_models: tuple[str, ...] | None = None,
@@ -531,6 +557,7 @@ def qualify_antigravity_subscription_runtime(
         else qualify_antigravity_runtime(
             executable=agy_exe,
             security_verified=security_verified,
+            require_selector=discover_models,
         )
     )
 
@@ -562,6 +589,14 @@ def qualify_antigravity_subscription_runtime(
         if supported_models is not None
         else (QUALIFIED_ANTIGRAVITY_HEADLESS_MODELS if is_qualified else ())
     )
+
+    if discover_models and is_qualified:
+        models = _agy_selectors(agy_exe, sanitized_env) if agy_exe and cli_identity else ()
+        if not models or cli_identity != _cli_identity(agy_exe):
+            models = ()
+            state = "BLOCKED"
+            is_qualified = False
+            reasons = ["Antigravity selector discovery failed or executable changed."]
 
     surfaces = SurfaceCapabilitySummary(
         desktop_ui_present=desktop_present,
@@ -833,6 +868,7 @@ def qualify_desktop_only_surface(
 
 def qualify_all_subscription_runtimes(
     *,
+    discover_agy_models: bool = False,
     operating_profile: str = "subscription_only",
     base_env: Mapping[str, str] | None = None,
     home_dir: Path | None = None,
@@ -853,6 +889,7 @@ def qualify_all_subscription_runtimes(
     )
 
     agy = antigravity_report or qualify_antigravity_subscription_runtime(
+        discover_models=discover_agy_models,
         operating_profile=operating_profile,
         home_dir=home_dir,
         base_env=sanitized_env,
