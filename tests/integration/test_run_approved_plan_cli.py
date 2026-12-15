@@ -3039,6 +3039,8 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
                 if fault == "agy":
                     result["model"] = rule["model"]
                 frames = [dict(event="result", result=result)]
+                if pair:
+                    frames.insert(0, dict(event="init", init=dict(model=rule["model"])))
             if legacy and not fault.endswith("-missing"):
                 target = frames[0]["result"] if agy else frames[1]
                 target["model"] = "other" if fault.endswith("-wrong") else rule["model"]

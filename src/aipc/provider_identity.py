@@ -168,6 +168,7 @@ class RoleIdentity(CanonicalRecord):
             or report.cli_executable != self.executable
             or not report.available
             or not report.subscription_auth_present
+            or (provider == "gemini-antigravity" and report.auth_mode != "antigravity_subscription")
             or not evaluate_runtime_eligibility(report, role=role, requested_model=model).eligible
             or not codex_binary_matches(pin)
             or (provider == "codex" and qualified_codex_worker(report, model) != pin)
@@ -181,7 +182,29 @@ class RoleIdentity(CanonicalRecord):
         return value or "UNVERIFIED"
 
     def inspect_response(self, frames, role):
-        return self.turn_session(frames, role, self.provider), self.reported(frames)
+        session = self.turn_session(frames, role, self.provider)
+        if self.provider == "gemini-antigravity" and self.assurance == "SELECTOR_BOUND":
+            first = frames[0]
+            if role == "worker":
+                text = first.get("response")
+                if "event" in first or not isinstance(text, str) or not text.strip():
+                    raise ValueError("invalid worker response")
+            elif first.get("event") == "init":
+                # Startup metadata constrains the selector but cannot attest the result.
+                for meta in (first, first.get("init", {})):
+                    if (
+                        not isinstance(meta, dict)
+                        or meta.get("model", self.model) != self.model
+                        or meta.get("conversation_id", session) != session
+                        or meta.get("status", "SUCCESS") != "SUCCESS"
+                        or "error" in meta
+                        or "thread_id" in meta
+                    ):
+                        raise ValueError("conflicting initialization")
+                frames = frames[1:]
+            if any(f.get("event") == "init" or "init" in f for f in frames):
+                raise ValueError("unexpected initialization")
+        return session, self.reported(frames)
 
     @staticmethod
     def turn_session(frames, role, provider):

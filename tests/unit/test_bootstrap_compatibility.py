@@ -60,6 +60,40 @@ def test_signed_sessions(tmp_path, role):
         result.update(before)
 
 
+@pytest.mark.parametrize("nested", [True, False])
+def test_initialization_cannot_supply_the_terminal_model(tmp_path, nested):
+    exe = tmp_path / "agy.exe"
+    exe.touch()
+    rule = profile(exe)
+    session = "fresh"
+    start = {"event": "init"}
+    metadata = start.setdefault("init", {}) if nested else start
+    metadata.update(model=rule.model, conversation_id=session)
+    final = dict(status="SUCCESS", response="review", conversation_id=session)
+    end = dict(event="result", result=final)
+    assert rule.inspect_response([start, end], "reviewer") == (session, "UNVERIFIED")
+    final["model"] = rule.model
+    assert rule.inspect_response([start, end], "reviewer") == (session, rule.model)
+    for field, value in (("model", "other"), ("conversation_id", "different"), ("error", "x")):
+        previous = metadata.copy()
+        metadata[field] = value
+        with pytest.raises(ValueError):
+            rule.inspect_response([start, end], "reviewer")
+        metadata.clear()
+        metadata.update(previous)
+    with pytest.raises(ValueError):
+        rule.inspect_response([start, start, end], "reviewer")
+
+
+@pytest.mark.parametrize("change", [{"response": ""}, {"event": "failed"}, {"init": {}}])
+def test_malformed_selector_worker(tmp_path, change):
+    exe = tmp_path / "agy.exe"
+    exe.touch()
+    event = dict(status="SUCCESS", response="done", conversation_id="fresh")
+    with pytest.raises(ValueError):
+        profile(exe).inspect_response([event | change], "worker")
+
+
 @pytest.mark.parametrize("model", ["", "default", "auto", "latest", "--flag", "a b", "x\n"])
 def test_reject_implicit(tmp_path, model):
     exe = tmp_path / "agy.exe"
@@ -98,6 +132,13 @@ def test_signed_discovery(tmp_path, monkeypatch, fault):
     args = (report, rule.provider, rule.model, 1800)
     if fault == "ok":
         rule.require_runtime(*args)
+        with pytest.raises(ControllerError):
+            rule.require_runtime(
+                report.model_copy(update={"auth_mode": "codex_subscription"}),
+                rule.provider,
+                rule.model,
+                1800,
+            )
         with pytest.raises(ControllerError):
             rule.require_runtime(report, rule.provider, rule.model, 1799)
     else:
