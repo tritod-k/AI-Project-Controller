@@ -11,6 +11,8 @@ from pydantic import Field, model_validator
 from aipc.domain.models import CanonicalRecord
 from aipc.storage.json_store import _invalid_constant, _unique_object
 
+AGY_SELECTOR_SHA256 = "5e7a6620d8b46f020381b7e0b39b40eb962714e6c41f603dbb3311085c8efd66"
+
 
 def frames_from(raw):
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -135,8 +137,11 @@ class RoleIdentity(CanonicalRecord):
         if (
             not Path(self.executable).is_absolute()
             or self.version != ("0.160.0" if codex else "1.5.30")
-            or not codex
-            and self.assurance != "STRICT"
+            or (
+                self._agy_bound
+                and (self.model, self.deadline, self.sha256)
+                != ("gemini-4-hydrogen-medium", 1800, AGY_SELECTOR_SHA256)
+            )
             or self.model
             not in (
                 ("gpt-5.3-codex", "gpt-5-codex", "o4-mini")
@@ -164,10 +169,15 @@ class RoleIdentity(CanonicalRecord):
             or report.cli_executable != self.executable
             or not report.available
             or not report.subscription_auth_present
+            or (self._agy_bound and report.auth_mode != "antigravity_subscription")
             or not codex_binary_matches(pin)
             or (provider == "codex" and qualified_codex_worker(report, model) != pin)
         ):
             raise ControllerError("Signed identity differs from native capability")
+
+    @property
+    def _agy_bound(self):
+        return self.provider == "gemini-antigravity" and self.assurance == "SELECTOR_BOUND"
 
     def reported(self, frames):
         value = reported_model(frames, self.provider)
@@ -176,7 +186,27 @@ class RoleIdentity(CanonicalRecord):
         return value or "UNVERIFIED"
 
     def inspect_response(self, frames, role):
-        return self.turn_session(frames, role, self.provider), self.reported(frames)
+        session = self.turn_session(frames, role, self.provider)
+        if self._agy_bound and role == "worker":
+            response = frames[0].get("response")
+            if "event" in frames[0] or not isinstance(response, str) or not response.strip():
+                raise ValueError("invalid worker response")
+        if self._agy_bound and frames[0].get("event") == "init":
+            # Initialization constrains selection but never attests the terminal model.
+            first, *frames = frames
+            init = first.get("init", {})
+            if not isinstance(init, dict) or any(
+                record.get("model", self.model) != self.model
+                or record.get("conversation_id", session) != session
+                or "thread_id" in record
+                or "error" in record
+                or record.get("status", "SUCCESS") != "SUCCESS"
+                for record in (first, init)
+            ):
+                raise ValueError("conflicting initialization")
+        if self._agy_bound and any("init" in f or f.get("event") == "init" for f in frames):
+            raise ValueError("unexpected initialization")
+        return session, self.reported(frames)
 
     @staticmethod
     def turn_session(frames, role, provider):

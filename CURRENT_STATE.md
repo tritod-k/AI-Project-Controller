@@ -1,3 +1,16 @@
+# AGY selector compatibility maintenance
+
+Development attempt 1 on `codex/agy-selector-bound-compatibility` in the isolated
+`agy-selector-bound/AI_Project_Controller` worktree. Stable and rollback remain
+`79aa89d65e919e16ccbb60f68efdafbfc0ae3940`. No release acceptance or promotion.
+The signed AGY 1.5.30 profile permits absent terminal model metadata only for
+the pinned binary, hydrogen-medium selector and 1800 second deadline. Initialization
+can constrain the selection. It cannot verify the backend. See the Workspace
+`receipts/gas-okx-s0/agy-selector-bound-01` for verification and adoption status.
+Keep operational recovery on hold pending authenticated adoption.
+
+## Historical handoff
+
 # AIPC v1.4.1 — PTM-3 Deterministic Personal Release Stabilization
 
 Status: DEVELOPMENT / PTM-3 IMPLEMENTATION IN PROGRESS (NOT YET FROZEN OR ACCEPTED)

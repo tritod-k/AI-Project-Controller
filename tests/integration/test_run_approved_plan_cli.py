@@ -2805,7 +2805,9 @@ def test_v142a_policy_contract(tmp_path, fault):
             obj.inspect_response(frames, "worker")
 
 
-def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTOR_BOUND"):
+def _v142a_signed(
+    tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTOR_BOUND", bound_agy=False
+):
     from aipc.adapters import subscription_qualification as qual
     from aipc.controller import plan_runner
 
@@ -2825,6 +2827,11 @@ def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTO
         version="1.5.30",
     )
     review = other if reviewer != "codex" else worker
+    if bound_agy:
+        monkeypatch.setattr("aipc.provider_identity.AGY_SELECTOR_SHA256", other["sha256"])
+        monkeypatch.setattr("aipc.adapters.subscription_worker.find_agy_executable", lambda: agy)
+        other.update(assurance="SELECTOR_BOUND", deadline=1800)
+        worker = other
     for rule in (worker, other):
         provider = rule["provider"]
         providers[provider] = providers[provider].model_copy(
@@ -2851,8 +2858,10 @@ def _v142a_signed(tmp_path, monkeypatch, *, reviewer="codex", assurance="SELECTO
         worker_provider=worker["provider"],
         reviewer_provider=reviewer,
         reviewer_model=review["model"],
-        timeout_seconds=600,
+        timeout_seconds=worker["deadline"],
     )
+    if bound_agy:
+        spec.update(timeout_policy="v1.4.2")
     _pin_v142(path, spec, monkeypatch)
     return path, repo, plan, policy
 
@@ -2935,6 +2944,7 @@ def _v142a_verify(*args, **kwargs):
         "legacy-codex-session",
         "legacy-codex-worker-conflict",
         "signed-nested",
+        "bound-agy-ok",
         "multi-pass",
         "multi-reused",
     ],
@@ -2953,6 +2963,7 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
         monkeypatch,
         reviewer="gemini-antigravity" if agy else "codex",
         assurance="legacy" if legacy else "STRICT" if fault == "strict" else "SELECTOR_BOUND",
+        bound_agy=fault == "bound-agy-ok",
     )
     calls = []
     request_ids = []
@@ -2989,6 +3000,8 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
                 frames[0]["thread_id"] = "00000000-0000-4000-8000-000000000003"
             if fault == "wrong":
                 frames[0]["model"] = "gpt-5-codex"
+            if fault == "bound-agy-ok":
+                frames = [dict(status="SUCCESS", conversation_id="agy-worker", response="done")]
         else:
             answer = json.dumps(
                 dict(
@@ -3016,6 +3029,8 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
                 if fault == "agy":
                     result["model"] = rule["model"]
                 frames = [dict(event="result", result=result)]
+                if fault == "bound-agy-ok":
+                    frames.insert(0, dict(event="init", init=dict(model=rule["model"])))
             if legacy and not fault.endswith("-missing"):
                 target = frames[0]["result"] if agy else frames[1]
                 target["model"] = "other" if fault.endswith("-wrong") else rule["model"]
@@ -3086,16 +3101,19 @@ def test_v142a_native_policy(tmp_path, monkeypatch, fault):
         return
     assert result["gate_outcome"] == "PASS"
     assert result["reviewer_model"] == (
-        rule_name := (policy["reviewer"]["model"] if agy else "UNVERIFIED")
+        rule_name := (policy["reviewer"]["model"] if fault == "agy" else "UNVERIFIED")
     )
     receipt = json.loads(Path(result["gate_receipt_path"]).read_bytes())
     evidence = receipt["review_result"]["metadata"]["provider_identity"]
     assert evidence["reported"] == rule_name
     assert evidence["profile"] == policy["reviewer"]
     assert evidence["invocation"] == request_ids[-1] and not evidence["backend_verified"]
+    if fault == "bound-agy-ok":
+        assert receipt["session_audit"]["independence_level"] == "reduced_independence"
+        assert evidence["session"] == "agy-actual"
     checkpoint = next(tmp_path.rglob("cisl_pass_00_checkpoint.json"))
     assert json.loads(checkpoint.read_bytes())["identity_tag"]
-    if fault == "ok":
+    if fault in ("ok", "bound-agy-ok"):
         _test_signed_checkpoint(path, policy, repo, checkpoint)
 
 
