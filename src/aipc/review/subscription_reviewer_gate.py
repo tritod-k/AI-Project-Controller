@@ -1186,7 +1186,11 @@ def qualified_reviewer_transport_factory(
     def bound(binding, config):
         if policy:
             policy.reviewer.require_runtime(
-                report, binding.provider_id, binding.model_id, config.llm_config.timeout_seconds
+                report,
+                binding.provider_id,
+                binding.model_id,
+                config.llm_config.timeout_seconds,
+                role="reviewer",
             )
         if (
             binding.provider_id != report.provider_id

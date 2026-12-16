@@ -14,8 +14,10 @@ import base64
 import hashlib
 import importlib.metadata
 import importlib.util
+import json
 import os
 import shutil
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Self
@@ -35,12 +37,14 @@ from aipc.hardening.env_isolation import (
     ChildEnvironmentIsolationError,
     EnvironmentIsolationReport,
     SubscriptionBoundaryError,
+    assert_argv_no_credentials,
     assert_child_env_isolated,
     assert_subscription_only_mode,
     build_sanitized_child_env,
     inspect_credential_var_names,
 )
 from aipc.hardening.secrets import assert_no_secrets
+from aipc.storage.json_store import _invalid_constant, _unique_object
 
 OperatingProfile = Literal["subscription_only"]
 RuntimeEligibilityState = Literal["QUALIFIED", "BLOCKED", "UNAVAILABLE"]
@@ -428,9 +432,163 @@ def codex_binary_matches(binding: tuple[Path, str]) -> bool:
         return False
 
 
+def _parse_agy_models_tsv(stdout: str) -> tuple[str, ...]:
+    """Parse tab-separated `agy models` output (`<model_id>\\t<label>`), failing closed."""
+    if not stdout or not stdout.strip():
+        raise ValueError("agy models output is empty")
+    discovered: list[str] = []
+    seen: set[str] = set()
+    for catalog_row in stdout.splitlines():
+        if not catalog_row or catalog_row.strip() != catalog_row:
+            raise ValueError("malformed agy models row")
+        parts = catalog_row.split("\t")
+        if len(parts) != 2:
+            raise ValueError("malformed agy models TSV columns")
+        model_id, label = parts
+        if (
+            not model_id
+            or model_id.strip() != model_id
+            or any(ch.isspace() for ch in model_id)
+            or model_id == "UNVERIFIED"
+            or model_id in seen
+        ):
+            raise ValueError("invalid or duplicate agy model_id")
+        if not label.strip():
+            raise ValueError("empty agy model label")
+        seen.add(model_id)
+        discovered.append(model_id)
+    if not discovered:
+        raise ValueError("no agy models discovered")
+    return tuple(discovered)
+
+
+def _parse_codex_models_json(stdout: str) -> tuple[str, ...]:
+    """Parse `codex debug models` JSON output, accepting only visible valid selectors."""
+    if not stdout or not stdout.strip():
+        raise ValueError("codex debug models output is empty")
+    parsed = json.loads(
+        stdout,
+        object_pairs_hook=_unique_object,
+        parse_constant=_invalid_constant,
+    )
+    if isinstance(parsed, dict):
+        if "models" not in parsed or not isinstance(parsed["models"], list):
+            raise ValueError("malformed codex debug models object")
+        entries = parsed["models"]
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        raise ValueError("malformed codex debug models payload")
+
+    discovered: list[str] = []
+    seen: set[str] = set()
+    for catalog_row in entries:
+        if not isinstance(catalog_row, dict):
+            raise ValueError("malformed codex model entry")
+        model_id = None
+        for key in ("slug", "id", "model"):
+            if key in catalog_row:
+                model_id = catalog_row[key]
+                break
+        if (
+            not isinstance(model_id, str)
+            or not model_id
+            or model_id.strip() != model_id
+            or any(ch.isspace() for ch in model_id)
+            or model_id == "UNVERIFIED"
+        ):
+            raise ValueError("invalid codex model_id")
+        for key in ("slug", "id", "model"):
+            if key in catalog_row and catalog_row[key] != model_id:
+                raise ValueError("conflicting codex model_id fields")
+
+        visible = True
+        if "visibility" in catalog_row:
+            vis = catalog_row["visibility"]
+            if not isinstance(vis, str):
+                raise ValueError("invalid codex model visibility")
+            if vis != "list":
+                visible = False
+        if "visible" in catalog_row:
+            if type(catalog_row["visible"]) is not bool:
+                raise ValueError("invalid codex model visible flag")
+            if not catalog_row["visible"]:
+                visible = False
+        if "hidden" in catalog_row:
+            if type(catalog_row["hidden"]) is not bool:
+                raise ValueError("invalid codex model hidden flag")
+            if catalog_row["hidden"]:
+                visible = False
+        if "enabled" in catalog_row:
+            if type(catalog_row["enabled"]) is not bool:
+                raise ValueError("invalid codex model enabled flag")
+            if not catalog_row["enabled"]:
+                visible = False
+        if "available" in catalog_row:
+            if type(catalog_row["available"]) is not bool:
+                raise ValueError("invalid codex model available flag")
+            if not catalog_row["available"]:
+                visible = False
+
+        if visible:
+            if model_id in seen:
+                raise ValueError("duplicate codex model_id")
+            seen.add(model_id)
+            discovered.append(model_id)
+
+    if not discovered:
+        raise ValueError("no visible codex models discovered")
+    return tuple(discovered)
+
+
+def discover_subscription_models(
+    provider: Literal["codex", "gemini-antigravity"],
+    executable: Path | str,
+    expected_sha256: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Discover visible subscription models with pre/post SHA-256 revalidation."""
+    pin = (Path(executable), expected_sha256)
+    if not codex_binary_matches(pin):
+        raise ValueError("binary SHA-256 mismatch before model discovery")
+
+    sanitized_env = build_sanitized_child_env(base_env)
+    assert_child_env_isolated(sanitized_env)
+    if provider == "codex":
+        argv = [str(pin[0]), "debug", "models"]
+    elif provider == "gemini-antigravity":
+        argv = [str(pin[0]), "models"]
+    else:
+        raise ValueError(f"Unsupported provider '{provider}' for model discovery")
+    assert_argv_no_credentials(argv)
+
+    res = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        check=False,
+        timeout=10,
+        env=sanitized_env,
+        stdin=subprocess.DEVNULL,
+    )
+    if not codex_binary_matches(pin):
+        raise ValueError("binary SHA-256 mismatch after model discovery")
+    if res.returncode != 0:
+        raise ValueError(f"{provider} model discovery failed with exit code {res.returncode}")
+
+    if provider == "codex":
+        return _parse_codex_models_json(res.stdout)
+    return _parse_agy_models_tsv(res.stdout)
+
+
 def qualified_codex_worker(
     report: ProviderRuntimeQualificationReport | None,
     model: str,
+    *,
+    role: OrchestrationRole = "worker",
 ) -> tuple[Path, str] | None:
     binding = _codex_package_binding()
     if (
@@ -444,7 +602,7 @@ def qualified_codex_worker(
         or not report.subscription_auth_present
         or not report.cli_executable
         or Path(report.cli_executable) != binding[0]
-        or not evaluate_runtime_eligibility(report, role="worker", requested_model=model).eligible
+        or not evaluate_runtime_eligibility(report, role=role, requested_model=model).eligible
         or not codex_binary_matches(binding)
     ):
         return None
@@ -496,6 +654,7 @@ def qualify_antigravity_subscription_runtime(
     oauth_present_override: bool | None = None,
     desktop_present_override: bool | None = None,
     supported_models: tuple[str, ...] | None = None,
+    discover_models: bool = False,
     base_env: Mapping[str, str] | None = None,
 ) -> ProviderRuntimeQualificationReport:
     """Probe and qualify the Antigravity CLI subscription runtime without reading credentials."""
@@ -557,11 +716,34 @@ def qualify_antigravity_subscription_runtime(
         )
 
     is_qualified = state == "QUALIFIED"
-    models = (
-        supported_models
-        if supported_models is not None
-        else (QUALIFIED_ANTIGRAVITY_HEADLESS_MODELS if is_qualified else ())
-    )
+    if supported_models is not None:
+        models = supported_models
+    elif is_qualified and discover_models:
+        if cli_identity is None:
+            state = "BLOCKED"
+            is_qualified = False
+            models = ()
+            reasons.append("Antigravity CLI identity unavailable for signed model discovery.")
+        else:
+            try:
+                models = discover_subscription_models(
+                    "gemini-antigravity",
+                    cli_identity[0],
+                    cli_identity[1],
+                    base_env=sanitized_env,
+                )
+            except (
+                ValueError,
+                OSError,
+                subprocess.TimeoutExpired,
+                ChildEnvironmentIsolationError,
+            ) as exc:
+                state = "BLOCKED"
+                is_qualified = False
+                models = ()
+                reasons.append(f"Antigravity signed model discovery failed: {exc}")
+    else:
+        models = QUALIFIED_ANTIGRAVITY_HEADLESS_MODELS if is_qualified else ()
 
     surfaces = SurfaceCapabilitySummary(
         desktop_ui_present=desktop_present,
@@ -637,6 +819,7 @@ def qualify_codex_subscription_runtime(
     auth_present_override: bool | None = None,
     desktop_present_override: bool | None = None,
     supported_models: tuple[str, ...] | None = None,
+    discover_models: bool = False,
     base_env: Mapping[str, str] | None = None,
 ) -> ProviderRuntimeQualificationReport:
     """Probe and qualify the Codex subscription runtime without reading credentials/tokens."""
@@ -702,11 +885,34 @@ def qualify_codex_subscription_runtime(
         )
 
     is_qualified = state == "QUALIFIED"
-    models = (
-        supported_models
-        if supported_models is not None
-        else (QUALIFIED_CODEX_SUBSCRIPTION_MODELS if is_qualified else ())
-    )
+    if supported_models is not None:
+        models = supported_models
+    elif is_qualified and discover_models:
+        if cli_identity is None:
+            state = "BLOCKED"
+            is_qualified = False
+            models = ()
+            reasons.append("Codex CLI identity unavailable for signed model discovery.")
+        else:
+            try:
+                models = discover_subscription_models(
+                    "codex",
+                    cli_identity[0],
+                    cli_identity[1],
+                    base_env=sanitized_env,
+                )
+            except (
+                ValueError,
+                OSError,
+                subprocess.TimeoutExpired,
+                ChildEnvironmentIsolationError,
+            ) as exc:
+                state = "BLOCKED"
+                is_qualified = False
+                models = ()
+                reasons.append(f"Codex signed model discovery failed: {exc}")
+    else:
+        models = QUALIFIED_CODEX_SUBSCRIPTION_MODELS if is_qualified else ()
 
     surfaces = SurfaceCapabilitySummary(
         desktop_ui_present=desktop_present,
@@ -838,6 +1044,7 @@ def qualify_all_subscription_runtimes(
     home_dir: Path | None = None,
     antigravity_report: ProviderRuntimeQualificationReport | None = None,
     codex_report: ProviderRuntimeQualificationReport | None = None,
+    discover_models: bool = False,
 ) -> SubscriptionQualificationSuiteReport:
     """Produce a reproducible qualification suite report across all subscription runtimes."""
     source_env = os.environ if base_env is None else base_env
@@ -855,11 +1062,13 @@ def qualify_all_subscription_runtimes(
     agy = antigravity_report or qualify_antigravity_subscription_runtime(
         operating_profile=operating_profile,
         home_dir=home_dir,
+        discover_models=discover_models,
         base_env=sanitized_env,
     )
     codex = codex_report or qualify_codex_subscription_runtime(
         operating_profile=operating_profile,
         home_dir=home_dir,
+        discover_models=discover_models,
         base_env=sanitized_env,
     )
     agy_desktop = qualify_desktop_only_surface(
@@ -956,11 +1165,14 @@ __all__ = [
     "SubscriptionQualificationSuiteReport",
     "SurfaceCapabilitySummary",
     "UNVERIFIED_ANTIGRAVITY_MODELS",
+    "codex_binary_matches",
+    "discover_subscription_models",
     "enforce_subscription_only_profile",
     "evaluate_runtime_eligibility",
     "qualify_all_subscription_runtimes",
     "qualify_antigravity_subscription_runtime",
     "qualify_codex_subscription_runtime",
     "qualify_desktop_only_surface",
+    "qualified_codex_worker",
     "to_runtime_observation",
 ]

@@ -585,18 +585,26 @@ def _run_approved_plan(
         and worker_invoker is None
     ):
         if qual_report is None:
-            suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
+            suite = qualify_all_subscription_runtimes(
+                operating_profile="subscription_only",
+                discover_models=bool(identity),
+            )
             suite_providers = dict(suite.providers)
             qual_report = suite_providers.get(worker_provider)
         if identity:
             identity.worker.require_runtime(
-                qual_report, worker_provider, worker_model, worker_seconds
+                qual_report,
+                worker_provider,
+                worker_model,
+                worker_seconds,
+                role="worker",
             )
             identity.reviewer.require_runtime(
                 suite_providers.get(spec.get("reviewer_provider")),
                 spec.get("reviewer_provider"),
                 spec.get("reviewer_model"),
                 reviewer_seconds,
+                role="reviewer",
             )
             if not spec.get("worker_model") or not spec.get("worker_provider"):
                 raise ControllerError("Explicit identity selectors required")
@@ -784,7 +792,10 @@ def _run_approved_plan(
     milestone_id = str(plan_obj.get("milestone_id", grant.milestone_id))
 
     if qual_report is None:
-        suite = qualify_all_subscription_runtimes(operating_profile="subscription_only")
+        suite = qualify_all_subscription_runtimes(
+            operating_profile="subscription_only",
+            discover_models=bool(identity),
+        )
         suite_providers = dict(suite.providers)
         qual_report = suite_providers.get(worker_provider)
         if qual_report is None:
@@ -799,7 +810,8 @@ def _run_approved_plan(
     )
     if rev_report is None and not suite_providers:
         rev_report = qualify_all_subscription_runtimes(
-            operating_profile="subscription_only"
+            operating_profile="subscription_only",
+            discover_models=bool(identity),
         ).providers.get(reviewer_provider)
     if rev_report is None:
         raise ControllerError("No observed qualification for the requested Reviewer provider")

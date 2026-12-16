@@ -27,6 +27,8 @@ def is_compatible_agy_version(version: str) -> bool:
 
 
 REQUIRED_AGY_FLAGS: tuple[str, ...] = (
+    "-p",
+    "--model",
     "--sandbox",
     "--mode",
     "--settings",
@@ -251,7 +253,11 @@ def qualify_antigravity_runtime(
                     env=sanitized_env,
                 )
                 help_text = (help_res.stdout or "") + (help_res.stderr or "")
-                missing = [flag for flag in REQUIRED_AGY_FLAGS if flag not in help_text]
+                missing = [
+                    flag
+                    for flag in REQUIRED_AGY_FLAGS
+                    if re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text) is None
+                ]
                 if help_res.returncode != 0 or missing:
                     cached = (
                         False,
