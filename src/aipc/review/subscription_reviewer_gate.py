@@ -1037,13 +1037,22 @@ def _build_agy_cli_runner(
             reviewer_config.llm_config.model,
         ]
         assert_argv_no_credentials(argv)
+        stdin_text = None
+        if external and sys.platform == "win32":
+            units = len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1
+            if units > 32767:
+                # One NDJSON turn. Keep the rendered evidence intact and close stdin at EOF.
+                argv[1:3] = ["-p=", "--input-format", "stream-json"]
+                turn = {"event": "user", "message": {"content": prompt}}
+                stdin_text = json.dumps(turn, ensure_ascii=False) + "\n"
+        assert_argv_no_credentials(argv)
 
         returncode, stdout_text, stderr_text = await _exec_with_launch_observer(
             subprocess_exec,
             argv,
             workspace,
             sanitized_env,
-            None,
+            stdin_text,
             float(reviewer_config.llm_config.timeout_seconds),
             on_launch,
         )
@@ -1612,6 +1621,13 @@ class IndependentSubscriptionReviewerGate:
             provider=llm_provider,
             model=binding.model_id,
             timeout_seconds=float(self.config.timeout_seconds),
+            max_item_bytes=(
+                65536
+                if bootstrap is None
+                and self.config.max_prompt_bytes == 131072
+                and {"git_diff", "test_log"} <= set(checked_ctx.required_review_evidence)
+                else 32768
+            ),
             max_content_bytes=min(262144, max(131072, self.config.max_prompt_bytes - 32768)),
             max_request_bytes=self.config.max_prompt_bytes,
             schema_retries=(

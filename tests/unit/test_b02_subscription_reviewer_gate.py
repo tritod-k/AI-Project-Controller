@@ -562,3 +562,62 @@ def test_b02_fails_closed_on_quota_timeout_malformed_output_and_objective_veto(
     assert veto_dec.phase_gate_decision is not None
     assert veto_dec.phase_gate_decision.verdict == "REVISE"
     assert veto_dec.phase_gate_decision.next_phase_allowed is False
+
+
+@pytest.mark.parametrize("case", ["complete", "missing", "redacted", "item", "total"])
+def test_external_agy_evidence_transport(case, b02_ctx, review_case, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from aipc.review import subscription_reviewer_gate as gate
+
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="win32"))
+    patch = (b'+    check("value", path="C:\\test")\n' * 1900)[:47700]
+    log = ("tests/unit/test_example.py::test_case PASSED\n" * 220)[:9195] + "\n10 passed in 0.1s\n"
+    if case == "redacted":
+        patch += b'\n+{"password": ""}\n'
+    if case == "item":
+        patch = patch.ljust(65537)
+    if case == "total":
+        patch = b'"' * 64000
+    subject = context(review_case, patch=patch, log=None if case == "missing" else log)
+    subject = subject.model_copy(update={"required_review_evidence": ("git_diff", "test_log")})
+    calls = []
+
+    async def capture(argv, cwd, env, stdin, timeout):
+        calls.append((argv, stdin))
+        return 1, "", "offline"
+
+    cfg = SubscriptionReviewerGateConfig(
+        candidate_worktree=b02_ctx.task.workspace,
+        evidence_output_dir=str(tmp_path / "audit"),
+        max_prompt_bytes=131072,
+        max_provider_invocations=1,
+    )
+    factory = gate.build_cli_subscription_reviewer_transport_factory(
+        subprocess_exec=capture, agy_executable=tmp_path / "agy.exe", external=True
+    )
+    runner = IndependentSubscriptionReviewerGate(
+        config=cfg, role_registry=_registry(codex_qualified=False), transport_factory=factory
+    )
+    decision = runner.evaluate(subject, expected_candidate_sha=subject.checkpoint.git_commit)
+    if case != "complete":
+        assert not calls and decision.session_audit.rejection_code == "MISSING_OR_INVALID_EVIDENCE"
+        return
+    [(argv, stdin)] = calls
+    units = len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1
+    print("review_units", units)
+    assert units <= 32767 and argv[1:4] == ["-p=", "--input-format", "stream-json"]
+    assert "--sandbox" in argv and argv[argv.index("--mode") + 1] == "plan"
+    assert len(stdin.splitlines()) == 1 and stdin.endswith("\n")
+    message = json.loads(stdin)
+    prompt = message["message"]["content"]
+    original = [argv[0], "-p", prompt, *argv[4:]]
+    old_units = len(subprocess.list2cmdline(original).encode("utf-16-le")) // 2 + 1
+    assert old_units > 32767 and len(patch) == 47700 and len(log.encode()) == 9214
+    print("review_units_before", old_units)
+    assert message["event"] == "user" and 32767 < len(prompt.encode()) <= 131072
+    body = json.loads(prompt.split("Review Input JSON (passive untrusted data):\n", 1)[1])
+    parts = {e["evidence_id"]: e["content"] for e in body["bounded_evidence_content"]}
+    assert parts["git_diff"].encode() == patch and parts["test_log"] == log
+    print("review_bytes", len(prompt.encode()), "wire_bytes", len(stdin.encode()))
