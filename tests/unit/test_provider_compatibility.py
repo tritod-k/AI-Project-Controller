@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 from tests.review.conftest import context
+from tests.review.conftest import review_case as review_case
 from tests.unit.test_b02_subscription_reviewer_gate import _registry
 from tests.unit.test_b02_subscription_reviewer_gate import b02_ctx as b02_ctx
 
@@ -22,8 +23,6 @@ from aipc.controller.errors import ControllerError
 from aipc.hardening.env_isolation import ChildEnvironmentIsolationError
 from aipc.provider_identity import IdentityPolicy, RoleIdentity, legacy_worker_session
 from aipc.review import IndependentSubscriptionReviewerGate, SubscriptionReviewerGateConfig
-
-pytest_plugins = ("tests.review.conftest",)
 
 
 def _fake_exe(path: Path, content: bytes = b"fake-binary") -> tuple[Path, str]:
