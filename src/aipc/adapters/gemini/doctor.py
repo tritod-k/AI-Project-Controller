@@ -33,6 +33,11 @@ REQUIRED_AGY_FLAGS: tuple[str, ...] = (
     "--output-format",
     "--disable-slash-commands",
 )
+SIGNED_REQUIRED_AGY_FLAGS: tuple[str, ...] = (
+    *REQUIRED_AGY_FLAGS,
+    "-p",
+    "--model",
+)
 
 
 @dataclass(frozen=True)
@@ -47,7 +52,7 @@ class AntigravityQualificationResult:
     effective_security_verified: bool = False
 
 
-_cli_compat_cache: dict[tuple[str, float], tuple[bool, str | None, str]] = {}
+_cli_compat_cache: dict[tuple[str, float, bool], tuple[bool, str | None, str]] = {}
 
 
 def find_agy_executable() -> Path | None:
@@ -191,7 +196,11 @@ def require_qualified_docker_verifier(
 
 
 def qualify_antigravity_runtime(
-    config=None, *, executable: Path | None = None, security_verified: bool = False
+    config=None,
+    *,
+    executable: Path | None = None,
+    security_verified: bool = False,
+    require_signed_flags: bool = False,
 ) -> AntigravityQualificationResult:
     """Dynamically verify Antigravity CLI executable, version, security flags, and configuration."""
     exe = executable or find_agy_executable()
@@ -217,7 +226,8 @@ def qualify_antigravity_runtime(
             effective_security_verified=False,
         )
 
-    cache_key = (str(Path(exe).resolve()), mtime)
+    required_flags = SIGNED_REQUIRED_AGY_FLAGS if require_signed_flags else REQUIRED_AGY_FLAGS
+    cache_key = (str(Path(exe).resolve()), mtime, require_signed_flags)
     cached = _cli_compat_cache.get(cache_key)
 
     if cached is None:
@@ -251,7 +261,11 @@ def qualify_antigravity_runtime(
                     env=sanitized_env,
                 )
                 help_text = (help_res.stdout or "") + (help_res.stderr or "")
-                missing = [flag for flag in REQUIRED_AGY_FLAGS if flag not in help_text]
+                missing = [
+                    flag
+                    for flag in required_flags
+                    if re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text) is None
+                ]
                 if help_res.returncode != 0 or missing:
                     cached = (
                         False,
@@ -453,6 +467,7 @@ __all__ = [
     "DEFAULT_CISL_VERIFIER_IMAGE",
     "QUALIFIED_AGY_VERSIONS",
     "REQUIRED_AGY_FLAGS",
+    "SIGNED_REQUIRED_AGY_FLAGS",
     "_resolve_docker_executable",
     "antigravity_runtime_info",
     "check_docker",

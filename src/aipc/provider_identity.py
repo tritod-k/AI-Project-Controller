@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import re
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -72,12 +73,20 @@ def _check_turn(frames, role):
         raise ValueError("ambiguous final message")
 
 
-def reported_model(frames, provider):
+def reported_model(frames, provider, *, require_terminal: bool = True):
     """Only inspect provider metadata, never parse model names from message text."""
-    fields = ("item",) if provider == "codex" else ("result",)
-    foreign = "result" if provider == "codex" else "item"
-    if any(foreign in frame for frame in frames):
+    fields = ("item",) if provider == "codex" else ("result", "init")
+    foreign = (
+        ("result", "init", "conversation_id", "event")
+        if provider == "codex"
+        else ("item", "thread_id")
+    )
+    if any(key in frame for frame in frames for key in foreign):
         raise ValueError("mixed provider envelopes")
+    if provider != "codex" and any(
+        "init" in frame and not isinstance(frame["init"], dict) for frame in frames
+    ):
+        raise ValueError("invalid init metadata")
     sources = [
         record
         for frame in frames
@@ -91,12 +100,15 @@ def reported_model(frames, provider):
         raise ValueError("invalid or conflicting model")
     if values[0] == "UNVERIFIED":
         raise ValueError("literal UNVERIFIED is not a model")
-    if provider != "codex" and frames[-1].get("event") == "result":
+    if provider != "codex":
         last = frames[-1]
-        if "model" not in last and not (
+        has_terminal = "model" in last or (
             isinstance(last.get("result"), dict) and "model" in last["result"]
-        ):
-            raise ValueError("model not bound to terminal result")
+        )
+        if not has_terminal:
+            if require_terminal:
+                raise ValueError("model not bound to terminal result")
+            return None
     return values[0]
 
 
@@ -120,6 +132,19 @@ def legacy_worker_session(frames, provider):
     return session
 
 
+_IMPLICIT_OR_RESERVED_SELECTORS: frozenset[str] = frozenset(
+    {
+        "auto",
+        "default",
+        "latest",
+        "unverified",
+        "codex-subscription-default",
+        "flash",
+    }
+)
+_EXPLICIT_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
 class RoleIdentity(CanonicalRecord):
     assurance: Literal["STRICT", "SELECTOR_BOUND"]
     provider: Literal["codex", "gemini-antigravity"]
@@ -131,25 +156,34 @@ class RoleIdentity(CanonicalRecord):
 
     @model_validator(mode="after")
     def validate_profile(self):
+        from aipc.adapters.codex.transport import (
+            RUNTIME_VERSIONS as CODEX_QUALIFIED_RUNTIME_VERSIONS,
+        )
+        from aipc.adapters.gemini.doctor import is_compatible_agy_version
+
         codex = self.provider == "codex"
-        if (
-            not Path(self.executable).is_absolute()
-            or self.version != ("0.160.0" if codex else "1.5.30")
-            or not codex
-            and self.assurance != "STRICT"
-            or self.model
-            not in (
-                ("gpt-5.3-codex", "gpt-5-codex", "o4-mini")
-                if codex
-                else ("gemini-4-hydrogen-medium", "gemini-3.8-flash-medium")
-            )
-        ):
+        version_ok = (
+            self.version in CODEX_QUALIFIED_RUNTIME_VERSIONS
+            if codex
+            else is_compatible_agy_version(self.version)
+        )
+        model_ok = (
+            isinstance(self.model, str)
+            and bool(self.model)
+            and self.model.strip() == self.model
+            and not any(ch.isspace() for ch in self.model)
+            and ".." not in self.model
+            and _EXPLICIT_MODEL_RE.fullmatch(self.model) is not None
+            and self.model.lower() not in _IMPLICIT_OR_RESERVED_SELECTORS
+        )
+        if not Path(self.executable).is_absolute() or not version_ok or not model_ok:
             raise ValueError("unassessed identity profile or implicit selector")
         return self
 
-    def require_runtime(self, report, provider, model, seconds):
+    def require_runtime(self, report, provider, model, seconds, *, role="worker"):
         from aipc.adapters.subscription_qualification import (
             codex_binary_matches,
+            evaluate_runtime_eligibility,
             qualified_codex_worker,
         )
         from aipc.controller.errors import ControllerError
@@ -164,13 +198,21 @@ class RoleIdentity(CanonicalRecord):
             or report.cli_executable != self.executable
             or not report.available
             or not report.subscription_auth_present
+            or not evaluate_runtime_eligibility(report, role=role, requested_model=model).eligible
+            or (role == "worker" and not report.surfaces.headless_worker_supported)
+            or (role == "reviewer" and not report.surfaces.headless_reviewer_supported)
+            or (role == "planner" and not report.surfaces.headless_planner_supported)
             or not codex_binary_matches(pin)
-            or (provider == "codex" and qualified_codex_worker(report, model) != pin)
+            or (provider == "codex" and qualified_codex_worker(report, model, role=role) != pin)
         ):
             raise ControllerError("Signed identity differs from native capability")
 
     def reported(self, frames):
-        value = reported_model(frames, self.provider)
+        value = reported_model(
+            frames,
+            self.provider,
+            require_terminal=(self.assurance == "STRICT"),
+        )
         if (value is None and self.assurance == "STRICT") or value not in (None, self.model):
             raise ValueError("missing or conflicting model")
         return value or "UNVERIFIED"
@@ -229,6 +271,9 @@ class RoleIdentity(CanonicalRecord):
                 not isinstance(payload.get("response"), str) or not payload["response"].strip()
             ):
                 raise ValueError("missing reviewer response")
+            if any("init" in f and not isinstance(f["init"], dict) for f in frames):
+                raise ValueError("invalid init metadata")
+            nested_inits = [f["init"] for f in frames if "init" in f]
             session = payload.get("conversation_id")
             if any(
                 "error" in f
@@ -236,7 +281,7 @@ class RoleIdentity(CanonicalRecord):
                 or "item" in f
                 or f.get("conversation_id", session) != session
                 or f.get("status", "SUCCESS") != "SUCCESS"
-                for f in [*frames, payload]
+                for f in [*frames, payload, *nested_inits]
             ):
                 raise ValueError("conflicting result")
             if not isinstance(session, str) or not session.strip() or session.strip() != session:

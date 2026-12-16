@@ -932,10 +932,11 @@ def bind_subscription_worker(provider, model, report) -> WorkerInvokerCallable:
     """Bind only the requested qualified executable, before recovery can settle."""
     from functools import partial
 
+    from aipc.adapters.gemini.doctor import is_compatible_agy_version
     from aipc.adapters.subscription_qualification import qualified_codex_worker
 
     if provider == "codex":
-        binding = qualified_codex_worker(report, model)
+        binding = qualified_codex_worker(report, model, role="worker")
         if binding is None:
             raise ControllerError("Unqualified Codex Worker executable or unavailable subscription")
         return partial(invoke_codex_cli_worker, binding=binding)
@@ -949,6 +950,9 @@ def bind_subscription_worker(provider, model, report) -> WorkerInvokerCallable:
         or not report.available
         or not report.subscription_auth_present
         or not evaluate_runtime_eligibility(report, role="worker", requested_model=model).eligible
+        or not report.surfaces.headless_worker_supported
+        or not report.runtime_version
+        or not is_compatible_agy_version(report.runtime_version)
         or not report.cli_executable
         or exe is None
         or not exe.is_file()
@@ -2395,6 +2399,7 @@ class AntigravitySubscriptionWorkerAutomation:
                             provider,
                             self._config.model_requested,
                             task.timeout_seconds,
+                            role="worker",
                         )
                         self._worker_invoker = bind_subscription_worker(
                             provider, self._identity.model, self._qualification_report
