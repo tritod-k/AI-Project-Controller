@@ -73,7 +73,7 @@ def _check_turn(frames, role):
         raise ValueError("ambiguous final message")
 
 
-def reported_model(frames, provider, *, require_terminal: bool = True):
+def reported_model(frames, provider, *, require_terminal: bool = True, expected: str | None = None):
     """Only inspect provider metadata, never parse model names from message text."""
     fields = ("item",) if provider == "codex" else ("result", "init")
     foreign = (
@@ -100,6 +100,8 @@ def reported_model(frames, provider, *, require_terminal: bool = True):
         raise ValueError("invalid or conflicting model")
     if values[0] == "UNVERIFIED":
         raise ValueError("literal UNVERIFIED is not a model")
+    if expected is not None and values[0] != expected:
+        raise ValueError("missing or conflicting model")
     if provider != "codex":
         last = frames[-1]
         has_terminal = "model" in last or (
@@ -212,13 +214,29 @@ class RoleIdentity(CanonicalRecord):
             frames,
             self.provider,
             require_terminal=(self.assurance == "STRICT"),
+            expected=self.model,
         )
         if (value is None and self.assurance == "STRICT") or value not in (None, self.model):
             raise ValueError("missing or conflicting model")
         return value or "UNVERIFIED"
 
     def inspect_response(self, frames, role):
-        return self.turn_session(frames, role, self.provider), self.reported(frames)
+        session = self.turn_session(frames, role, self.provider)
+        if self.provider == "gemini-antigravity" and self.assurance == "SELECTOR_BOUND":
+            if role == "reviewer":
+                if any(
+                    (f.get("event") == "init" and idx != 0)
+                    or ("init" in f and f.get("event") != "init")
+                    for idx, f in enumerate(frames)
+                ):
+                    raise ValueError("invalid init metadata")
+            else:
+                payload = frames[0]
+                if "event" in payload or "init" in payload:
+                    raise ValueError("ambiguous worker response")
+                if not isinstance(payload.get("response"), str) or not payload["response"].strip():
+                    raise ValueError("missing worker response")
+        return session, self.reported(frames)
 
     @staticmethod
     def turn_session(frames, role, provider):

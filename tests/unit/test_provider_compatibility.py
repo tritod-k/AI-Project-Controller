@@ -23,6 +23,7 @@ from aipc.controller.errors import ControllerError
 from aipc.hardening.env_isolation import ChildEnvironmentIsolationError
 from aipc.provider_identity import IdentityPolicy, RoleIdentity, legacy_worker_session
 from aipc.review import IndependentSubscriptionReviewerGate, SubscriptionReviewerGateConfig
+from aipc.review.llm import LLMReviewError
 
 
 def _fake_exe(path: Path, content: bytes = b"fake-binary") -> tuple[Path, str]:
@@ -723,3 +724,247 @@ def test_external_windows_oversized_agy_review_rejects_long_argv_guard(
     assert len(calls) == 0
     assert len(guard_calls) == 1
     assert len(subprocess.list2cmdline(guard_calls[0]).encode("utf-16-le")) // 2 + 1 > 32767
+
+
+def _selector_bound_agy_identity(tmp_path: Path) -> RoleIdentity:
+    exe, sha = _fake_exe(tmp_path / "agy")
+    return RoleIdentity(
+        assurance="SELECTOR_BOUND",
+        provider="gemini-antigravity",
+        model="gemini-4-hydrogen-medium",
+        executable=str(exe),
+        sha256=sha,
+        version="1.5.30",
+        deadline=30,
+    )
+
+
+@pytest.mark.parametrize(
+    "init_frame",
+    [
+        {"event": "init", "init": {"model": "gemini-3.8-flash-medium", "conversation_id": "c1"}},
+        {"event": "init", "model": "gemini-3.8-flash-medium", "conversation_id": "c1"},
+    ],
+)
+def test_selector_bound_agy_rejects_conflicting_startup_model_without_result_model(
+    tmp_path: Path,
+    init_frame: dict[str, object],
+) -> None:
+    identity = _selector_bound_agy_identity(tmp_path)
+    frames = [
+        init_frame,
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "conversation_id": "c1", "response": "ok"},
+        },
+    ]
+    with pytest.raises(ValueError, match="missing or conflicting model"):
+        identity.reported(frames)
+    with pytest.raises(ValueError, match="missing or conflicting model"):
+        identity.inspect_response(frames, "reviewer")
+
+
+def test_selector_bound_agy_startup_and_terminal_model_controls(tmp_path: Path) -> None:
+    identity = _selector_bound_agy_identity(tmp_path)
+
+    matching_init_only = [
+        {"event": "init", "init": {"model": "gemini-4-hydrogen-medium", "conversation_id": "c1"}},
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "conversation_id": "c1", "response": "ok"},
+        },
+    ]
+    assert identity.reported(matching_init_only) == "UNVERIFIED"
+    assert identity.inspect_response(matching_init_only, "reviewer") == ("c1", "UNVERIFIED")
+
+    matching_terminal = [
+        {"event": "init", "init": {"model": "gemini-4-hydrogen-medium", "conversation_id": "c1"}},
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "conversation_id": "c1",
+                "response": "ok",
+                "model": "gemini-4-hydrogen-medium",
+            },
+        },
+    ]
+    assert identity.reported(matching_terminal) == "gemini-4-hydrogen-medium"
+    assert identity.inspect_response(matching_terminal, "reviewer") == (
+        "c1",
+        "gemini-4-hydrogen-medium",
+    )
+
+    worker_unverified = [{"status": "SUCCESS", "conversation_id": "w1", "response": "done"}]
+    assert identity.reported(worker_unverified) == "UNVERIFIED"
+    assert identity.inspect_response(worker_unverified, "worker") == ("w1", "UNVERIFIED")
+
+    worker_attested = [
+        {
+            "status": "SUCCESS",
+            "conversation_id": "w1",
+            "response": "done",
+            "model": "gemini-4-hydrogen-medium",
+        }
+    ]
+    assert identity.reported(worker_attested) == "gemini-4-hydrogen-medium"
+    assert identity.inspect_response(worker_attested, "worker") == (
+        "w1",
+        "gemini-4-hydrogen-medium",
+    )
+
+    worker_conflict = [
+        {
+            "status": "SUCCESS",
+            "conversation_id": "w1",
+            "response": "done",
+            "model": "gemini-3.8-flash-medium",
+        }
+    ]
+    with pytest.raises(ValueError, match="missing or conflicting model"):
+        identity.reported(worker_conflict)
+    with pytest.raises(ValueError, match="missing or conflicting model"):
+        identity.inspect_response(worker_conflict, "worker")
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            {
+                "event": "result",
+                "result": {"status": "SUCCESS", "conversation_id": "c1", "response": "ok"},
+            },
+        ],
+        [
+            {"event": "message", "conversation_id": "c1"},
+            {"event": "init", "init": {"conversation_id": "c1"}},
+            {
+                "event": "result",
+                "result": {"status": "SUCCESS", "conversation_id": "c1", "response": "ok"},
+            },
+        ],
+        [
+            {
+                "event": "result",
+                "init": {"conversation_id": "c1"},
+                "result": {"status": "SUCCESS", "conversation_id": "c1", "response": "ok"},
+            }
+        ],
+        [
+            {"event": "message", "init": {"conversation_id": "c1"}, "conversation_id": "c1"},
+            {
+                "event": "result",
+                "result": {"status": "SUCCESS", "conversation_id": "c1", "response": "ok"},
+            },
+        ],
+    ],
+)
+def test_selector_bound_agy_reviewer_rejects_duplicate_misplaced_or_unexpected_init(
+    tmp_path: Path,
+    frames: list[dict[str, object]],
+) -> None:
+    identity = _selector_bound_agy_identity(tmp_path)
+    with pytest.raises(ValueError, match="invalid init metadata"):
+        identity.inspect_response(frames, "reviewer")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"event": "result", "status": "SUCCESS", "conversation_id": "w1", "response": "ok"},
+        {
+            "init": {"conversation_id": "w1"},
+            "status": "SUCCESS",
+            "conversation_id": "w1",
+            "response": "ok",
+        },
+        {"status": "SUCCESS", "conversation_id": "w1"},
+        {"status": "SUCCESS", "conversation_id": "w1", "response": None},
+        {"status": "SUCCESS", "conversation_id": "w1", "response": 123},
+        {"status": "SUCCESS", "conversation_id": "w1", "response": ""},
+        {"status": "SUCCESS", "conversation_id": "w1", "response": "   \t\n "},
+    ],
+)
+def test_selector_bound_agy_worker_rejects_event_init_and_invalid_responses(
+    tmp_path: Path,
+    payload: dict[str, object],
+) -> None:
+    identity = _selector_bound_agy_identity(tmp_path)
+    with pytest.raises(ValueError):
+        identity.inspect_response([payload], "worker")
+
+
+def test_reviewer_report_selector_bound_conflicting_startup_model_raises_response_identity(
+    tmp_path: Path,
+) -> None:
+    identity = _selector_bound_agy_identity(tmp_path)
+    review_body = json.dumps(
+        {
+            "status": "PASS",
+            "summary": "Valid review body",
+            "criteria": [{"criterion_id": "AC-tests", "status": "PASS", "notes": "ok"}],
+            "required_fixes": [],
+            "risks": [],
+        }
+    )
+    conflicting_stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "event": "init",
+                    "init": {"model": "gemini-3.8-flash-medium", "conversation_id": "c1"},
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "conversation_id": "c1",
+                        "response": review_body,
+                    },
+                }
+            ),
+        ]
+    )
+    with pytest.raises(LLMReviewError) as exc_info:
+        gate._reviewer_report(
+            conflicting_stdout,
+            identity,
+            "c1",
+            "gemini-antigravity",
+            external=True,
+        )
+    assert exc_info.value.code == "response_identity"
+
+    matching_stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "event": "init",
+                    "init": {"model": "gemini-4-hydrogen-medium", "conversation_id": "c1"},
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "conversation_id": "c1",
+                        "response": review_body,
+                    },
+                }
+            ),
+        ]
+    )
+    reported = gate._reviewer_report(
+        matching_stdout,
+        identity,
+        "c1",
+        "gemini-antigravity",
+        external=True,
+    )
+    assert reported == "UNVERIFIED"
