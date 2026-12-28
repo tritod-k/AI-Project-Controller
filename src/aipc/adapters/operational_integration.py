@@ -17,7 +17,7 @@ from typing import Any, Literal, Self
 
 from pydantic import StrictInt, model_validator
 
-from aipc.adapters.codex.normalizer import CodexNormalizer
+from aipc.adapters import codex
 from aipc.adapters.gemini.normalizer import GeminiNormalizer
 from aipc.adapters.subscription_qualification import (
     ProviderRuntimeQualificationReport,
@@ -354,7 +354,7 @@ class SubscriptionOperationalRunner:
         self._codex_review_runner = codex_review_runner
         self._antigravity_review_runner = antigravity_review_runner
         self._base_env = base_env
-        self._codex_normalizer = CodexNormalizer()
+        self._codex_normalizer = codex.CodexNormalizer()
         self._gemini_normalizer = GeminiNormalizer()
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancelled_task_ids: set[str] = set()

@@ -13,7 +13,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import os
 import re
@@ -25,9 +24,7 @@ from typing import Literal, Self
 
 from pydantic import Field, StrictBool, model_validator
 
-from aipc.adapters.codex.transport import RUNTIME_VERSIONS as CODEX_QUALIFIED_RUNTIME_VERSIONS
-from aipc.adapters.codex.transport import SDK_VERSION as CODEX_PINNED_SDK_VERSION
-from aipc.adapters.codex.transport import _verify_codex_sdk_surface
+from aipc.adapters import codex
 from aipc.adapters.gemini.doctor import (
     AGY_VERSION_RANGE,
     AntigravityQualificationResult,
@@ -60,6 +57,8 @@ OrchestrationRole = Literal["planner", "worker", "reviewer"]
 CapabilityState = Literal["AVAILABLE", "BLOCKED", "UNVERIFIED", "SANDBOXED"]
 
 PRIMARY_ANTIGRAVITY_WORKER_MODEL: str = "gemini-4-hydrogen-medium"
+CODEX_PINNED_SDK_VERSION: str = codex.SDK_VERSION
+CODEX_QUALIFIED_RUNTIME_VERSIONS: set[str] = codex.RUNTIME_VERSIONS
 FALLBACK_ANTIGRAVITY_WORKER_MODEL: str = "gemini-3.8-flash-medium"
 QUALIFIED_ANTIGRAVITY_HEADLESS_MODELS: tuple[str, ...] = (
     FALLBACK_ANTIGRAVITY_WORKER_MODEL,
@@ -814,35 +813,7 @@ def _probe_codex_cli_version_and_capabilities(
 
 def _probe_codex_sdk_and_bundled_binary() -> tuple[bool, str | None, str | None]:
     """Inspect openai-codex SDK capabilities and wheel-bundled binary without PATH fallback."""
-    sdk_installed = False
-    sdk_ver: str | None = None
-    cli_path: str | None = None
-    try:
-        sdk_ver = importlib.metadata.version("openai-codex")
-        spec = importlib.util.find_spec("openai_codex")
-        if spec is not None:
-            sdk_mod = importlib.import_module("openai_codex")
-            _verify_codex_sdk_surface(sdk_mod)
-            sdk_installed = True
-        if spec and spec.origin:
-            pkg_dir = Path(spec.origin).resolve().parent
-            for candidate in (
-                pkg_dir / "bin" / "codex.exe",
-                pkg_dir / "bin" / "codex",
-                pkg_dir / "codex.exe",
-                pkg_dir / "codex",
-            ):
-                if candidate.is_file():
-                    cli_path = str(candidate)
-                    break
-    except (
-        ModuleNotFoundError,
-        importlib.metadata.PackageNotFoundError,
-        ValueError,
-        Exception,
-    ):
-        sdk_installed = False
-
+    sdk_installed, sdk_ver, cli_path = codex.probe_sdk_capabilities()
     binding = _codex_package_binding()
     if binding is not None:
         cli_path = str(binding[0])
@@ -1142,6 +1113,9 @@ def qualify_codex_subscription_runtime(
     elif native_error is not None:
         state = "BLOCKED"
         reasons.append(f"Opt-in native Codex executable rejected: {native_error}")
+    elif not auth_present and cli_exe is None and runtime_version_override is None:
+        state = "UNAVAILABLE"
+        reasons.append("Codex subscription authentication session is not present on host.")
     elif not cli_probe_ok or not runtime_ver:
         state = "BLOCKED"
         reasons.append(f"Codex CLI capability/version probe failed: {cli_probe_reason}")

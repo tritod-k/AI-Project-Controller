@@ -1,7 +1,8 @@
 """Owned Codex lifecycle. Core sees only handles, raw envelopes and typed errors."""
 
 import asyncio
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,10 +18,32 @@ from aipc.domain.models import TaskRequest
 from aipc.evidence.paths import authorized_root
 
 from .config import CodexAdapterConfig
-from .errors import CodexAdapterError, CodexProtocolError, CodexTransportError, raise_provider_error
+from .errors import (
+    CodexAdapterError,
+    CodexProtocolError,
+    CodexTransportError,
+    CodexUnsupportedVersionError,
+    raise_provider_error,
+)
 from .events import CodexRawResult, checked_event, projected_item, redact
 from .observability import lifecycle
 from .store import RunRecord, RunStore, digest
+
+
+_RUNTIME_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)*(?:[-+][A-Za-z0-9._-]+)?$")
+
+
+def _validate_runtime_version(info: object) -> str:
+    """Reject absent, blank, placeholder 'unknown', or malformed runtime version metadata."""
+    if not isinstance(info, Mapping):
+        raise CodexUnsupportedVersionError()
+    raw = info.get("runtime_version")
+    if not isinstance(raw, str):
+        raise CodexUnsupportedVersionError()
+    version = raw.strip()
+    if not version or version.lower() == "unknown" or _RUNTIME_VERSION_RE.fullmatch(version) is None:
+        raise CodexUnsupportedVersionError()
+    return version
 
 
 class CodexAdapter:
@@ -120,6 +143,7 @@ class CodexAdapter:
                     raise CodexAdapterError("unfinished dispatch intent; inspect, do not resend")
                 return run
             info = await self._bounded(self.transport.readiness(workspace), task=task)
+            runtime_version = _validate_runtime_version(info)
             lifecycle("provider_started", task=task, run=run)
             record = RunRecord(
                 handle=run,
@@ -132,7 +156,7 @@ class CodexAdapter:
                 timeout_seconds=task.timeout_seconds,
                 started_at=datetime.now(UTC),
                 stage="THREAD_INTENT",
-                runtime_version=info["runtime_version"],
+                runtime_version=runtime_version,
                 sdk_version=info["sdk_version"],
             )
             self.store.save(record)

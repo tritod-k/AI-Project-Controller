@@ -1,9 +1,11 @@
 """Public SDK-shaped client double; no Codex package import or subprocess."""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
+from tests.codex.test_adapter import setup
 
 from aipc.adapters.codex import CodexAdapterConfig
 from aipc.adapters.codex.errors import (
@@ -123,13 +125,40 @@ def test_sdk_failures_are_typed_not_task_failure(failure, tmp_path, monkeypatch)
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("version", ["0.158.0", "unknown", "9.0.0"])
-def test_unsupported_runtime_never_creates_thread(version, tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", ["0.158.0", "9.0.0"])
+def test_compatible_runtime_readiness_preserves_denial_without_thread(
+    version, tmp_path, monkeypatch
+):
     async def exercise():
         t, calls = sdk_transport(tmp_path, monkeypatch, version=version)
-        with pytest.raises(CodexUnsupportedVersionError):
-            await t.readiness(tmp_path)
-        assert not any(name == "thread" for name, _ in calls)
+        try:
+            info = await t.readiness(tmp_path)
+            assert info["runtime_version"] == version
+            assert not any(name == "thread" for name, _ in calls)
+            assert not any(name == "turn" for name, _ in calls)
+            assert t.client._client._sync._approval_handler(
+                "item/commandExecution/requestApproval", {}
+            ) == {"decision": "decline"}
+        finally:
+            await t.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("version", ["unknown", "", "   ", None, "not-a-version", "1.2.x"])
+def test_unsupported_runtime_never_creates_thread(
+    version, tmp_path, monkeypatch, canonical_payloads
+):
+    async def exercise():
+        worker, task, _, _ = setup(tmp_path, canonical_payloads)
+        t, calls = sdk_transport(Path(task.workspace), monkeypatch, version=version)
+        worker.transport = t
+        try:
+            with pytest.raises(CodexUnsupportedVersionError):
+                await worker.start(task)
+            assert not any(name in ("thread", "turn") for name, _ in calls)
+        finally:
+            await t.close()
 
     asyncio.run(exercise())
 
