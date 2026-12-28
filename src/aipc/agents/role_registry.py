@@ -170,6 +170,16 @@ class RoleResolutionDecision(CanonicalRecord):
         return self
 
 
+def _capability_available(obs: ProviderRuntimeObservation, cap: Capability) -> bool:
+    if obs.capabilities.get(cap) == CapabilityStatus.AVAILABLE:
+        return True
+    if cap == "read_only_review":
+        return obs.capabilities.get("readonly_review") == CapabilityStatus.AVAILABLE
+    if cap == "readonly_review":
+        return obs.capabilities.get("read_only_review") == CapabilityStatus.AVAILABLE
+    return False
+
+
 class RoleBasedModelRegistry:
     """Deterministic Role-Based Provider/Model Registry for AIPC 2.0 Milestone A."""
 
@@ -381,11 +391,7 @@ class RoleBasedModelRegistry:
                 dict.fromkeys((*binding.required_capabilities, *request.required_capabilities))
             )
             missing_cap = next(
-                (
-                    cap
-                    for cap in all_req_caps
-                    if obs.capabilities.get(cap) != CapabilityStatus.AVAILABLE
-                ),
+                (cap for cap in all_req_caps if not _capability_available(obs, cap)),
                 None,
             )
             if missing_cap is not None:
@@ -446,7 +452,11 @@ class RoleBasedModelRegistry:
             )
             eligible.append((sort_key, binding, independence))
 
-        if not eligible and request.explicit_model_id is not None and request.explicit_binding_id is None:
+        if (
+            not eligible
+            and request.explicit_model_id is not None
+            and request.explicit_binding_id is None
+        ):
             from aipc.provider_identity import _EXPLICIT_MODEL_RE, _IMPLICIT_OR_RESERVED_SELECTORS
 
             exp_model = request.explicit_model_id.strip()
@@ -476,10 +486,7 @@ class RoleBasedModelRegistry:
                             (*template.required_capabilities, *request.required_capabilities)
                         )
                     )
-                    if any(
-                        obs.capabilities.get(cap) != CapabilityStatus.AVAILABLE
-                        for cap in all_req_caps
-                    ):
+                    if any(not _capability_available(obs, cap) for cap in all_req_caps):
                         continue
                     independence: IndependenceClassification = "not_applicable"
                     cross_provider_rank = 0

@@ -361,13 +361,9 @@ def test_a03_independent_explicit_discovered_model_and_implicit_rejection() -> N
     """Explicitly discovered models resolve per role while implicit/unverified selectors fail."""
     base_obs = _default_observations()
     with_new_models = tuple(
-        obs.model_copy(
-            update={"supported_models": (*obs.supported_models, "gpt-5.4-codex")}
-        )
+        obs.model_copy(update={"supported_models": (*obs.supported_models, "gpt-5.4-codex")})
         if obs.provider_id == "codex"
-        else obs.model_copy(
-            update={"supported_models": (*obs.supported_models, "gemini-4.5-pro")}
-        )
+        else obs.model_copy(update={"supported_models": (*obs.supported_models, "gemini-4.5-pro")})
         if obs.provider_id == "gemini-antigravity"
         else obs
         for obs in base_obs
@@ -388,9 +384,7 @@ def test_a03_independent_explicit_discovered_model_and_implicit_rejection() -> N
     assert rev_dec.independence_level == "cross_provider"
 
     for bad_selector in ("auto", "default", "flash", "argon", "nonexistent-model"):
-        bad_dec = reg.resolve(
-            RoleSelectionRequest(role="worker", explicit_model_id=bad_selector)
-        )
+        bad_dec = reg.resolve(RoleSelectionRequest(role="worker", explicit_model_id=bad_selector))
         assert bad_dec.outcome == "NO_ELIGIBLE_BINDING"
         assert bad_dec.selected_binding is None
 
@@ -420,8 +414,6 @@ def test_a03_independent_explicit_discovered_model_and_implicit_rejection() -> N
             required_capabilities=("filesystem",),
         )
     )
-    alias_dec = custom_reg.resolve(
-        RoleSelectionRequest(role="worker", explicit_model_id="flash")
-    )
+    alias_dec = custom_reg.resolve(RoleSelectionRequest(role="worker", explicit_model_id="flash"))
     assert alias_dec.outcome == "NO_ELIGIBLE_BINDING"
     assert alias_dec.selected_binding is None

@@ -243,32 +243,40 @@ Under [PTM-3](AIPC_V1_4_1_PERSONAL_TRUSTED_MODE_ADDENDUM_PTM3.md):
 
 AIPC 2.0 validates provider runtimes by **capability, protocol, sandbox, auth, and binary identity**, rather than rejecting unseen compatible versions.
 
-### Inspect Effective Runtime & Discovered Models
+### Where SDKs and Executables Come From
+
+- **Codex:** Python SDK comes from `openai-codex` in the project `.venv`. By default, `codex.exe` comes from the `openai-codex-cli-bin` wheel (`codex_cli_bin/bin/codex.exe`) verified via its wheel `RECORD` SHA-256 (`runtime_source=wheel_record`, no `PATH` lookup). For an opt-in native npm `codex.exe`, pin the exact canonical `.exe` path and SHA-256 (`runtime_source=trusted_native_npm`); `.cmd`/`.bat`/`.ps1` shims, symlinks, and `PATH` fallbacks are rejected.
+- **Antigravity:** Headless CLI uses the local `agy` executable (`runtime_source=agy_cli`).
+- **Claude:** Python SDK `claude-agent-sdk` uses its `_bundled\claude.exe`.
+
+### Account Discovery vs. Live Turns
+
+- **Discovery (zero live AI turn):** `--providers`, `agy models`, and `codex debug models` inspect local CLI flags, binary identity, and account-visible model catalogs without running a prompt or claiming `backend_model_verified`.
+- **Live Turn:** `--run-approved-plan` dispatches bounded worker/reviewer turns pinned to the signed `RoleIdentity` (`executable`, `sha256`, `version`, `model`, `deadline`). Missing backend model attestation remains `UNVERIFIED` with `backend_model_verified=false`.
+
+### Inspect, Requalify, Sign & Revert (Without Editing Engine or Grants)
+
+1. **Inspect & Requalify:** Run inside the project `.venv` via `tools.sanitized_exec`:
 
 ```powershell
 $py = 'H:\AIPC\AIPC_Workspace\.venv_stable\Scripts\python.exe'
 & $py -B -m tools.sanitized_exec $py -B -m aipc --providers --container-image aipc-cisl-verify:py313-v1
 agy models
+codex debug models
 ```
 
-Check `cli_executable`, `cli_identity` (SHA-256), `sdk_version`, `runtime_version`, `runtime_source` (`wheel_record`, `trusted_native_npm`, or `agy_cli`), and `supported_model_ids`.
+Check `cli_executable`, `cli_identity` (SHA-256), `sdk_version`, `runtime_version`, `runtime_source`, and `supported_model_ids`.
 
-### Codex Runtime Source: Wheel RECORD Default vs Opt-In Native `.exe`
-
-- **Default:** Verified `openai-codex-cli-bin` wheel `RECORD` binary (no `PATH` lookup or fallback).
-- **Opt-In Native npm Executable:** Pass an explicit absolute `.exe` path (never `.cmd`, `.bat`, `.ps1`, or symlinks) via `trusted_native_executable` (and optional `expected_cli_sha256`). AIPC verifies the binary hash before probing and binds the same path and hash to launch.
-
-### Isolated Compatible Package Upgrade & Revert
-
-Upgrade inside the project `.venv` only (never globally):
+2. **Upgrade in `.venv` & Sign a New Plan Revision:**
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install --upgrade "openai-codex==<compatible_version>"
-# Verify qualification offline:
 .\.venv\Scripts\python.exe -B -m tools.sanitized_exec .\.venv\Scripts\python.exe -B -m aipc --providers
 ```
 
-Revert to the reproducible baseline:
+Snapshot a new `plan-vNNNN` with the updated `identity_policy` (`IdentityPolicy` with `RoleIdentity` for `worker` and `reviewer`) and sign a fresh Commander grant (`sign_approval_record_hmac`). Never edit Engine source or rewrite an existing grant.
+
+3. **Revert:** Reinstall the baseline pins in `.venv`, re-run `--providers`, and sign a new plan revision if needed:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install "openai-codex==0.160.0" "claude-agent-sdk==0.2.159"
@@ -276,4 +284,4 @@ Revert to the reproducible baseline:
 
 ### Independent Explicit Role Selection
 
-Select explicit discovered models per role (`planner`, `worker`, `reviewer`) via `RoleSelectionRequest(explicit_model_id=...)`. Implicit selectors (`auto`, `default`, `latest`, `flash`, `codex-subscription-default`) and unverified models are rejected fail-closed. Missing backend model proof remains `UNVERIFIED` with `backend_model_verified=false`.
+Select explicit discovered models per role (`planner`, `worker`, `reviewer`) via `RoleSelectionRequest(role=..., explicit_model_id=...)` on `RoleBasedModelRegistry`, or pin them per role in `IdentityPolicy`. Implicit selectors (`auto`, `default`, `latest`, `flash`, `codex-subscription-default`) and unverified models are rejected fail-closed.

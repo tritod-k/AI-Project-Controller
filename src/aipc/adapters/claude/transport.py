@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from typing import Protocol
 
 from . import doctor
-from .config import SDK_VERSION, TOOLS, ClaudeAdapterConfig, sandbox_settings
+from .config import TOOLS, ClaudeAdapterConfig, sandbox_settings
 from .errors import (
     ClaudeAuthenticationError,
     ClaudeProtocolError,

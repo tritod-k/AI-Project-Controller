@@ -588,6 +588,7 @@ def _run_approved_plan(
             suite = qualify_all_subscription_runtimes(
                 operating_profile="subscription_only",
                 discover_models=bool(identity),
+                identity_policy=identity,
             )
             suite_providers = dict(suite.providers)
             qual_report = suite_providers.get(worker_provider)
@@ -795,6 +796,7 @@ def _run_approved_plan(
         suite = qualify_all_subscription_runtimes(
             operating_profile="subscription_only",
             discover_models=bool(identity),
+            identity_policy=identity,
         )
         suite_providers = dict(suite.providers)
         qual_report = suite_providers.get(worker_provider)
@@ -812,6 +814,7 @@ def _run_approved_plan(
         rev_report = qualify_all_subscription_runtimes(
             operating_profile="subscription_only",
             discover_models=bool(identity),
+            identity_policy=identity,
         ).providers.get(reviewer_provider)
     if rev_report is None:
         raise ControllerError("No observed qualification for the requested Reviewer provider")

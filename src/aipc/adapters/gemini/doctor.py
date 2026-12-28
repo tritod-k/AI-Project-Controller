@@ -248,7 +248,7 @@ def qualify_antigravity_runtime(
                 cached = (
                     False,
                     version_str,
-                    f"unreadable or invalid agy version '{version_str}'",
+                    f"unqualified agy version '{version_str}' (unreadable or invalid version)",
                 )
             else:
                 # 2. Verify required security flags in help output
@@ -270,7 +270,8 @@ def qualify_antigravity_runtime(
                     cached = (
                         False,
                         version_str,
-                        f"agy CLI missing required security flags or failed help probe: {missing}",
+                        f"unqualified agy version '{version_str}': "
+                        f"missing required security flags or failed help probe: {missing}",
                     )
                 else:
                     cached = (True, version_str, "qualified")

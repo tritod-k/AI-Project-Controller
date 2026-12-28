@@ -17,7 +17,6 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 from collections.abc import Mapping
@@ -427,12 +426,44 @@ def format_runtime_diagnostic_report(
     }
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_bundled_codex_path(executable: Path | str) -> bool:
+    """Return True if executable points to the installed openai-codex-cli-bin wheel location."""
+    try:
+        package = importlib.metadata.distribution("openai-codex-cli-bin")
+        name = "codex.exe" if os.name == "nt" else "codex"
+        cand = Path(executable)
+        cand_norm = os.path.normcase(os.path.normpath(os.fspath(cand)))
+        cand_res = os.path.normcase(os.fspath(cand.resolve(strict=False)))
+        for rel in (f"codex_cli_bin/bin/{name}", "codex_cli_bin"):
+            located = Path(package.locate_file(rel))
+            loc_norm = os.path.normcase(os.path.normpath(os.fspath(located)))
+            loc_res = os.path.normcase(os.fspath(located.resolve(strict=False)))
+            if rel == "codex_cli_bin":
+                if (
+                    cand_norm == loc_norm
+                    or cand_norm.startswith(loc_norm + os.sep)
+                    or cand_res == loc_res
+                    or cand_res.startswith(loc_res + os.sep)
+                ):
+                    return True
+            elif cand_norm == loc_norm or cand_res == loc_res:
+                return True
+        return False
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return False
+
+
 def validate_trusted_native_executable(
     executable: Path | str,
     *,
     expected_sha256: str | None = None,
 ) -> tuple[Path, str]:
     """Verify an opt-in absolute native executable without PATH fallback or shell wrappers."""
+    if not isinstance(expected_sha256, str) or _SHA256_HEX_RE.fullmatch(expected_sha256) is None:
+        raise ValueError("opt-in native executable requires an independently pinned SHA-256 digest")
     path = Path(executable)
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("opt-in native executable must be an explicit absolute path")
@@ -440,6 +471,10 @@ def validate_trusted_native_executable(
         raise ValueError(f"shell wrapper '{path.suffix}' is prohibited for native executable")
     if os.name == "nt" and path.suffix.lower() != ".exe":
         raise ValueError("Windows opt-in native executable must be a .exe binary")
+    if _is_bundled_codex_path(path):
+        raise ValueError(
+            "bundled wheel binary cannot be reinterpreted as external native executable"
+        )
     try:
         st = path.lstat()
     except OSError as exc:
@@ -451,7 +486,7 @@ def validate_trusted_native_executable(
         raise ValueError("opt-in native executable must be a regular executable file")
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if expected_sha256 is not None and digest != expected_sha256:
+    if digest != expected_sha256:
         raise ValueError("opt-in native executable SHA-256 mismatch")
     return path, digest
 
@@ -497,7 +532,17 @@ def _cli_identity(executable):
 def codex_binary_matches(binding: tuple[Path, str]) -> bool:
     path, expected = binding
     try:
-        if not path.is_file() or not os.access(path, os.X_OK) or path.resolve() != path:
+        if path.suffix.lower() in _SHELL_WRAPPER_SUFFIXES:
+            return False
+        st = path.lstat()
+        is_reparse = bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or is_reparse
+            or not stat.S_ISREG(st.st_mode)
+            or not os.access(path, os.X_OK)
+            or path.resolve() != path
+        ):
             return False
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest() == expected
@@ -675,6 +720,7 @@ def qualified_codex_worker(
     if (
         binding is None
         or Path(report.cli_executable) != binding[0]
+        or report.cli_identity != (str(binding[0]), binding[1])
         or not codex_binary_matches(binding)
     ):
         return None
@@ -808,6 +854,7 @@ def qualify_antigravity_subscription_runtime(
     allow_api_key_fallback: bool = False,
     security_verified: bool = True,
     executable: Path | None = None,
+    expected_cli_sha256: str | None = None,
     home_dir: Path | None = None,
     qualification_override: AntigravityQualificationResult | None = None,
     oauth_present_override: bool | None = None,
@@ -838,20 +885,40 @@ def qualify_antigravity_subscription_runtime(
 
     agy_exe = executable if executable is not None else find_agy_executable()
     cli_identity = _cli_identity(agy_exe)
+    pin_error: str | None = None
+    if expected_cli_sha256 is not None:
+        if _SHA256_HEX_RE.fullmatch(expected_cli_sha256) is None:
+            pin_error = "Antigravity CLI SHA-256 pin is missing or invalid."
+        elif agy_exe is None or not Path(agy_exe).is_absolute() or ".." in Path(agy_exe).parts:
+            pin_error = "Antigravity CLI requires an explicit absolute path."
+        elif Path(agy_exe).suffix.lower() in _SHELL_WRAPPER_SUFFIXES:
+            pin_error = "Antigravity CLI shell wrapper is prohibited."
+        elif not codex_binary_matches((Path(agy_exe), expected_cli_sha256)):
+            pin_error = "Antigravity CLI binary SHA-256 mismatch or symlink/reparse rejected."
     oauth_present = (
         oauth_present_override
         if oauth_present_override is not None
         else _probe_antigravity_oauth_dir_present(home_dir)
     )
-    qual = (
-        qualification_override
-        if qualification_override is not None
-        else qualify_antigravity_runtime(
-            executable=agy_exe,
-            security_verified=security_verified,
-            require_signed_flags=discover_models,
+    if pin_error is not None:
+        qual = AntigravityQualificationResult(
+            qualified=False,
+            version=None,
+            reason=pin_error,
+            cli_compatible=False,
+            sandbox_verified=False,
+            effective_security_verified=False,
         )
-    )
+    else:
+        qual = (
+            qualification_override
+            if qualification_override is not None
+            else qualify_antigravity_runtime(
+                executable=agy_exe,
+                security_verified=security_verified,
+                require_signed_flags=discover_models,
+            )
+        )
 
     cli_present = agy_exe is not None and Path(agy_exe).is_file()
     reasons: list[str] = []
@@ -1021,6 +1088,11 @@ def qualify_codex_subscription_runtime(
             if package and str(package[0]) == cli_exe and codex_binary_matches(package)
             else _cli_identity(cli_exe)
         )
+        if expected_cli_sha256 is not None and (
+            cli_identity is None or cli_identity[1] != expected_cli_sha256
+        ):
+            native_error = "Codex CLI SHA-256 pin mismatch."
+            cli_identity = None
     else:
         runtime_source = "wheel_record"
         cli_exe = probed_cli
@@ -1030,6 +1102,11 @@ def qualify_codex_subscription_runtime(
             if package and str(package[0]) == cli_exe and codex_binary_matches(package)
             else None
         )
+        if expected_cli_sha256 is not None and (
+            cli_identity is None or cli_identity[1] != expected_cli_sha256
+        ):
+            native_error = "Bundled Codex CLI RECORD verification or SHA-256 pin failed."
+            cli_identity = None
 
     cli_probe_ok = True
     cli_probe_reason = "qualified"
@@ -1241,6 +1318,7 @@ def qualify_all_subscription_runtimes(
     antigravity_report: ProviderRuntimeQualificationReport | None = None,
     codex_report: ProviderRuntimeQualificationReport | None = None,
     discover_models: bool = False,
+    identity_policy: object | None = None,
 ) -> SubscriptionQualificationSuiteReport:
     """Produce a reproducible qualification suite report across all subscription runtimes."""
     source_env = os.environ if base_env is None else base_env
@@ -1255,17 +1333,49 @@ def qualify_all_subscription_runtimes(
         platform_case_insensitive=True,
     )
 
+    agy_kwargs: dict[str, object] = {}
+    codex_kwargs: dict[str, object] = {}
+    if identity_policy is not None:
+        worker_id = getattr(identity_policy, "worker", None)
+        reviewer_id = getattr(identity_policy, "reviewer", None)
+        roles = [r for r in (worker_id, reviewer_id) if r is not None]
+        if (
+            worker_id is not None
+            and reviewer_id is not None
+            and worker_id.provider == reviewer_id.provider
+            and (worker_id.executable, worker_id.sha256)
+            != (reviewer_id.executable, reviewer_id.sha256)
+        ):
+            raise ValueError(f"Conflicting role bindings for provider '{worker_id.provider}'")
+        agy_role = next((r for r in roles if r.provider == "gemini-antigravity"), None)
+        if agy_role is not None:
+            agy_kwargs = {
+                "executable": Path(agy_role.executable),
+                "expected_cli_sha256": agy_role.sha256,
+            }
+        codex_role = next((r for r in roles if r.provider == "codex"), None)
+        if codex_role is not None:
+            if _is_bundled_codex_path(codex_role.executable):
+                codex_kwargs = {"expected_cli_sha256": codex_role.sha256}
+            else:
+                codex_kwargs = {
+                    "trusted_native_executable": codex_role.executable,
+                    "expected_cli_sha256": codex_role.sha256,
+                }
+
     agy = antigravity_report or qualify_antigravity_subscription_runtime(
         operating_profile=operating_profile,
         home_dir=home_dir,
         base_env=sanitized_env,
         discover_models=discover_models,
+        **agy_kwargs,  # type: ignore[arg-type]
     )
     codex = codex_report or qualify_codex_subscription_runtime(
         operating_profile=operating_profile,
         home_dir=home_dir,
         base_env=sanitized_env,
         discover_models=discover_models,
+        **codex_kwargs,  # type: ignore[arg-type]
     )
     agy_desktop = qualify_desktop_only_surface(
         "antigravity-desktop",

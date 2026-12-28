@@ -10,7 +10,6 @@ import json
 from aipc.agents.models import AgentCapabilities
 from aipc.storage.json_store import _invalid_constant, _unique_object
 
-from .config import REFERENCE_VERSION
 from .errors import GeminiProtocolError, GeminiSessionLostError, provider_failure
 from .events import collect_result
 

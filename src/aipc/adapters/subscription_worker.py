@@ -942,7 +942,9 @@ def bind_subscription_worker(provider, model, report) -> WorkerInvokerCallable:
         return partial(invoke_codex_cli_worker, binding=binding)
     if provider != "gemini-antigravity":
         raise ControllerError("Unsupported subscription Worker provider")
-    exe = find_agy_executable()
+    from aipc.adapters.subscription_qualification import codex_binary_matches
+
+    exe = Path(report.cli_executable) if report and report.cli_executable else find_agy_executable()
     if (
         report is None
         or report.provider_id != provider
@@ -962,7 +964,9 @@ def bind_subscription_worker(provider, model, report) -> WorkerInvokerCallable:
     with exe.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     pin = report.cli_identity
-    if pin and pin != (str(exe.resolve()), digest):
+    if pin and (
+        pin != (str(exe.resolve()), digest) or not codex_binary_matches((exe.resolve(), pin[1]))
+    ):
         raise ControllerError("Antigravity executable changed after qualification")
     return partial(
         invoke_antigravity_cli_worker, binding=(exe.resolve(), pin[1] if pin else digest)
@@ -1002,10 +1006,10 @@ async def invoke_antigravity_cli_worker(
 ) -> WorkerInvocationResponse:
     from aipc.adapters.subscription_qualification import codex_binary_matches
 
-    exe = find_agy_executable()
+    exe = binding[0] if binding is not None else find_agy_executable()
     if identity and binding != (Path(identity.executable), identity.sha256):
         raise ControllerError("Signed Worker executable binding mismatch")
-    if binding is not None and (exe != binding[0] or not codex_binary_matches(binding)):
+    if binding is not None and not codex_binary_matches(binding):
         raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
     if exe is None or not exe.is_file():
         raise ProviderInterruption(ProviderCondition.UNAVAILABLE, pre_start_clean=True)
@@ -1054,6 +1058,8 @@ async def invoke_codex_cli_worker(
     from aipc.adapters.subscription_qualification import codex_binary_matches
     from aipc.hardening.env_isolation import assert_argv_no_credentials
 
+    if identity and binding != (Path(identity.executable), identity.sha256):
+        raise ControllerError("Signed Worker executable binding mismatch")
     if (
         binding is None
         or config.auth_mode != "codex_subscription"
