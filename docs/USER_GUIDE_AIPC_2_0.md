@@ -236,3 +236,44 @@ Under [PTM-3](AIPC_V1_4_1_PERSONAL_TRUSTED_MODE_ADDENDUM_PTM3.md):
   - Unsupported: bypassing `tools.sanitized_exec`, invoking protected Bootstrap acceptance without Commander authority, or auto-promoting `stable_c/`.
 - **Process Cleanup Failure Handling (`CONTAINER_CLEANUP_UNRESOLVED`):** If Docker timeout cleanup (`rm -f` followed by `inspect`) fails or cannot confirm removal, AIPC writes `unresolved_container_cleanup.json` in project state, immediately halts CISL / criterion execution, marks Queue/ProjectState `BLOCKED`, and rejects conflicting execution or phase advancement until Commander reconciliation.
 - **Operating Restrictions & Residual Risks:** PTM-3 applies exclusively to Commander-approved private trusted repositories and personal projects; `docker_container` criteria emit `deterministic_isolated_execution_evidence` rather than adversarial in-process sandboxing against malicious Python code.
+
+---
+
+## 12. Windows Compatibility, Runtime Selection & Upgrade Guide
+
+AIPC 2.0 validates provider runtimes by **capability, protocol, sandbox, auth, and binary identity**, rather than rejecting unseen compatible versions.
+
+### Inspect Effective Runtime & Discovered Models
+
+```powershell
+$py = 'H:\AIPC\AIPC_Workspace\.venv_stable\Scripts\python.exe'
+& $py -B -m tools.sanitized_exec $py -B -m aipc --providers --container-image aipc-cisl-verify:py313-v1
+agy models
+```
+
+Check `cli_executable`, `cli_identity` (SHA-256), `sdk_version`, `runtime_version`, `runtime_source` (`wheel_record`, `trusted_native_npm`, or `agy_cli`), and `supported_model_ids`.
+
+### Codex Runtime Source: Wheel RECORD Default vs Opt-In Native `.exe`
+
+- **Default:** Verified `openai-codex-cli-bin` wheel `RECORD` binary (no `PATH` lookup or fallback).
+- **Opt-In Native npm Executable:** Pass an explicit absolute `.exe` path (never `.cmd`, `.bat`, `.ps1`, or symlinks) via `trusted_native_executable` (and optional `expected_cli_sha256`). AIPC verifies the binary hash before probing and binds the same path and hash to launch.
+
+### Isolated Compatible Package Upgrade & Revert
+
+Upgrade inside the project `.venv` only (never globally):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --upgrade "openai-codex==<compatible_version>"
+# Verify qualification offline:
+.\.venv\Scripts\python.exe -B -m tools.sanitized_exec .\.venv\Scripts\python.exe -B -m aipc --providers
+```
+
+Revert to the reproducible baseline:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "openai-codex==0.160.0" "claude-agent-sdk==0.2.159"
+```
+
+### Independent Explicit Role Selection
+
+Select explicit discovered models per role (`planner`, `worker`, `reviewer`) via `RoleSelectionRequest(explicit_model_id=...)`. Implicit selectors (`auto`, `default`, `latest`, `flash`, `codex-subscription-default`) and unverified models are rejected fail-closed. Missing backend model proof remains `UNVERIFIED` with `backend_model_verified=false`.

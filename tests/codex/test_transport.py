@@ -95,3 +95,148 @@ def test_mcp_overrides_use_runtime_key_syntax_and_reject_ambiguous_names():
     for name in ('quoted"key', "dotted.key", "line\nbreak"):
         with pytest.raises(module.CodexProtocolError):
             module.mcp_disables({name: {}})
+
+
+def test_sdk_transport_accepts_unseen_compatible_version_and_rejects_missing_surface(
+    tmp_path, monkeypatch
+):
+    import importlib.metadata
+
+    module = importlib.import_module("aipc.adapters.codex.transport")
+    config_api = importlib.import_module("aipc.adapters.codex.config")
+    config = config_api.CodexAdapterConfig(
+        primary_workspace=tmp_path, state_root=tmp_path / "state"
+    )
+    transport = module.SdkCodexTransport(config)
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.165.0")
+    fake_sdk = SimpleNamespace(
+        AsyncCodex=object,
+        CodexConfig=object,
+        ApprovalMode=SimpleNamespace(deny_all=SimpleNamespace(value="deny_all")),
+        Sandbox=SimpleNamespace(
+            read_only=SimpleNamespace(value="read-only"),
+            workspace_write=SimpleNamespace(value="workspace-write"),
+        ),
+        AsyncTurnHandle=object,
+    )
+    orig_import = importlib.import_module
+
+    def mock_import(name, *args, **kwargs):
+        if name == "openai_codex":
+            return fake_sdk
+        if name == "openai_codex.generated.v2_all":
+            return SimpleNamespace(ConfigReadResponse=object)
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", mock_import)
+    assert transport._sdk() is fake_sdk
+    assert transport.sdk_version == "0.165.0"
+
+    broken_transport = module.SdkCodexTransport(config)
+    fake_sdk_missing_turn = SimpleNamespace(
+        AsyncCodex=object,
+        CodexConfig=object,
+        ApprovalMode=SimpleNamespace(deny_all=SimpleNamespace(value="deny_all")),
+        Sandbox=SimpleNamespace(
+            read_only=SimpleNamespace(value="read-only"),
+            workspace_write=SimpleNamespace(value="workspace-write"),
+        ),
+    )
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name, *a, **kw: (
+            fake_sdk_missing_turn if name == "openai_codex" else orig_import(name, *a, **kw)
+        ),
+    )
+    with pytest.raises(module.CodexUnsupportedVersionError):
+        broken_transport._sdk()
+
+
+def test_sdk_transport_rejects_shell_shim_runtime_path(tmp_path):
+    module = importlib.import_module("aipc.adapters.codex.transport")
+    config_api = importlib.import_module("aipc.adapters.codex.config")
+    shim = tmp_path / "codex.cmd"
+    shim.write_text("@echo off\n", encoding="utf-8")
+    config = config_api.CodexAdapterConfig(
+        primary_workspace=tmp_path, state_root=tmp_path / "state", runtime_path=shim
+    )
+    transport = module.SdkCodexTransport(config)
+    transport.sdk = SimpleNamespace()
+    with pytest.raises(module.CodexUnsupportedVersionError):
+        asyncio.run(transport.readiness(tmp_path))
+
+
+def test_sdk_transport_readiness_accepts_unseen_runtime_version_separately(tmp_path, monkeypatch):
+    import importlib.metadata
+
+    module = importlib.import_module("aipc.adapters.codex.transport")
+    config_api = importlib.import_module("aipc.adapters.codex.config")
+    config = config_api.CodexAdapterConfig(
+        primary_workspace=tmp_path, state_root=tmp_path / "state"
+    )
+    transport = module.SdkCodexTransport(config)
+
+    class FakeClient:
+        def __init__(self, cfg):
+            self.metadata = SimpleNamespace(
+                serverInfo=SimpleNamespace(version="0.167.0 (build 1)")
+            )
+            self._client = SimpleNamespace(
+                _sync=SimpleNamespace(_approval_handler=lambda *a: None)
+            )
+
+        async def __aenter__(self):
+            return self
+
+        async def account(self, refresh_token=False):
+            return SimpleNamespace(account=SimpleNamespace(type="chatgpt"))
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.165.0")
+    fake_sdk = SimpleNamespace(
+        AsyncCodex=FakeClient,
+        CodexConfig=lambda **kw: SimpleNamespace(**kw),
+        ApprovalMode=SimpleNamespace(deny_all=SimpleNamespace(value="deny_all")),
+        Sandbox=SimpleNamespace(
+            read_only=SimpleNamespace(value="read-only"),
+            workspace_write=SimpleNamespace(value="workspace-write"),
+        ),
+        AsyncTurnHandle=object,
+    )
+    orig_import = importlib.import_module
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name, *a, **kw: (
+            fake_sdk
+            if name == "openai_codex"
+            else SimpleNamespace(ConfigReadResponse=object)
+            if name == "openai_codex.generated.v2_all"
+            else orig_import(name, *a, **kw)
+        ),
+    )
+
+    async def fake_effective(_client, _ws):
+        return {
+            "approval_policy": "never",
+            "approvals_reviewer": "user",
+            "sandbox_mode": "workspace-write",
+            "sandbox_workspace_write": {
+                "network_access": False,
+                "writable_roots": [],
+                "exclude_tmpdir_env_var": True,
+                "exclude_slash_tmp": True,
+            },
+            "web_search": "disabled",
+            "mcp_servers": {},
+            "hooks": {},
+            "features": {},
+        }
+
+    monkeypatch.setattr(transport, "_effective", fake_effective)
+    info = asyncio.run(transport.readiness(tmp_path))
+    assert info == {"sdk_version": "0.165.0", "runtime_version": "0.167.0"}

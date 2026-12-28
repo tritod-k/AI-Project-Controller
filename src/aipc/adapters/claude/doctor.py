@@ -5,11 +5,19 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
-from .config import CLI_VERSION, SDK_VERSION
+REQUIRED_CLAUDE_FLAGS: tuple[str, ...] = (
+    "--setting-sources",
+    "--strict-mcp-config",
+    "--settings",
+    "--output-format",
+    "--permission-mode",
+    "--disallowed-tools",
+)
 
 
 def runtime_info():
@@ -39,8 +47,26 @@ def runtime_info():
             timeout=20,
             shell=False,
         )
-        if version.returncode == 0 and version.stdout.split()[:1] == [CLI_VERSION]:
-            info["runtime_version"] = CLI_VERSION
+        if version.returncode == 0:
+            tokens = (version.stdout or "").strip().split()
+            if tokens:
+                info["runtime_version"] = tokens[0]
+        help_res = subprocess.run(
+            [str(exe), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            shell=False,
+        )
+        help_text = (help_res.stdout or "") + (help_res.stderr or "")
+        missing_flags = [
+            flag
+            for flag in REQUIRED_CLAUDE_FLAGS
+            if re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text) is None
+        ]
+        info["cli_capabilities_ok"] = help_res.returncode == 0 and not missing_flags
         auth = subprocess.run(
             [str(exe), "auth", "status", "--json"],
             capture_output=True,
@@ -69,8 +95,8 @@ def runtime_info():
             and bool(shutil.which("bwrap"))
             and bool(shutil.which("socat"))
         )
-        info["compatible"] = (
-            info["sdk_version"] == SDK_VERSION and info["runtime_version"] == CLI_VERSION
+        info["compatible"] = bool(
+            info["sdk_version"] and info["runtime_version"] and info.get("cli_capabilities_ok")
         )
     except (
         ImportError,

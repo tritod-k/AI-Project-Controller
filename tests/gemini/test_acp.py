@@ -182,3 +182,48 @@ def test_exact_cancel_notification_is_not_terminal_acknowledgement():
         await client.close()
 
     asyncio.run(exercise())
+
+
+def test_acp_accepts_unseen_version_and_rejects_missing_load_session_capability():
+    async def exercise():
+        for unseen_version, load_cap, should_pass in (
+            ("0.62.0", True, True),
+            ("1.0.0", True, True),
+            ("0.62.0", False, False),
+            ("", True, False),
+        ):
+            wire = Wire("success")
+
+            def custom_write(data, ver=unseen_version, cap=load_cap, w=wire):
+                frame = json.loads(data)
+                w.frames.append(frame)
+                if frame.get("method") == "initialize":
+                    w.feed(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": frame["id"],
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": {"name": "gemini-cli", "version": ver},
+                                "agentCapabilities": {"loadSession": cap},
+                            },
+                        }
+                    )
+
+            wire.write = custom_write
+
+            async def connect(w=wire):
+                return w.reader, w
+
+            client = ACPGeminiTransport(connect, max_event_bytes=2048)
+            try:
+                if should_pass:
+                    res = await client.readiness("/fixture")
+                    assert res["runtime_version"] == unseen_version
+                else:
+                    with pytest.raises(GeminiProtocolError):
+                        await client.readiness("/fixture")
+            finally:
+                await client.close()
+
+    asyncio.run(exercise())

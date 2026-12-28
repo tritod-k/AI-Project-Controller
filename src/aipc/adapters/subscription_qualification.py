@@ -16,7 +16,9 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -26,12 +28,14 @@ from pydantic import Field, StrictBool, model_validator
 
 from aipc.adapters.codex.transport import RUNTIME_VERSIONS as CODEX_QUALIFIED_RUNTIME_VERSIONS
 from aipc.adapters.codex.transport import SDK_VERSION as CODEX_PINNED_SDK_VERSION
+from aipc.adapters.codex.transport import _verify_codex_sdk_surface
 from aipc.adapters.gemini.doctor import (
     AGY_VERSION_RANGE,
     AntigravityQualificationResult,
     find_agy_executable,
     qualify_antigravity_runtime,
 )
+from aipc.adapters.gemini.events import redact
 from aipc.domain.models import CanonicalRecord, NonBlank
 from aipc.hardening.env_isolation import (
     ChildEnvironmentIsolationError,
@@ -381,12 +385,81 @@ def _probe_codex_auth_metadata_present(
         return False
 
 
+_SHELL_WRAPPER_SUFFIXES: frozenset[str] = frozenset({".cmd", ".bat", ".ps1", ".sh"})
+
+
+def redact_diagnostic_text(text: str) -> str:
+    """Redact secrets and private user/export paths from operator-facing diagnostics."""
+    cleaned = redact(text or "")
+    cleaned = re.sub(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s\"']+", "[REDACTED_USER_PATH]", cleaned)
+    cleaned = re.sub(r"/(?:Users|home)/[^/\s\"']+", "[REDACTED_USER_PATH]", cleaned)
+    return cleaned
+
+
+def format_runtime_diagnostic_report(
+    report: ProviderRuntimeQualificationReport,
+    *,
+    role: OrchestrationRole = "worker",
+    selector: str | None = None,
+) -> dict[str, object]:
+    """Build a secret-free diagnostic summary for a qualified or blocked runtime."""
+    source = str(report.account_independent_metadata.get("runtime_source") or "unknown")
+    exe_path = redact_diagnostic_text(report.cli_executable) if report.cli_executable else None
+    exe_hash = report.cli_identity[1] if report.cli_identity else None
+    failures = (
+        tuple(redact_diagnostic_text(r) for r in report.reasons)
+        if report.eligibility_state != "QUALIFIED"
+        else ()
+    )
+    return {
+        "role": role,
+        "provider_id": report.provider_id,
+        "source": source,
+        "path": exe_path,
+        "hash": exe_hash,
+        "observed_versions": {
+            "sdk_version": report.sdk_version,
+            "runtime_version": report.runtime_version,
+        },
+        "selector": redact_diagnostic_text(selector) if selector is not None else None,
+        "eligibility_state": report.eligibility_state,
+        "failures": failures,
+    }
+
+
+def validate_trusted_native_executable(
+    executable: Path | str,
+    *,
+    expected_sha256: str | None = None,
+) -> tuple[Path, str]:
+    """Verify an opt-in absolute native executable without PATH fallback or shell wrappers."""
+    path = Path(executable)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("opt-in native executable must be an explicit absolute path")
+    if path.suffix.lower() in _SHELL_WRAPPER_SUFFIXES:
+        raise ValueError(f"shell wrapper '{path.suffix}' is prohibited for native executable")
+    if os.name == "nt" and path.suffix.lower() != ".exe":
+        raise ValueError("Windows opt-in native executable must be a .exe binary")
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"opt-in native executable unavailable: {exc}") from exc
+    is_reparse = bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    if stat.S_ISLNK(st.st_mode) or is_reparse or path.resolve() != path:
+        raise ValueError("opt-in native executable must not be a symlink or reparse point")
+    if not stat.S_ISREG(st.st_mode) or not os.access(path, os.X_OK):
+        raise ValueError("opt-in native executable must be a regular executable file")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("opt-in native executable SHA-256 mismatch")
+    return path, digest
+
+
 def _codex_package_binding() -> tuple[Path, str] | None:
-    """Identify the pinned CLI via the installed wheel and its RECORD digest."""
+    """Identify the installed Codex CLI via the wheel and its RECORD digest."""
     try:
         package = importlib.metadata.distribution("openai-codex-cli-bin")
-        if package.version != CODEX_PINNED_SDK_VERSION:
-            return None
         name = "codex.exe" if os.name == "nt" else "codex"
         records = [f for f in package.files or () if str(f) == f"codex_cli_bin/bin/{name}"]
         if len(records) != 1:
@@ -581,34 +654,128 @@ def qualified_codex_worker(
     *,
     role: OrchestrationRole = "worker",
 ) -> tuple[Path, str] | None:
-    binding = _codex_package_binding()
     if (
-        binding is None
-        or report is None
+        report is None
         or report.provider_id != "codex"
         or report.auth_mode != "codex_subscription"
-        or report.sdk_version != CODEX_PINNED_SDK_VERSION
-        or report.runtime_version != CODEX_PINNED_SDK_VERSION
+        or not report.sdk_version
+        or not report.runtime_version
         or not report.available
         or not report.subscription_auth_present
         or not report.cli_executable
-        or Path(report.cli_executable) != binding[0]
+        or report.cli_identity is None
         or not evaluate_runtime_eligibility(report, role=role, requested_model=model).eligible
+    ):
+        return None
+    source = report.account_independent_metadata.get("runtime_source")
+    if source == "trusted_native_npm":
+        pin = (Path(report.cli_identity[0]), report.cli_identity[1])
+        return pin if Path(report.cli_executable) == pin[0] and codex_binary_matches(pin) else None
+    binding = _codex_package_binding()
+    if (
+        binding is None
+        or Path(report.cli_executable) != binding[0]
         or not codex_binary_matches(binding)
     ):
         return None
     return binding
 
 
+def _probe_codex_cli_version_and_capabilities(
+    executable: Path,
+    expected_sha256: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    require_models_subcommand: bool = False,
+) -> tuple[bool, str | None, str]:
+    """Measure real Codex CLI version separately from SDK and verify required CLI flags."""
+    pin = (executable, expected_sha256)
+    if not codex_binary_matches(pin):
+        return False, None, "Codex CLI binary SHA-256 mismatch before probing."
+    sanitized_env = build_sanitized_child_env(base_env)
+    assert_child_env_isolated(sanitized_env)
+    try:
+        ver_res = subprocess.run(
+            [str(executable), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5,
+            env=sanitized_env,
+            stdin=subprocess.DEVNULL,
+        )
+        raw_tokens = (ver_res.stdout or ver_res.stderr or "").strip().split()
+        version_str = next(
+            (
+                tok
+                for tok in raw_tokens
+                if re.fullmatch(r"\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?", tok)
+            ),
+            None,
+        )
+        if ver_res.returncode != 0 or not version_str:
+            return False, None, "Codex CLI --version probe failed or returned invalid version."
+
+        help_res = subprocess.run(
+            [str(executable), "exec", "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5,
+            env=sanitized_env,
+            stdin=subprocess.DEVNULL,
+        )
+        help_text = (help_res.stdout or "") + (help_res.stderr or "")
+        required_flags = ("--ephemeral", "--json", "--output-schema")
+        missing = [
+            flag
+            for flag in required_flags
+            if re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text) is None
+        ]
+        if help_res.returncode != 0 or missing:
+            return (
+                False,
+                version_str,
+                f"Codex CLI missing required exec flags or failed help probe: {missing}",
+            )
+        if require_models_subcommand:
+            dbg_res = subprocess.run(
+                [str(executable), "debug", "--help"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=5,
+                env=sanitized_env,
+                stdin=subprocess.DEVNULL,
+            )
+            dbg_text = (dbg_res.stdout or "") + (dbg_res.stderr or "")
+            if dbg_res.returncode != 0 or "models" not in dbg_text:
+                return False, version_str, "Codex CLI missing 'debug models' capability."
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, None, f"Codex CLI probe failed: {exc}"
+    if not codex_binary_matches(pin):
+        return False, version_str, "Codex CLI binary SHA-256 drifted during probing."
+    return True, version_str, "qualified"
+
+
 def _probe_codex_sdk_and_bundled_binary() -> tuple[bool, str | None, str | None]:
-    """Inspect pinned openai-codex SDK metadata and bundled binary presence without secrets."""
+    """Inspect openai-codex SDK capabilities and wheel-bundled binary without PATH fallback."""
     sdk_installed = False
     sdk_ver: str | None = None
     cli_path: str | None = None
     try:
         sdk_ver = importlib.metadata.version("openai-codex")
         spec = importlib.util.find_spec("openai_codex")
-        sdk_installed = spec is not None
+        if spec is not None:
+            sdk_mod = importlib.import_module("openai_codex")
+            _verify_codex_sdk_surface(sdk_mod)
+            sdk_installed = True
         if spec and spec.origin:
             pkg_dir = Path(spec.origin).resolve().parent
             for candidate in (
@@ -620,16 +787,17 @@ def _probe_codex_sdk_and_bundled_binary() -> tuple[bool, str | None, str | None]
                 if candidate.is_file():
                     cli_path = str(candidate)
                     break
-    except (ModuleNotFoundError, importlib.metadata.PackageNotFoundError, ValueError):
+    except (
+        ModuleNotFoundError,
+        importlib.metadata.PackageNotFoundError,
+        ValueError,
+        Exception,
+    ):
         sdk_installed = False
 
     binding = _codex_package_binding()
     if binding is not None:
         cli_path = str(binding[0])
-    if cli_path is None:
-        which_codex = shutil.which("codex")
-        if which_codex and Path(which_codex).is_file():
-            cli_path = str(Path(which_codex).resolve())
     return sdk_installed, sdk_ver, cli_path
 
 
@@ -786,6 +954,7 @@ def qualify_antigravity_subscription_runtime(
         unverified_or_unavailable_model_ids=UNVERIFIED_ANTIGRAVITY_MODELS,
         account_independent_metadata={
             "qualified_cli_versions": AGY_VERSION_RANGE,
+            "runtime_source": "agy_cli",
             "secret_read_performed": False,
             "sanitized_child_env": True,
         },
@@ -808,6 +977,8 @@ def qualify_codex_subscription_runtime(
     sdk_version_override: str | None = None,
     runtime_version_override: str | None = None,
     cli_executable_override: str | None = None,
+    trusted_native_executable: Path | str | None = None,
+    expected_cli_sha256: str | None = None,
     auth_present_override: bool | None = None,
     desktop_present_override: bool | None = None,
     supported_models: tuple[str, ...] | None = None,
@@ -826,18 +997,56 @@ def qualify_codex_subscription_runtime(
     probed_sdk_ok, probed_sdk_ver, probed_cli = _probe_codex_sdk_and_bundled_binary()
     sdk_present = sdk_installed_override if sdk_installed_override is not None else probed_sdk_ok
     sdk_ver = sdk_version_override if sdk_version_override is not None else probed_sdk_ver
-    cli_exe = cli_executable_override if cli_executable_override is not None else probed_cli
-    package = _codex_package_binding()
-    cli_identity = (
-        (str(package[0]), package[1])
-        if package and str(package[0]) == cli_exe and codex_binary_matches(package)
-        else None
-    )
-    runtime_ver = (
-        runtime_version_override
-        if runtime_version_override is not None
-        else (sdk_ver if sdk_ver in CODEX_QUALIFIED_RUNTIME_VERSIONS else None)
-    )
+
+    native_error: str | None = None
+    cli_identity: tuple[str, str] | None = None
+    if trusted_native_executable is not None:
+        runtime_source = "trusted_native_npm"
+        try:
+            native_path, native_sha = validate_trusted_native_executable(
+                trusted_native_executable,
+                expected_sha256=expected_cli_sha256,
+            )
+            cli_exe: str | None = str(native_path)
+            cli_identity = (str(native_path), native_sha)
+        except ValueError as exc:
+            cli_exe = str(trusted_native_executable)
+            native_error = str(exc)
+    elif cli_executable_override is not None:
+        runtime_source = "wheel_record"
+        cli_exe = cli_executable_override
+        package = _codex_package_binding()
+        cli_identity = (
+            (str(package[0]), package[1])
+            if package and str(package[0]) == cli_exe and codex_binary_matches(package)
+            else _cli_identity(cli_exe)
+        )
+    else:
+        runtime_source = "wheel_record"
+        cli_exe = probed_cli
+        package = _codex_package_binding()
+        cli_identity = (
+            (str(package[0]), package[1])
+            if package and str(package[0]) == cli_exe and codex_binary_matches(package)
+            else None
+        )
+
+    cli_probe_ok = True
+    cli_probe_reason = "qualified"
+    if runtime_version_override is not None:
+        runtime_ver: str | None = runtime_version_override
+    elif native_error is not None or cli_identity is None:
+        runtime_ver = None
+        cli_probe_ok = False
+        cli_probe_reason = native_error or "Codex CLI binary identity unavailable."
+    else:
+        cli_probe_ok, runtime_ver, cli_probe_reason = _probe_codex_cli_version_and_capabilities(
+            Path(cli_identity[0]),
+            cli_identity[1],
+            base_env=sanitized_env,
+            require_models_subcommand=discover_models,
+        )
+
     auth_present = (
         auth_present_override
         if auth_present_override is not None
@@ -848,21 +1057,15 @@ def qualify_codex_subscription_runtime(
     )
 
     reasons: list[str] = []
-    if not sdk_present:
+    if not sdk_present or not sdk_ver:
         state: RuntimeEligibilityState = "UNAVAILABLE"
-        reasons.append("Official openai-codex Python SDK is not installed.")
-    elif sdk_ver != CODEX_PINNED_SDK_VERSION:
+        reasons.append("Official openai-codex Python SDK is not installed or lacks required API.")
+    elif native_error is not None:
         state = "BLOCKED"
-        reasons.append(
-            f"Unqualified openai-codex SDK version '{sdk_ver}' "
-            f"(expected pinned '{CODEX_PINNED_SDK_VERSION}')."
-        )
-    elif runtime_ver not in CODEX_QUALIFIED_RUNTIME_VERSIONS:
+        reasons.append(f"Opt-in native Codex executable rejected: {native_error}")
+    elif not cli_probe_ok or not runtime_ver:
         state = "BLOCKED"
-        reasons.append(
-            f"Unqualified Codex runtime version '{runtime_ver}' "
-            f"(expected one of {sorted(CODEX_QUALIFIED_RUNTIME_VERSIONS)})."
-        )
+        reasons.append(f"Codex CLI capability/version probe failed: {cli_probe_reason}")
     elif not auth_present:
         state = "UNAVAILABLE"
         reasons.append("Codex subscription authentication session is not present on host.")
@@ -872,7 +1075,7 @@ def qualify_codex_subscription_runtime(
     else:
         state = "QUALIFIED"
         reasons.append(
-            "Codex subscription SDK runtime qualified with denial guard and read_only / "
+            "Codex subscription runtime qualified with denial guard and read_only / "
             "workspace_write sandboxes."
         )
 
@@ -956,6 +1159,7 @@ def qualify_codex_subscription_runtime(
         account_independent_metadata={
             "pinned_sdk_version": CODEX_PINNED_SDK_VERSION,
             "qualified_runtime_versions": ",".join(sorted(CODEX_QUALIFIED_RUNTIME_VERSIONS)),
+            "runtime_source": runtime_source,
             "secret_read_performed": False,
             "sanitized_child_env": True,
         },
@@ -1161,10 +1365,13 @@ __all__ = [
     "discover_subscription_models",
     "enforce_subscription_only_profile",
     "evaluate_runtime_eligibility",
+    "format_runtime_diagnostic_report",
     "qualify_all_subscription_runtimes",
     "qualify_antigravity_subscription_runtime",
     "qualify_codex_subscription_runtime",
     "qualify_desktop_only_surface",
     "qualified_codex_worker",
+    "redact_diagnostic_text",
     "to_runtime_observation",
+    "validate_trusted_native_executable",
 ]

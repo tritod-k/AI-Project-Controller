@@ -355,3 +355,73 @@ def test_default_subscription_role_registry_prefers_hydrogen_then_flash() -> Non
     assert fallback_omitted.selected_binding is not None
     assert fallback_omitted.selected_binding.binding_id == "worker-agy-fast"
     assert fallback_omitted.selected_binding.model_id == "gemini-3.8-flash-medium"
+
+
+def test_a03_independent_explicit_discovered_model_and_implicit_rejection() -> None:
+    """Explicitly discovered models resolve per role while implicit/unverified selectors fail."""
+    base_obs = _default_observations()
+    with_new_models = tuple(
+        obs.model_copy(
+            update={"supported_models": (*obs.supported_models, "gpt-5.4-codex")}
+        )
+        if obs.provider_id == "codex"
+        else obs.model_copy(
+            update={"supported_models": (*obs.supported_models, "gemini-4.5-pro")}
+        )
+        if obs.provider_id == "gemini-antigravity"
+        else obs
+        for obs in base_obs
+    )
+    reg = build_default_subscription_role_registry(with_new_models)
+
+    rev_dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            explicit_model_id="gpt-5.4-codex",
+            worker_provider_family="google_antigravity",
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert rev_dec.outcome == "SELECTED"
+    assert rev_dec.selected_binding is not None
+    assert rev_dec.selected_binding.model_id == "gpt-5.4-codex"
+    assert rev_dec.independence_level == "cross_provider"
+
+    for bad_selector in ("auto", "default", "flash", "argon", "nonexistent-model"):
+        bad_dec = reg.resolve(
+            RoleSelectionRequest(role="worker", explicit_model_id=bad_selector)
+        )
+        assert bad_dec.outcome == "NO_ELIGIBLE_BINDING"
+        assert bad_dec.selected_binding is None
+
+    # Even if a custom binding uses a reserved alias in supported_models, resolve rejects it.
+    custom_obs = (
+        ProviderRuntimeObservation(
+            provider_id="gemini-antigravity",
+            provider_family="google_antigravity",
+            auth_mode="antigravity_subscription",
+            runtime_state="QUALIFIED",
+            supported_models=("flash", "gemini-4-hydrogen-medium"),
+            supported_modes=("worker",),
+            capabilities={"filesystem": CapabilityStatus.AVAILABLE},
+        ),
+    )
+    custom_reg = RoleBasedModelRegistry(observations=lambda: custom_obs)
+    custom_reg.register(
+        RoleModelBinding(
+            binding_id="worker-agy-flash-alias",
+            role="worker",
+            provider_id="gemini-antigravity",
+            provider_family="google_antigravity",
+            model_id="flash",
+            model_tier="fast_worker",
+            execution_mode="worker",
+            auth_mode="antigravity_subscription",
+            required_capabilities=("filesystem",),
+        )
+    )
+    alias_dec = custom_reg.resolve(
+        RoleSelectionRequest(role="worker", explicit_model_id="flash")
+    )
+    assert alias_dec.outcome == "NO_ELIGIBLE_BINDING"
+    assert alias_dec.selected_binding is None

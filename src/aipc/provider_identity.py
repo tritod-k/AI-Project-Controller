@@ -158,17 +158,9 @@ class RoleIdentity(CanonicalRecord):
 
     @model_validator(mode="after")
     def validate_profile(self):
-        from aipc.adapters.codex.transport import (
-            RUNTIME_VERSIONS as CODEX_QUALIFIED_RUNTIME_VERSIONS,
-        )
         from aipc.adapters.gemini.doctor import is_compatible_agy_version
 
-        codex = self.provider == "codex"
-        version_ok = (
-            self.version in CODEX_QUALIFIED_RUNTIME_VERSIONS
-            if codex
-            else is_compatible_agy_version(self.version)
-        )
+        version_ok = is_compatible_agy_version(self.version)
         model_ok = (
             isinstance(self.model, str)
             and bool(self.model)

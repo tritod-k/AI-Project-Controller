@@ -202,17 +202,21 @@ class ACPGeminiTransport:
                 },
             )
             info, capabilities = result.get("agentInfo"), result.get("agentCapabilities")
+            agent_version = info.get("version") if isinstance(info, dict) else None
             if (
                 type(result.get("protocolVersion")) is not int
                 or result["protocolVersion"] != 1
                 or not isinstance(info, dict)
                 or not isinstance(capabilities, dict)
                 or info.get("name") != "gemini-cli"
-                or info.get("version") != REFERENCE_VERSION
+                or not isinstance(agent_version, str)
+                or not agent_version.strip()
+                or agent_version.strip() != agent_version
+                or len(agent_version) > 128
                 or capabilities.get("loadSession") is not True
             ):
                 raise GeminiProtocolError("unsupported ACP/runtime compatibility")
-            self.version = result["agentInfo"]["version"]
+            self.version = agent_version
         if self.failure:
             raise self.failure
         return {"runtime_version": self.version}

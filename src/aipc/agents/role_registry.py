@@ -205,6 +205,38 @@ class RoleBasedModelRegistry:
 
     def resolve(self, request: RoleSelectionRequest) -> RoleResolutionDecision:
         request = RoleSelectionRequest.model_validate(request)
+        if request.explicit_model_id is not None:
+            from aipc.provider_identity import _IMPLICIT_OR_RESERVED_SELECTORS
+
+            if request.explicit_model_id.strip().lower() in _IMPLICIT_OR_RESERVED_SELECTORS:
+                role_bindings = self.bindings_for_role(request.role)
+                policy_dig = digest(
+                    {
+                        "request": request.model_dump(mode="json"),
+                        "bindings": [b.model_dump(mode="json") for b in role_bindings],
+                    }
+                )
+                return RoleResolutionDecision(
+                    role=request.role,
+                    outcome="NO_ELIGIBLE_BINDING",
+                    selected_binding=None,
+                    independence_level="not_applicable",
+                    fallback_chain=(),
+                    rejected_bindings=tuple(
+                        RejectedBindingReason(
+                            binding_id=b.binding_id,
+                            provider_id=b.provider_id,
+                            model_id=b.model_id,
+                            code="EXPLICIT_MISMATCH",
+                            detail=(
+                                f"Implicit or reserved selector '{request.explicit_model_id}' "
+                                "is prohibited."
+                            ),
+                        )
+                        for b in role_bindings
+                    ),
+                    policy_digest=policy_dig,
+                )
         observations = self._observed_map()
         role_bindings = self.bindings_for_role(request.role)
 
@@ -413,6 +445,80 @@ class RoleBasedModelRegistry:
                 binding.binding_id,
             )
             eligible.append((sort_key, binding, independence))
+
+        if not eligible and request.explicit_model_id is not None and request.explicit_binding_id is None:
+            from aipc.provider_identity import _EXPLICIT_MODEL_RE, _IMPLICIT_OR_RESERVED_SELECTORS
+
+            exp_model = request.explicit_model_id.strip()
+            exp_valid = (
+                bool(exp_model)
+                and exp_model == request.explicit_model_id
+                and ".." not in exp_model
+                and _EXPLICIT_MODEL_RE.fullmatch(exp_model) is not None
+                and exp_model.lower() not in _IMPLICIT_OR_RESERVED_SELECTORS
+            )
+            if exp_valid:
+                for template in role_bindings:
+                    if template.binding_id in request.attempted_binding_ids:
+                        continue
+                    obs = observations.get(template.provider_id)
+                    if (
+                        obs is None
+                        or obs.runtime_state != "QUALIFIED"
+                        or exp_model in obs.unverified_models
+                        or exp_model not in obs.supported_models
+                        or obs.model_states.get(exp_model, "QUALIFIED") != "QUALIFIED"
+                        or template.execution_mode not in obs.supported_modes
+                    ):
+                        continue
+                    all_req_caps = tuple(
+                        dict.fromkeys(
+                            (*template.required_capabilities, *request.required_capabilities)
+                        )
+                    )
+                    if any(
+                        obs.capabilities.get(cap) != CapabilityStatus.AVAILABLE
+                        for cap in all_req_caps
+                    ):
+                        continue
+                    independence: IndependenceClassification = "not_applicable"
+                    cross_provider_rank = 0
+                    if request.role == "reviewer" and request.worker_provider_family is not None:
+                        is_cross = (
+                            template.provider_family.strip().lower()
+                            != request.worker_provider_family.strip().lower()
+                        )
+                        if (
+                            not is_cross
+                            and request.reviewer_independence_policy == "cross_provider_required"
+                        ):
+                            continue
+                        independence = (
+                            "cross_provider" if is_cross else "same_provider_isolated_session"
+                        )
+                        if request.reviewer_independence_policy == "prefer_cross_provider":
+                            cross_provider_rank = 0 if is_cross else 1
+                    dynamic_binding = template.model_copy(
+                        update={
+                            "binding_id": f"{template.binding_id}:{exp_model}",
+                            "model_id": exp_model,
+                        }
+                    )
+                    if dynamic_binding.binding_id in request.attempted_binding_ids:
+                        continue
+                    tier_rank = (
+                        request.preferred_tiers.index(dynamic_binding.model_tier)
+                        if dynamic_binding.model_tier in request.preferred_tiers
+                        else len(request.preferred_tiers)
+                    )
+                    sort_key = (
+                        cross_provider_rank,
+                        tier_rank,
+                        -dynamic_binding.priority,
+                        dynamic_binding.fallback_order,
+                        dynamic_binding.binding_id,
+                    )
+                    eligible.append((sort_key, dynamic_binding, independence))
 
         eligible.sort(key=lambda item: item[0])
         policy_dig = digest(

@@ -24,6 +24,21 @@ SDK_VERSION = "0.160.0"
 RUNTIME_VERSIONS = {"0.159.2", "0.160.0"}
 
 
+def _verify_codex_sdk_surface(sdk) -> None:
+    """Fail closed if the installed openai-codex SDK lacks required security/control surfaces."""
+    try:
+        _ = sdk.AsyncCodex
+        _ = sdk.CodexConfig
+        _ = sdk.ApprovalMode.deny_all
+        _ = sdk.Sandbox.read_only
+        _ = sdk.Sandbox.workspace_write
+        _ = sdk.AsyncTurnHandle
+        v2_all = importlib.import_module("openai_codex.generated.v2_all")
+        _ = v2_all.ConfigReadResponse
+    except (AttributeError, ImportError) as exc:
+        raise CodexUnsupportedVersionError() from exc
+
+
 class CodexTransport(Protocol):
     async def readiness(self, workspace: Path) -> dict: ...
     async def start_thread(self, workspace: Path) -> str: ...
@@ -151,6 +166,7 @@ class SdkCodexTransport:
         self.env = dict(env) if env is not None else None
         self.client = None
         self.sdk = None
+        self.sdk_version = None
         self.threads = {}
         self.turns = {}
         self.workspace = None
@@ -160,9 +176,12 @@ class SdkCodexTransport:
         if self.sdk is None:
             try:
                 version = importlib.metadata.version("openai-codex")
-                if version != SDK_VERSION:
+                if not isinstance(version, str) or not version.strip():
                     raise CodexUnsupportedVersionError()
-                self.sdk = importlib.import_module("openai_codex")
+                sdk = importlib.import_module("openai_codex")
+                _verify_codex_sdk_surface(sdk)
+                self.sdk_version = version.strip()
+                self.sdk = sdk
             except (ModuleNotFoundError, importlib.metadata.PackageNotFoundError):
                 raise CodexUnavailableError() from None
         return self.sdk
@@ -222,8 +241,10 @@ class SdkCodexTransport:
         runtime = self.config.runtime_path
         if runtime is not None:
             check_ancestors(runtime)
-            if not runtime.is_file():
+            if not runtime.is_absolute() or not runtime.is_file() or runtime.resolve() != runtime:
                 raise CodexUnavailableError()
+            if runtime.suffix.lower() in {".cmd", ".bat", ".ps1", ".sh"}:
+                raise CodexUnsupportedVersionError()
         import json
 
         overrides = tuple(
@@ -250,8 +271,10 @@ class SdkCodexTransport:
         install_denial_guard(client, env=self.env)
         try:
             await client.__aenter__()
-            version = client.metadata.serverInfo.version.split()[0]
-            if version not in RUNTIME_VERSIONS:
+            server_info = getattr(getattr(client, "metadata", None), "serverInfo", None)
+            raw_ver = getattr(server_info, "version", None)
+            version = raw_ver.split()[0] if isinstance(raw_ver, str) and raw_ver.strip() else ""
+            if not version:
                 raise CodexUnsupportedVersionError()
             account = await client.account(refresh_token=False)
             if account.account is None:
@@ -281,7 +304,7 @@ class SdkCodexTransport:
                 raise
             self._raise(exc)
         self.client, self.workspace = client, workspace
-        self.info = dict(sdk_version=SDK_VERSION, runtime_version=version)
+        self.info = dict(sdk_version=self.sdk_version or SDK_VERSION, runtime_version=version)
         return dict(self.info)
 
     @staticmethod

@@ -160,8 +160,15 @@ class SDKClaudeTransport:
         self.config = config
         try:
             self.sdk = importlib.import_module("claude_agent_sdk")
-            if importlib.metadata.version("claude-agent-sdk") != SDK_VERSION:
-                raise ClaudeUnavailableError("UNSUPPORTED_SDK_VERSION")
+            self.sdk_version = importlib.metadata.version("claude-agent-sdk")
+            for attr in (
+                "ClaudeAgentOptions",
+                "ClaudeSDKClient",
+                "HookMatcher",
+                "PermissionResultDeny",
+            ):
+                if not hasattr(self.sdk, attr):
+                    raise ClaudeUnavailableError("UNSUPPORTED_SDK_VERSION")
         except (ImportError, importlib.metadata.PackageNotFoundError):
             raise ClaudeUnavailableError("SDK_MISSING") from None
         self.sessions = {}
@@ -172,7 +179,11 @@ class SDKClaudeTransport:
             raise ClaudeSandboxError()
         if not info.get("authenticated"):
             raise ClaudeAuthenticationError()
-        if info.get("sdk_version") != SDK_VERSION or info.get("runtime_version") != "2.1.281":
+        if (
+            not info.get("sdk_version")
+            or not info.get("runtime_version")
+            or not info.get("compatible", True)
+        ):
             raise ClaudeUnavailableError("UNSUPPORTED_RUNTIME_VERSION")
         return {k: info[k] for k in ("sdk_version", "runtime_version")}
 

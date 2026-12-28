@@ -163,3 +163,59 @@ def test_live_blockers_are_not_pass(monkeypatch):
     report = claude_live_smoke.run()
     assert report["status"] == "BLOCKED_WITH_REASON"
     assert all(value != "PASS" for value in report["live"].values())
+
+
+def test_claude_accepts_unseen_compatible_versions_and_rejects_missing_capabilities(
+    tmp_path, monkeypatch
+):
+    import importlib
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    from aipc.adapters.claude import doctor
+    from aipc.adapters.claude.errors import ClaudeUnavailableError
+    from aipc.adapters.claude.transport import SDKClaudeTransport
+
+    fake_sdk = SimpleNamespace(
+        ClaudeAgentOptions=object,
+        ClaudeSDKClient=object,
+        HookMatcher=object,
+        PermissionResultDeny=object,
+    )
+    orig_import = importlib.import_module
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name, *a, **kw: (
+            fake_sdk if name == "claude_agent_sdk" else orig_import(name, *a, **kw)
+        ),
+    )
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.3.1")
+    monkeypatch.setattr(
+        doctor,
+        "runtime_info",
+        lambda: dict(
+            sdk_version="0.3.1",
+            runtime_version="2.2.0",
+            authenticated=True,
+            sandbox_available=True,
+            compatible=True,
+        ),
+    )
+    transport = SDKClaudeTransport(worker(tmp_path).config)
+    info = asyncio.run(transport.readiness(Path(task(tmp_path).workspace)))
+    assert info == {"sdk_version": "0.3.1", "runtime_version": "2.2.0"}
+
+    monkeypatch.setattr(
+        doctor,
+        "runtime_info",
+        lambda: dict(
+            sdk_version="0.3.1",
+            runtime_version="2.2.0",
+            authenticated=True,
+            sandbox_available=True,
+            compatible=False,
+        ),
+    )
+    with pytest.raises(ClaudeUnavailableError):
+        asyncio.run(transport.readiness(Path(task(tmp_path).workspace)))

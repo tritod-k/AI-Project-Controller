@@ -33,14 +33,14 @@ SYNTHETIC_GOOGLE_KEY = "AIza" + "B" * 35
     [
         (v, "", 0, ok)
         for v, ok in (
+            ("1.5.1", True),
             ("1.5.2", True),
             ("1.5.9", True),
             ("1.5.10", True),
             ("1.6.0", True),
-            ("1.5.1", False),
-            ("2.0.0", False),
+            ("1.6.0-rc1", True),
+            ("2.0.0", True),
             ("invalid", False),
-            ("1.6.0-rc1", False),
         )
     ]
     + [
@@ -303,21 +303,23 @@ def test_a01_deterministic_blocked_and_unavailable_states_for_missing_prereqs(
     assert flash_decision.eligible is True
     assert flash_decision.resolved_model == "gemini-3.8-flash-medium"
 
-    # 6. Codex missing SDK / wrong SDK version / missing auth
+    # 6. Codex missing SDK / unseen compatible SDK version / missing auth
     no_sdk = qualify_codex_subscription_runtime(
         home_dir=empty_home,
         sdk_installed_override=False,
     )
     assert no_sdk.eligibility_state == "UNAVAILABLE"
 
-    wrong_sdk = qualify_codex_subscription_runtime(
+    unseen_sdk = qualify_codex_subscription_runtime(
         home_dir=empty_home,
         sdk_installed_override=True,
-        sdk_version_override="0.100.0",
-        runtime_version_override="0.160.0",
+        sdk_version_override="0.165.0",
+        runtime_version_override="0.166.0",
         auth_present_override=True,
     )
-    assert wrong_sdk.eligibility_state == "BLOCKED"
+    assert unseen_sdk.eligibility_state == "QUALIFIED"
+    assert unseen_sdk.sdk_version == "0.165.0"
+    assert unseen_sdk.runtime_version == "0.166.0"
 
     no_codex_auth = qualify_codex_subscription_runtime(
         home_dir=empty_home,
@@ -406,3 +408,112 @@ def test_antigravity_1_5_8_and_hydrogen_qualification(tmp_path: Path) -> None:
     assert report.eligibility_state == "QUALIFIED"
     assert "gemini-4-hydrogen-medium" in report.supported_model_ids
     assert "argon" in report.unverified_or_unavailable_model_ids
+
+
+def test_codex_separate_cli_version_trusted_npm_and_no_path_shadow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Measure real Codex CLI version separately from SDK, support opt-in native exe, no PATH."""
+    import hashlib
+    import os
+    import subprocess
+
+    import aipc.adapters.subscription_qualification as sq
+
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text('{"present": true}', encoding="utf-8")
+
+    # 1. PATH shadow must NEVER be used as fallback when wheel binding is absent
+    shadow_bin = tmp_path / "path_shadow" / ("codex.exe" if os.name == "nt" else "codex")
+    shadow_bin.parent.mkdir(parents=True)
+    shadow_bin.write_bytes(b"shadow-codex")
+    monkeypatch.setattr(sq, "_codex_package_binding", lambda: None)
+    monkeypatch.setattr(sq.shutil, "which", lambda _name: str(shadow_bin))
+    _ok, _ver, probed_cli = sq._probe_codex_sdk_and_bundled_binary()
+    assert probed_cli is None
+
+    # 2. Opt-in trusted native executable (must be .exe on Windows, no .cmd shim, verified hash)
+    shim_cmd = tmp_path / "npm" / "codex.cmd"
+    shim_cmd.parent.mkdir(parents=True)
+    shim_cmd.write_text("@echo off\n", encoding="utf-8")
+    shim_rep = qualify_codex_subscription_runtime(
+        home_dir=home,
+        sdk_installed_override=True,
+        sdk_version_override="0.160.0",
+        trusted_native_executable=shim_cmd,
+        auth_present_override=True,
+    )
+    assert shim_rep.eligibility_state == "BLOCKED"
+    assert "shell wrapper" in shim_rep.reasons[0]
+
+    native_name = "codex.exe" if os.name == "nt" else "codex"
+    native_exe = tmp_path / "npm_native" / native_name
+    native_exe.parent.mkdir(parents=True)
+    native_exe.write_bytes(b"trusted-native-codex")
+    native_exe.chmod(0o755)
+    native_sha = hashlib.sha256(b"trusted-native-codex").hexdigest()
+
+    def mock_run(argv, **kwargs):
+        if argv[1:] == ["--version"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="codex-cli 0.165.0\n", stderr="")
+        if argv[1:] == ["exec", "--help"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="--ephemeral --json --output-schema", stderr=""
+            )
+        raise AssertionError(f"Unexpected argv: {argv}")
+
+    monkeypatch.setattr(sq.subprocess, "run", mock_run)
+    native_rep = qualify_codex_subscription_runtime(
+        home_dir=home,
+        sdk_installed_override=True,
+        sdk_version_override="0.160.0",
+        trusted_native_executable=native_exe,
+        expected_cli_sha256=native_sha,
+        auth_present_override=True,
+    )
+    assert native_rep.eligibility_state == "QUALIFIED"
+    assert native_rep.sdk_version == "0.160.0"
+    assert native_rep.runtime_version == "0.165.0"
+    assert native_rep.account_independent_metadata["runtime_source"] == "trusted_native_npm"
+    assert native_rep.cli_identity == (str(native_exe), native_sha)
+
+    # 3. Missing required CLI flags fails closed
+    def mock_missing_flags(argv, **kwargs):
+        if argv[1:] == ["--version"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="codex-cli 0.165.0\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="--ephemeral", stderr="")
+
+    monkeypatch.setattr(sq.subprocess, "run", mock_missing_flags)
+    missing_flags_rep = qualify_codex_subscription_runtime(
+        home_dir=home,
+        sdk_installed_override=True,
+        sdk_version_override="0.160.0",
+        trusted_native_executable=native_exe,
+        auth_present_override=True,
+    )
+    assert missing_flags_rep.eligibility_state == "BLOCKED"
+    assert "--json" in missing_flags_rep.reasons[0]
+
+    # 4. Diagnostics report role/source/path/hash/versions/selector and redact secrets/user paths
+    diag = sq.format_runtime_diagnostic_report(
+        native_rep,
+        role="reviewer",
+        selector="gpt-5.4-codex",
+    )
+    assert diag["role"] == "reviewer"
+    assert diag["source"] == "trusted_native_npm"
+    assert diag["hash"] == native_sha
+    assert diag["observed_versions"] == {"sdk_version": "0.160.0", "runtime_version": "0.165.0"}
+    assert diag["selector"] == "gpt-5.4-codex"
+
+    redacted = sq.redact_diagnostic_text(
+        r"Failed at C:\Users\Alice\exports\secret.json "
+        "with Bearer tok123 and api_key=sk-1234567890"
+    )
+    assert "Alice" not in redacted
+    assert "tok123" not in redacted
+    assert "sk-1234567890" not in redacted
+    assert "[REDACTED_USER_PATH]" in redacted
+    assert "[REDACTED]" in redacted

@@ -20,10 +20,10 @@ DEFAULT_CISL_VERIFIER_IMAGE = "aipc-cisl-verify:py313-v1"
 
 
 def is_compatible_agy_version(version: str) -> bool:
-    """Accept stable SemVer releases in the qualified major-version range."""
-    if re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version) is None:
+    """Accept valid non-empty SemVer-like CLI version strings; capabilities gate eligibility."""
+    if not isinstance(version, str) or len(version) > 64:
         return False
-    return (1, 5, 2) <= tuple(map(int, version.split("."))) < (2, 0, 0)
+    return re.fullmatch(r"\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?", version) is not None
 
 
 REQUIRED_AGY_FLAGS: tuple[str, ...] = (
@@ -248,7 +248,7 @@ def qualify_antigravity_runtime(
                 cached = (
                     False,
                     version_str,
-                    (f"unqualified agy version '{version_str}', expected {AGY_VERSION_RANGE}"),
+                    f"unreadable or invalid agy version '{version_str}'",
                 )
             else:
                 # 2. Verify required security flags in help output

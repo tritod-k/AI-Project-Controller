@@ -120,20 +120,32 @@ def test_qualify_all_subscription_runtimes_strict_subprocess_and_env_isolation(
         calls.append((list(argv), call_env))
         assert "OPENAI_API_KEY" not in call_env
         assert "GEMINI_API_KEY" not in call_env
+        exe_name = Path(argv[0]).name
         cmd = argv[1:]
-        if cmd == ["--version"]:
+        if exe_name == "agy" and cmd == ["--version"]:
             assert "SAFE_KEEP" not in call_env
             return subprocess.CompletedProcess(argv, 0, stdout="1.5.30\n", stderr="")
-        if cmd == ["-h"]:
+        if exe_name == "agy" and cmd == ["-h"]:
             assert "SAFE_KEEP" not in call_env
             help_flags = (
                 "--sandbox --mode --settings --output-format --disable-slash-commands -p --model"
             )
             return subprocess.CompletedProcess(argv, 0, stdout=help_flags, stderr="")
-        if cmd == ["models"]:
+        if exe_name == "agy" and cmd == ["models"]:
             assert call_env.get("SAFE_KEEP") == "present"
             return subprocess.CompletedProcess(argv, 0, stdout=tsv, stderr="")
-        if cmd == ["debug", "models"]:
+        if exe_name == "codex" and cmd == ["--version"]:
+            assert call_env.get("SAFE_KEEP") == "present"
+            return subprocess.CompletedProcess(argv, 0, stdout="codex-cli 0.165.0\n", stderr="")
+        if exe_name == "codex" and cmd == ["exec", "--help"]:
+            assert call_env.get("SAFE_KEEP") == "present"
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="--ephemeral --json --output-schema", stderr=""
+            )
+        if exe_name == "codex" and cmd == ["debug", "--help"]:
+            assert call_env.get("SAFE_KEEP") == "present"
+            return subprocess.CompletedProcess(argv, 0, stdout="models", stderr="")
+        if exe_name == "codex" and cmd == ["debug", "models"]:
             assert call_env.get("SAFE_KEEP") == "present"
             payload = {
                 "models": [
@@ -159,10 +171,15 @@ def test_qualify_all_subscription_runtimes_strict_subprocess_and_env_isolation(
         "gemini-3.8-flash-medium",
     )
     assert suite.providers["codex"].supported_model_ids == ("gpt-5.3-codex",)
+    assert suite.providers["codex"].sdk_version == "0.160.0"
+    assert suite.providers["codex"].runtime_version == "0.165.0"
     assert [argv[1:] for argv, _ in calls] == [
         ["--version"],
         ["-h"],
         ["models"],
+        ["--version"],
+        ["exec", "--help"],
+        ["debug", "--help"],
         ["debug", "models"],
     ]
 
@@ -968,3 +985,88 @@ def test_reviewer_report_selector_bound_conflicting_startup_model_raises_respons
         external=True,
     )
     assert reported == "UNVERIFIED"
+
+
+def test_unseen_versions_trusted_npm_worker_binding_and_discovered_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RoleIdentity and qualified_codex_worker support unseen versions and opt-in native npm."""
+    import os
+
+    agy_exe, agy_sha = _fake_exe(tmp_path / "agy.exe", b"agy-v2")
+    agy_id = RoleIdentity(
+        assurance="SELECTOR_BOUND",
+        provider="gemini-antigravity",
+        model="gemini-4.5-pro",
+        executable=str(agy_exe),
+        sha256=agy_sha,
+        version="2.0.0",
+        deadline=1800,
+    )
+    assert agy_id.version == "2.0.0"
+
+    codex_name = "codex.exe" if os.name == "nt" else "codex"
+    codex_exe, codex_sha = _fake_exe(tmp_path / codex_name, b"codex-npm-v0165")
+    codex_id = RoleIdentity(
+        assurance="STRICT",
+        provider="codex",
+        model="gpt-5.4-codex",
+        executable=str(codex_exe),
+        sha256=codex_sha,
+        version="0.165.0",
+        deadline=1800,
+    )
+    codex_report = _make_report(
+        provider="codex",
+        executable=codex_exe,
+        sha256=codex_sha,
+        version="0.165.0",
+        models=("gpt-5.4-codex",),
+    ).model_copy(
+        update={
+            "sdk_version": "0.160.0",
+            "account_independent_metadata": {
+                "runtime_source": "trusted_native_npm",
+                "secret_read_performed": False,
+            },
+        }
+    )
+    monkeypatch.setattr(sq, "_codex_package_binding", lambda: None)
+    assert sq.qualified_codex_worker(codex_report, "gpt-5.4-codex", role="worker") == (
+        codex_exe,
+        codex_sha,
+    )
+    codex_id.require_runtime(codex_report, "codex", "gpt-5.4-codex", 1800, role="worker")
+
+    # Binary replacement after qualification fails closed
+    codex_exe.write_bytes(b"replaced-codex")
+    codex_exe.chmod(0o755)
+    assert sq.qualified_codex_worker(codex_report, "gpt-5.4-codex", role="worker") is None
+    with pytest.raises(ControllerError):
+        codex_id.require_runtime(codex_report, "codex", "gpt-5.4-codex", 1800, role="worker")
+
+
+def test_qualified_reviewer_transport_factory_refuses_launch_on_binary_drift(
+    tmp_path: Path,
+) -> None:
+    """No unintended subprocess launch occurs if the pinned reviewer binary drifts."""
+    import os
+
+    codex_name = "codex.exe" if os.name == "nt" else "codex"
+    codex_exe, codex_sha = _fake_exe(tmp_path / codex_name, b"codex-reviewer-v1")
+    report = _make_report(
+        provider="codex",
+        executable=codex_exe,
+        sha256=codex_sha,
+        version="0.165.0",
+        models=("gpt-5.4-codex",),
+    )
+
+    factory = gate.qualified_reviewer_transport_factory(report)
+    assert callable(factory)
+
+    codex_exe.write_bytes(b"codex-reviewer-drifted")
+    codex_exe.chmod(0o755)
+    with pytest.raises(LLMReviewError, match="response_identity"):
+        gate.qualified_reviewer_transport_factory(report)
