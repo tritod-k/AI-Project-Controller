@@ -10,6 +10,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from aipc.hardening.env_isolation import assert_child_env_isolated, build_sanitized_child_env
+
 REQUIRED_CLAUDE_FLAGS: tuple[str, ...] = (
     "--setting-sources",
     "--strict-mcp-config",
@@ -18,6 +20,24 @@ REQUIRED_CLAUDE_FLAGS: tuple[str, ...] = (
     "--permission-mode",
     "--disallowed-tools",
 )
+_SUBSCRIPTION_AUTH_METHODS: frozenset[str] = frozenset({"claude.ai", "oauth"})
+_KNOWN_AUTH_METHODS: frozenset[str] = frozenset(
+    {"none", "api_key", "oauth", "claude.ai", "bedrock", "vertex"}
+)
+
+
+def _run_probe(exe: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(exe), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        shell=False,
+        env=env,
+    )
 
 
 def runtime_info():
@@ -38,28 +58,14 @@ def runtime_info():
         exe = (
             Path(sdk.__file__).parent / "_bundled" / ("claude.exe" if os.name == "nt" else "claude")
         )
-        version = subprocess.run(
-            [str(exe), "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            shell=False,
-        )
+        child_env = build_sanitized_child_env()
+        assert_child_env_isolated(child_env)
+        version = _run_probe(exe, "--version", env=child_env)
         if version.returncode == 0:
             tokens = (version.stdout or "").strip().split()
             if tokens:
                 info["runtime_version"] = tokens[0]
-        help_res = subprocess.run(
-            [str(exe), "--help"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            shell=False,
-        )
+        help_res = _run_probe(exe, "--help", env=child_env)
         help_text = (help_res.stdout or "") + (help_res.stderr or "")
         missing_flags = [
             flag
@@ -67,27 +73,17 @@ def runtime_info():
             if re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text) is None
         ]
         info["cli_capabilities_ok"] = help_res.returncode == 0 and not missing_flags
-        auth = subprocess.run(
-            [str(exe), "auth", "status", "--json"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            shell=False,
-        )
-        status = json.loads(auth.stdout)
-        info["authenticated"] = status.get("loggedIn") is True
-        method = status.get("authMethod")
-        info["auth_source"] = (
-            method
-            if method in ("none", "api_key", "oauth", "claude.ai", "bedrock", "vertex")
-            else "runtime-reported (details withheld)"
-        )
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            info["authenticated"], info["auth_source"] = (
-                True,
-                "ANTHROPIC_API_KEY present (not authenticated by a paid call)",
+        auth = _run_probe(exe, "auth", "status", "--json", env=child_env)
+        if auth.returncode == 0:
+            status = json.loads(auth.stdout or "")
+            if not isinstance(status, dict):
+                raise ValueError("auth status payload must be a JSON object")
+            method = status.get("authMethod")
+            info["auth_source"] = (
+                method if method in _KNOWN_AUTH_METHODS else "runtime-reported (details withheld)"
+            )
+            info["authenticated"] = (
+                status.get("loggedIn") is True and method in _SUBSCRIPTION_AUTH_METHODS
             )
         # This is a dependency/platform prerequisite, not proof that the runtime sandbox started.
         info["sandbox_available"] = platform.system() == "Darwin" or (

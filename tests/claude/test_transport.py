@@ -219,3 +219,124 @@ def test_claude_accepts_unseen_compatible_versions_and_rejects_missing_capabilit
     )
     with pytest.raises(ClaudeUnavailableError):
         asyncio.run(transport.readiness(Path(task(tmp_path).workspace)))
+
+
+def _patch_doctor_runtime(tmp_path, monkeypatch, auth_returncode, auth_stdout):
+    import importlib
+    import importlib.metadata
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    from aipc.adapters.claude import doctor
+
+    fake_sdk_init = tmp_path / "claude_agent_sdk" / "__init__.py"
+    fake_sdk = SimpleNamespace(__file__=str(fake_sdk_init))
+    orig_import = importlib.import_module
+    orig_version = importlib.metadata.version
+
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name, *a, **kw: (
+            fake_sdk if name == "claude_agent_sdk" else orig_import(name, *a, **kw)
+        ),
+    )
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: "0.3.1" if name == "claude-agent-sdk" else orig_version(name),
+    )
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if cmd[1:] == ["--version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="2.2.0 (Claude Code)\n", stderr="")
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=" ".join(doctor.REQUIRED_CLAUDE_FLAGS), stderr=""
+            )
+        if cmd[1:] == ["auth", "status", "--json"]:
+            return subprocess.CompletedProcess(cmd, auth_returncode, stdout=auth_stdout, stderr="")
+        raise AssertionError(f"unexpected probe command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    expected_exe = str(
+        fake_sdk_init.parent / "_bundled" / ("claude.exe" if os.name == "nt" else "claude")
+    )
+    return doctor, expected_exe, calls
+
+
+def test_doctor_runtime_info_sanitizes_probes_and_preserves_parent(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-anthropic-sentinel")
+    monkeypatch.setenv("AIPC_OPERATOR_HMAC_KEY", "dummy-hmac-sentinel")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "dummy-vertex-sentinel")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    doctor, expected_exe, calls = _patch_doctor_runtime(
+        tmp_path,
+        monkeypatch,
+        0,
+        json.dumps({"loggedIn": True, "authMethod": "claude.ai"}),
+    )
+    info = doctor.runtime_info()
+
+    assert info["sdk_version"] == "0.3.1"
+    assert info["runtime_version"] == "2.2.0"
+    assert info["cli_capabilities_ok"] is True
+    assert info["compatible"] is True
+    assert info["authenticated"] is True
+    assert info["auth_source"] == "claude.ai"
+
+    assert [cmd for cmd, _ in calls] == [
+        [expected_exe, "--version"],
+        [expected_exe, "--help"],
+        [expected_exe, "auth", "status", "--json"],
+    ]
+    shared_env = calls[0][1]["env"]
+    for _, kwargs in calls:
+        assert kwargs["stdin"] is subprocess.DEVNULL
+        assert kwargs["shell"] is False
+        assert kwargs["capture_output"] is True
+        assert kwargs["text"] is True
+        assert kwargs["timeout"] == 20
+        assert kwargs["env"] is shared_env
+        assert "ANTHROPIC_API_KEY" not in shared_env
+        assert "AIPC_OPERATOR_HMAC_KEY" not in shared_env
+        assert "GOOGLE_GENAI_USE_VERTEXAI" not in shared_env
+        assert shared_env.get("HOME") == str(tmp_path)
+
+    assert os.environ.get("ANTHROPIC_API_KEY") == "dummy-anthropic-sentinel"
+    assert os.environ.get("AIPC_OPERATOR_HMAC_KEY") == "dummy-hmac-sentinel"
+    assert os.environ.get("GOOGLE_GENAI_USE_VERTEXAI") == "dummy-vertex-sentinel"
+
+
+@pytest.mark.parametrize(
+    "auth_returncode,auth_payload,expected_authenticated",
+    [
+        (0, {"loggedIn": True, "authMethod": "claude.ai"}, True),
+        (0, {"loggedIn": True, "authMethod": "oauth"}, True),
+        (0, {"loggedIn": True, "authMethod": "api_key"}, False),
+        (0, {"loggedIn": True, "authMethod": "bedrock"}, False),
+        (0, {"loggedIn": True, "authMethod": "vertex"}, False),
+        (0, {"loggedIn": False, "authMethod": "claude.ai"}, False),
+        (0, {"loggedIn": False, "authMethod": "none"}, False),
+        (0, {}, False),
+        (1, {"loggedIn": True, "authMethod": "claude.ai"}, False),
+        (1, {}, False),
+    ],
+)
+def test_doctor_runtime_info_rejects_paid_absent_and_failed_auth(
+    tmp_path, monkeypatch, auth_returncode, auth_payload, expected_authenticated
+):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-anthropic-sentinel")
+    doctor, _, _ = _patch_doctor_runtime(
+        tmp_path, monkeypatch, auth_returncode, json.dumps(auth_payload)
+    )
+    info = doctor.runtime_info()
+    assert info["authenticated"] is expected_authenticated
