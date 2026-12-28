@@ -60,7 +60,7 @@ def test_controller_signed_identity_binding_and_argv_dispatch(
     shadow_dir = tmp_path / "path_shadow"
     _fake_bin(shadow_dir / _agy_exe_name(), b"shadow-agy")
     _fake_bin(shadow_dir / _codex_exe_name(), b"shadow-codex")
-    monkeypatch.setenv("PATH", str(shadow_dir))
+    monkeypatch.setenv("PATH", f"{shadow_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
     monkeypatch.setattr(sq, "_codex_package_binding", lambda: None)
     monkeypatch.setattr(sq, "_is_bundled_codex_path", lambda _p: False)
@@ -71,8 +71,11 @@ def test_controller_signed_identity_binding_and_argv_dispatch(
     )
 
     probe_calls: list[list[str]] = []
+    real_run = subprocess.run
 
     def mock_probe(argv, **kwargs):
+        if argv and Path(argv[0]).name.lower() in ("git", "git.exe"):
+            return real_run(argv, **kwargs)
         probe_calls.append(list(argv))
         exe = Path(argv[0])
         cmd = argv[1:]
@@ -91,7 +94,10 @@ def test_controller_signed_identity_binding_and_argv_dispatch(
             return subprocess.CompletedProcess(argv, 0, stdout="codex-cli 0.172.0\n", stderr="")
         if exe == codex_exe and cmd == ["exec", "--help"]:
             return subprocess.CompletedProcess(
-                argv, 0, stdout="--ephemeral --json --output-schema", stderr=""
+                argv,
+                0,
+                stdout="--ephemeral --json --output-schema -s -m --ignore-user-config",
+                stderr="",
             )
         if exe == codex_exe and cmd == ["debug", "--help"]:
             return subprocess.CompletedProcess(argv, 0, stdout="models", stderr="")
@@ -550,7 +556,10 @@ def test_upgrade_then_revert_and_selector_bound_unverified_preservation(
             )
         if cmd == ["exec", "--help"]:
             return subprocess.CompletedProcess(
-                argv, 0, stdout="--ephemeral --json --output-schema", stderr=""
+                argv,
+                0,
+                stdout="--ephemeral --json --output-schema -s -m --ignore-user-config",
+                stderr="",
             )
         if cmd == ["debug", "--help"]:
             return subprocess.CompletedProcess(argv, 0, stdout="models", stderr="")
@@ -667,6 +676,7 @@ def test_worker_signed_argv_dispatch_and_mismatch_refusal(
     monkeypatch.setattr(sw, "_owned_worker_cli", fake_owned)
 
     task = TaskRequest(
+        schema_version="1.0",
         task_id="t-compat-1",
         project_id="proj-1",
         phase_id="p-1",

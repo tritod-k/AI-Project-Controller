@@ -245,43 +245,77 @@ AIPC 2.0 validates provider runtimes by **capability, protocol, sandbox, auth, a
 
 ### Where SDKs and Executables Come From
 
-- **Codex:** Python SDK comes from `openai-codex` in the project `.venv`. By default, `codex.exe` comes from the `openai-codex-cli-bin` wheel (`codex_cli_bin/bin/codex.exe`) verified via its wheel `RECORD` SHA-256 (`runtime_source=wheel_record`, no `PATH` lookup). For an opt-in native npm `codex.exe`, pin the exact canonical `.exe` path and SHA-256 (`runtime_source=trusted_native_npm`); `.cmd`/`.bat`/`.ps1` shims, symlinks, and `PATH` fallbacks are rejected.
-- **Antigravity:** Headless CLI uses the local `agy` executable (`runtime_source=agy_cli`).
-- **Claude:** Python SDK `claude-agent-sdk` uses its `_bundled\claude.exe`.
+- **Codex:** `openai-codex` comes from the active Development `.venv`. By default, `codex.exe` comes from `openai-codex-cli-bin` verified via wheel `RECORD` SHA-256 (`runtime_source=wheel_record`, no `PATH` lookup). For an opt-in npm native `codex.exe`, pin its explicit canonical absolute `.exe` path and independently verified SHA-256 (`runtime_source=trusted_native_npm`); `.cmd`/`.bat`/`.ps1` shims, symlinks, and `PATH` fallbacks are rejected.
+- **Antigravity:** Headless CLI uses the explicit `agy.exe` (`runtime_source=agy_cli`).
+- **SDK vs. CLI version:** `sdk_version` and `runtime_version` are measured separately; CLI version does not equal SDK version.
 
-### Account Discovery vs. Live Turns
+### Discovery vs. Signed Runtime Selection
 
-- **Discovery (zero live AI turn):** `--providers`, `agy models`, and `codex debug models` inspect local CLI flags, binary identity, and account-visible model catalogs without running a prompt or claiming `backend_model_verified`.
-- **Live Turn:** `--run-approved-plan` dispatches bounded worker/reviewer turns pinned to the signed `RoleIdentity` (`executable`, `sha256`, `version`, `model`, `deadline`). Missing backend model attestation remains `UNVERIFIED` with `backend_model_verified=false`.
+- `--providers`, `agy models`, and `codex debug models` are local discovery only (zero live AI turn, `backend_model_verified=false`). `--providers` inspects default runtimes and does **not** select the signed runtime.
+- Role-bound qualification uses `IdentityPolicy` (`worker` and `reviewer` `RoleIdentity`, `deadline=1800` seconds each) passed to `qualify_all_subscription_runtimes(discover_models=True, identity_policy=policy)`.
 
-### Inspect, Requalify, Sign & Revert (Without Editing Engine or Grants)
+### Sanitized Candidate Upgrade, Qualification, Diagnostics & Revert
 
-1. **Inspect & Requalify:** Run inside the project `.venv` via `tools.sanitized_exec`:
-
-```powershell
-$py = 'H:\AIPC\AIPC_Workspace\.venv_stable\Scripts\python.exe'
-& $py -B -m tools.sanitized_exec $py -B -m aipc --providers --container-image aipc-cisl-verify:py313-v1
-agy models
-codex debug models
-```
-
-Check `cli_executable`, `cli_identity` (SHA-256), `sdk_version`, `runtime_version`, `runtime_source`, and `supported_model_ids`.
-
-2. **Upgrade in `.venv` & Sign a New Plan Revision:**
+Run all commands from the Candidate checkout using the Development venv and source (`no Stable or global writes`):
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install --upgrade "openai-codex==<compatible_version>"
-.\.venv\Scripts\python.exe -B -m tools.sanitized_exec .\.venv\Scripts\python.exe -B -m aipc --providers
+$env:PYTHONDONTWRITEBYTECODE = '1'
+Set-Location -LiteralPath 'H:\000ProjectCode\AI_Project_Controller'
+$env:PYTHONPATH = 'H:\000ProjectCode\AI_Project_Controller\src'
 ```
 
-Snapshot a new `plan-vNNNN` with the updated `identity_policy` (`IdentityPolicy` with `RoleIdentity` for `worker` and `reviewer`) and sign a fresh Commander grant (`sign_approval_record_hmac`). Never edit Engine source or rewrite an existing grant.
-
-3. **Revert:** Reinstall the baseline pins in `.venv`, re-run `--providers`, and sign a new plan revision if needed:
+1. **Separate SDK venv upgrade & opt-in native `codex.exe` hash:**
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install "openai-codex==0.160.0" "claude-agent-sdk==0.2.159"
+python -m venv .\.venv_upgrade
+$pyUp = 'H:\000ProjectCode\AI_Project_Controller\.venv_upgrade\Scripts\python.exe'
+& $pyUp -m pip install -e ".[dev]"
+& $pyUp -m pip install --upgrade "openai-codex==<compatible_version>"
+$codexExe = 'H:\AIPC\tools\npm_codex\node_modules\@openai\codex\vendor\x86_64-pc-windows-msvc\codex\codex.exe'
+$codexSha = (Get-FileHash -LiteralPath $codexExe -Algorithm SHA256).Hash.ToLowerInvariant()
 ```
 
-### Independent Explicit Role Selection
+2. **Requalify both role selectors & inspect supported diagnostics (`1800`s each):**
 
-Select explicit discovered models per role (`planner`, `worker`, `reviewer`) via `RoleSelectionRequest(role=..., explicit_model_id=...)` on `RoleBasedModelRegistry`, or pin them per role in `IdentityPolicy`. Implicit selectors (`auto`, `default`, `latest`, `flash`, `codex-subscription-default`) and unverified models are rejected fail-closed.
+```powershell
+@'
+from aipc.adapters.subscription_qualification import format_runtime_diagnostic_report, qualify_all_subscription_runtimes
+from aipc.provider_identity import IdentityPolicy, RoleIdentity
+
+policy = IdentityPolicy(
+    version="native-cli-v1",
+    worker=RoleIdentity(
+        assurance="SELECTOR_BOUND",
+        provider="gemini-antigravity",
+        model="<worker-model>",
+        executable=r"<abs-agy.exe>",
+        sha256="<agy-sha256>",
+        version="<agy-version>",
+        deadline=1800,
+    ),
+    reviewer=RoleIdentity(
+        assurance="STRICT",
+        provider="codex",
+        model="<reviewer-model>",
+        executable=r"<abs-codex.exe>",
+        sha256="<codex-sha256>",
+        version="<codex-version>",
+        deadline=1800,
+    ),
+)
+suite = qualify_all_subscription_runtimes(discover_models=True, identity_policy=policy)
+print(format_runtime_diagnostic_report(suite.providers["gemini-antigravity"], role="worker", selector=policy.worker.model))
+print(format_runtime_diagnostic_report(suite.providers["codex"], role="reviewer", selector=policy.reviewer.model))
+'@ | & $pyUp -B -m tools.sanitized_exec $pyUp -B -
+```
+
+You can also run `& $pyUp -B -m tools.sanitized_exec $pyUp -B -m aipc --providers --container-image aipc-cisl-verify:py313-v1` to inspect default host discovery.
+
+3. **New authorized plan & revert to prior venv:**
+
+Snapshot a new `plan-vNNNN` with the updated `identity_policy` (`deadline=1800` for both `worker` and `reviewer`) and obtain a fresh Commander grant; never edit Engine source or an existing grant. To revert, switch back to the baseline Development venv, re-run qualification, and authorize a new plan revision if needed:
+
+```powershell
+$pyBase = 'H:\000ProjectCode\AI_Project_Controller\.venv\Scripts\python.exe'
+& $pyBase -B -m tools.sanitized_exec $pyBase -B -m aipc --providers --container-image aipc-cisl-verify:py313-v1
+```

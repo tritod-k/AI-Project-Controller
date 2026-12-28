@@ -417,6 +417,7 @@ def test_codex_separate_cli_version_trusted_npm_and_no_path_shadow(
     """Measure real Codex CLI version separately from SDK, support opt-in native exe, no PATH."""
     import hashlib
     import os
+    import shutil
     import subprocess
 
     import aipc.adapters.subscription_qualification as sq
@@ -430,7 +431,7 @@ def test_codex_separate_cli_version_trusted_npm_and_no_path_shadow(
     shadow_bin.parent.mkdir(parents=True)
     shadow_bin.write_bytes(b"shadow-codex")
     monkeypatch.setattr(sq, "_codex_package_binding", lambda: None)
-    monkeypatch.setattr(sq.shutil, "which", lambda _name: str(shadow_bin))
+    monkeypatch.setattr(shutil, "which", lambda _name: str(shadow_bin))
     _ok, _ver, probed_cli = sq._probe_codex_sdk_and_bundled_binary()
     assert probed_cli is None
 
@@ -438,11 +439,13 @@ def test_codex_separate_cli_version_trusted_npm_and_no_path_shadow(
     shim_cmd = tmp_path / "npm" / "codex.cmd"
     shim_cmd.parent.mkdir(parents=True)
     shim_cmd.write_text("@echo off\n", encoding="utf-8")
+    shim_sha = hashlib.sha256(shim_cmd.read_bytes()).hexdigest()
     shim_rep = qualify_codex_subscription_runtime(
         home_dir=home,
         sdk_installed_override=True,
         sdk_version_override="0.160.0",
         trusted_native_executable=shim_cmd,
+        expected_cli_sha256=shim_sha,
         auth_present_override=True,
     )
     assert shim_rep.eligibility_state == "BLOCKED"
@@ -491,6 +494,7 @@ def test_codex_separate_cli_version_trusted_npm_and_no_path_shadow(
         sdk_installed_override=True,
         sdk_version_override="0.160.0",
         trusted_native_executable=native_exe,
+        expected_cli_sha256=native_sha,
         auth_present_override=True,
     )
     assert missing_flags_rep.eligibility_state == "BLOCKED"

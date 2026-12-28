@@ -777,6 +777,8 @@ def _probe_codex_cli_version_and_capabilities(
         )
         help_text = (help_res.stdout or "") + (help_res.stderr or "")
         required_flags = ("--ephemeral", "--json", "--output-schema")
+        if require_models_subcommand:
+            required_flags = (*required_flags, "-s", "-m", "--ignore-user-config")
         missing = [
             flag
             for flag in required_flags
