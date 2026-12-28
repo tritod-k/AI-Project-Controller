@@ -8,9 +8,10 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
-from tests.review.conftest import context
+from tests.llm.support import proposal
 from tests.review.conftest import review_case as review_case
 from tests.unit.test_b02_subscription_reviewer_gate import b02_ctx as b02_ctx
 
@@ -44,8 +45,7 @@ def _agy_exe_name() -> str:
 
 
 def test_controller_signed_identity_binding_and_argv_dispatch(
-    request: pytest.FixtureRequest,
-    review_case: object,
+    b02_ctx: Any,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -184,60 +184,61 @@ def test_controller_signed_identity_binding_and_argv_dispatch(
     )
     assert sel.outcome == "SELECTED" and sel.selected_binding is not None
 
-    ctx_fixture = request.getfixturevalue("b02_ctx")
-    subject = context(review_case, patch=b"+x = 1\n", log="1 passed in 0.1s\n")
-    review_body = json.dumps(
-        {
-            "status": "PASS",
-            "summary": "Verified signed Codex native reviewer.",
-            "criteria": [{"criterion_id": "AC-tests", "status": "PASS", "notes": "ok"}],
-            "required_fixes": [],
-            "risks": [],
-        }
-    )
+    subject = b02_ctx
+    captured_requests: list[Any] = []
+    orig_assemble = gate._assemble_defensive_reviewer_prompt
+
+    def capture_prompt(req: Any) -> str:
+        captured_requests.append(req)
+        return orig_assemble(req)
+
+    monkeypatch.setattr(gate, "_assemble_defensive_reviewer_prompt", capture_prompt)
+
     thread_uuid = "11111111-1111-4111-8111-111111111111"
-    codex_stdout = "\n".join(
-        [
-            json.dumps({"type": "thread.started", "thread_id": thread_uuid}),
-            json.dumps({"type": "turn.started", "thread_id": thread_uuid}),
-            json.dumps(
-                {
-                    "type": "item.started",
-                    "thread_id": thread_uuid,
-                    "item": {"id": "m1", "type": "agent_message", "thread_id": thread_uuid},
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "item.completed",
-                    "thread_id": thread_uuid,
-                    "item": {
-                        "id": "m1",
-                        "type": "agent_message",
-                        "text": review_body,
-                        "model": "gpt-5.4-codex",
-                        "thread_id": thread_uuid,
-                    },
-                }
-            ),
-            json.dumps(
-                {
-                    "type": "turn.completed",
-                    "thread_id": thread_uuid,
-                    "usage": {
-                        "input_tokens": 10,
-                        "cached_input_tokens": 0,
-                        "output_tokens": 5,
-                        "reasoning_output_tokens": 0,
-                    },
-                }
-            ),
-        ]
-    )
     launched_argv: list[list[str]] = []
 
     async def fake_spawn(*argv, **kwargs):
         launched_argv.append(list(argv))
+        assert len(captured_requests) == 1
+        review_body = json.dumps(proposal(captured_requests[0], status="PASS"))
+        codex_stdout = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": thread_uuid}),
+                json.dumps({"type": "turn.started", "thread_id": thread_uuid}),
+                json.dumps(
+                    {
+                        "type": "item.started",
+                        "thread_id": thread_uuid,
+                        "item": {"id": "m1", "type": "agent_message", "thread_id": thread_uuid},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "thread_id": thread_uuid,
+                        "item": {
+                            "id": "m1",
+                            "type": "agent_message",
+                            "text": review_body,
+                            "model": "gpt-5.4-codex",
+                            "thread_id": thread_uuid,
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "thread_id": thread_uuid,
+                        "usage": {
+                            "input_tokens": 10,
+                            "cached_input_tokens": 0,
+                            "output_tokens": 5,
+                            "reasoning_output_tokens": 0,
+                        },
+                    }
+                ),
+            ]
+        )
 
         class _Proc:
             returncode = 0
@@ -252,7 +253,7 @@ def test_controller_signed_identity_binding_and_argv_dispatch(
     with _approved_reviewer_deadline(reviewer_timeout):
         runner = IndependentSubscriptionReviewerGate(
             config=SubscriptionReviewerGateConfig(
-                candidate_worktree=ctx_fixture.task.workspace,
+                candidate_worktree=subject.task.workspace,
                 evidence_output_dir=str(tmp_path / "rev_audit"),
                 timeout_seconds=1800,
                 max_provider_invocations=1,
