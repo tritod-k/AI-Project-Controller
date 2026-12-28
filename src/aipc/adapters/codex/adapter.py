@@ -29,7 +29,6 @@ from .events import CodexRawResult, checked_event, projected_item, redact
 from .observability import lifecycle
 from .store import RunRecord, RunStore, digest
 
-
 _RUNTIME_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)*(?:[-+][A-Za-z0-9._-]+)?$")
 
 
@@ -41,7 +40,11 @@ def _validate_runtime_version(info: object) -> str:
     if not isinstance(raw, str):
         raise CodexUnsupportedVersionError()
     version = raw.strip()
-    if not version or version.lower() == "unknown" or _RUNTIME_VERSION_RE.fullmatch(version) is None:
+    if (
+        not version
+        or version.lower() == "unknown"
+        or _RUNTIME_VERSION_RE.fullmatch(version) is None
+    ):
         raise CodexUnsupportedVersionError()
     return version
 
