@@ -180,12 +180,8 @@ def test_sdk_transport_readiness_accepts_unseen_runtime_version_separately(tmp_p
 
     class FakeClient:
         def __init__(self, cfg):
-            self.metadata = SimpleNamespace(
-                serverInfo=SimpleNamespace(version="0.167.0 (build 1)")
-            )
-            self._client = SimpleNamespace(
-                _sync=SimpleNamespace(_approval_handler=lambda *a: None)
-            )
+            self.metadata = SimpleNamespace(serverInfo=SimpleNamespace(version="0.167.0 (build 1)"))
+            self._client = SimpleNamespace(_sync=SimpleNamespace(_approval_handler=lambda *a: None))
 
         async def __aenter__(self):
             return self
