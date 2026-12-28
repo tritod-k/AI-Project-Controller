@@ -24,6 +24,7 @@ from aipc.controller.errors import ControllerError
 from aipc.provider_identity import IdentityPolicy, RoleIdentity
 from aipc.review import IndependentSubscriptionReviewerGate, SubscriptionReviewerGateConfig
 from aipc.review.llm import LLMReviewError
+from aipc.review.llm.models import _approved_reviewer_deadline
 
 
 def _fake_bin(path: Path, payload: bytes = b"signed-cli-binary") -> tuple[Path, str]:
@@ -248,21 +249,22 @@ def test_controller_signed_identity_binding_and_argv_dispatch(
 
     monkeypatch.setattr(gate.asyncio, "create_subprocess_exec", fake_spawn)
     factory = gate.qualified_reviewer_transport_factory(codex_rep, policy=policy)
-    runner = IndependentSubscriptionReviewerGate(
-        config=SubscriptionReviewerGateConfig(
-            candidate_worktree=ctx_fixture.task.workspace,
-            evidence_output_dir=str(tmp_path / "rev_audit"),
-            timeout_seconds=1800,
-            max_provider_invocations=1,
-        ),
-        role_registry=reg,
-        transport_factory=factory,
-    )
-    decision = runner.evaluate(
-        subject,
-        expected_candidate_sha=subject.checkpoint.git_commit,
-        explicit_binding_id="reviewer-native-strict",
-    )
+    with _approved_reviewer_deadline(reviewer_timeout):
+        runner = IndependentSubscriptionReviewerGate(
+            config=SubscriptionReviewerGateConfig(
+                candidate_worktree=ctx_fixture.task.workspace,
+                evidence_output_dir=str(tmp_path / "rev_audit"),
+                timeout_seconds=1800,
+                max_provider_invocations=1,
+            ),
+            role_registry=reg,
+            transport_factory=factory,
+        )
+        decision = runner.evaluate(
+            subject,
+            expected_candidate_sha=subject.checkpoint.git_commit,
+            explicit_binding_id="reviewer-native-strict",
+        )
     assert decision.gate_outcome == "PASS"
     assert len(launched_argv) == 1
     assert launched_argv[0][0] == str(codex_exe)

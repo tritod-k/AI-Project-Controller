@@ -140,7 +140,10 @@ def test_qualify_all_subscription_runtimes_strict_subprocess_and_env_isolation(
         if exe_name == "codex" and cmd == ["exec", "--help"]:
             assert call_env.get("SAFE_KEEP") == "present"
             return subprocess.CompletedProcess(
-                argv, 0, stdout="--ephemeral --json --output-schema", stderr=""
+                argv,
+                0,
+                stdout="--ephemeral --json --output-schema -s -m --ignore-user-config",
+                stderr="",
             )
         if exe_name == "codex" and cmd == ["debug", "--help"]:
             assert call_env.get("SAFE_KEEP") == "present"

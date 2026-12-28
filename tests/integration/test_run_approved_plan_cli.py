@@ -1980,15 +1980,21 @@ def test_v142_codex_package_metadata(tmp_path, monkeypatch):
     report = provider.model_copy(
         update={
             "cli_executable": str(path),
+            "cli_identity": (str(path), digest.hexdigest()),
             "sdk_version": version,
             "runtime_version": version,
         }
     )
     assert qualification.qualified_codex_worker(report, model) == (path, digest.hexdigest())
-    package.version = "0.0.0"
-    assert qualification.qualified_codex_worker(report, model) is None
+    package.version = "0.999.0"
+    assert qualification.qualified_codex_worker(report, model) == (path, digest.hexdigest())
+    mismatched = report.model_copy(update={"cli_identity": (str(path), "0" * 64)})
+    assert qualification.qualified_codex_worker(mismatched, model) is None
     package.version = version
     package.files = []
+    assert qualification.qualified_codex_worker(report, model) is None
+    package.files = [record]
+    path.write_bytes(b"drifted")
     assert qualification.qualified_codex_worker(report, model) is None
 
 
@@ -2207,7 +2213,10 @@ def test_v142_bound_target_recovery(tmp_path, monkeypatch, target, exhausted):
     monkeypatch.setattr(
         qualification, "_codex_package_binding", lambda: (exe, hashlib.sha256(b"").hexdigest())
     )
-    metadata = {"cli_executable": str(exe)}
+    metadata = {
+        "cli_executable": str(exe),
+        "cli_identity": (str(exe), hashlib.sha256(b"").hexdigest()),
+    }
     if target == "codex":
         metadata.update(
             sdk_version=qualification.CODEX_PINNED_SDK_VERSION,
@@ -2747,18 +2756,90 @@ def test_v142a_policy_contract(tmp_path, fault):
 
     exe = tmp_path / "cli"
     exe.write_bytes(b"fixture")
+    exe.chmod(0o755)
     rule = _v142a_rule(exe)
     frames = _v142a_events()
-    if fault in ("default", "alias", "version", "provider", "unknown-mode"):
+    if fault in ("default", "alias", "unknown-mode"):
         key, value = {
             "default": ("model", "codex-subscription-default"),
             "alias": ("model", "latest"),
-            "version": ("version", "0.159.0"),
-            "provider": ("provider", "gemini-antigravity"),
             "unknown-mode": ("assurance", "AUTO"),
         }[fault]
         with pytest.raises(ValueError):
             RoleIdentity.model_validate(rule | {key: value})
+        return
+    if fault in ("version", "provider"):
+        override = (
+            {"version": "0.159.0"} if fault == "version" else {"provider": "gemini-antigravity"}
+        )
+        obj = RoleIdentity.model_validate(rule | override)
+        is_codex = obj.provider == "codex"
+        matching = ProviderRuntimeQualificationReport(
+            provider_id=obj.provider,
+            provider_family="openai_codex" if is_codex else "google_antigravity",
+            operating_profile="subscription_only",
+            auth_mode="codex_subscription" if is_codex else "antigravity_subscription",
+            eligibility_state="QUALIFIED",
+            available=True,
+            cli_executable=obj.executable,
+            cli_identity=(obj.executable, obj.sha256),
+            runtime_version=obj.version,
+            sdk_version=obj.version if is_codex else None,
+            subscription_auth_present=True,
+            supported_model_ids=(obj.model,),
+            model_eligibility={obj.model: "QUALIFIED"},
+            account_independent_metadata=(
+                {"runtime_source": "trusted_native_npm", "secret_read_performed": False}
+                if is_codex
+                else {"secret_read_performed": False}
+            ),
+            surfaces=SurfaceCapabilitySummary(
+                desktop_ui_present=False,
+                desktop_ui_callable_headlessly=False,
+                cli_headless_present=True,
+                sdk_present=is_codex,
+                headless_worker_supported=True,
+                headless_reviewer_supported=True,
+                headless_planner_supported=True,
+            ),
+            sandbox_constraints=SandboxConstraintSummary(
+                os_kernel_sandbox_verified=is_codex,
+                workspace_isolation_mode=(
+                    "codex_sdk_workspace_write_or_read_only"
+                    if is_codex
+                    else "filesystem_only_deny_rules"
+                ),
+                allowed_modes=("read_only", "workspace_write")
+                if is_codex
+                else ("plan", "accept-edits"),
+                shell_execution="SANDBOXED" if is_codex else "BLOCKED",
+                git_execution="SANDBOXED" if is_codex else "BLOCKED",
+                network_access="BLOCKED",
+            ),
+            capability_evidence={"filesystem_read": "AVAILABLE"},
+            role_eligibility={
+                "planner": "QUALIFIED",
+                "worker": "QUALIFIED",
+                "reviewer": "QUALIFIED",
+            },
+        )
+        obj.require_runtime(matching, obj.provider, obj.model, obj.deadline, role="worker")
+        if fault == "version":
+            mismatched = matching.model_copy(update={"runtime_version": "0.160.0"})
+            with pytest.raises(ControllerError):
+                obj.require_runtime(
+                    mismatched, obj.provider, obj.model, obj.deadline, role="worker"
+                )
+        else:
+            mismatched = matching.model_copy(
+                update={
+                    "provider_id": "codex",
+                    "provider_family": "openai_codex",
+                    "auth_mode": "codex_subscription",
+                }
+            )
+            with pytest.raises(ControllerError):
+                obj.require_runtime(mismatched, "codex", obj.model, obj.deadline, role="worker")
         return
     if fault == "strict":
         rule["assurance"] = "STRICT"
