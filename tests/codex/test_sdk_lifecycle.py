@@ -227,6 +227,7 @@ def test_resume_rejects_unowned_active_turn(tmp_path, monkeypatch):
     from aipc.adapters.codex.errors import CodexProtocolError
 
     t, calls = sdk_transport(tmp_path, monkeypatch)
+    reached_attach = False
 
     async def read(*args, **kwargs):
         return NS(
@@ -241,15 +242,18 @@ def test_resume_rejects_unowned_active_turn(tmp_path, monkeypatch):
         )
 
     async def exercise():
+        nonlocal reached_attach
         await t.start_thread(tmp_path)
         monkeypatch.setattr(type(t.threads["thread"]), "read", read)
         try:
+            reached_attach = True
             await t.attach("thread", "turn", tmp_path)
         finally:
             await t.close()
 
     with pytest.raises(CodexProtocolError):
         asyncio.run(exercise())
+    assert reached_attach
     assert not any(name == "turn" for name, _ in calls)
 
 

@@ -4061,10 +4061,7 @@ def test_b14_clean_successor_only(tmp_path, monkeypatch):
     repo = tmp_path / "successor"
 
     def reject():
-        with pytest.raises((ControllerError, ValueError)):
-            run_approved_plan_lifecycle(path)
-        assert saved == _b14_read(slot) and not calls
-        assert not previous.with_name("continue.json").exists()
+        return run_approved_plan_lifecycle(path)
 
     for key, replacement in (
         ("worker_model", ""),
@@ -4075,19 +4072,28 @@ def test_b14_clean_successor_only(tmp_path, monkeypatch):
         ("timeout_seconds", 601),
     ):
         _pin_v142(path, spec | {key: replacement}, monkeypatch)
-        reject()
+        with pytest.raises((ControllerError, ValueError)):
+            reject()
+        assert saved == _b14_read(slot) and not calls
+        assert not previous.with_name("continue.json").exists()
     _pin_v142(path, spec, monkeypatch)
     for name in (".git/hooks/extra", "extra", "src/app.py"):
         member = repo / name
         old = member.read_bytes() if member.is_file() else None
         _write_lf(member, "unexpected")
-        reject()
-        if old is None:
-            member.unlink()
-        else:
-            member.write_bytes(old)
+        try:
+            with pytest.raises((ControllerError, ValueError)):
+                reject()
+            assert saved == _b14_read(slot) and not calls
+            assert not previous.with_name("continue.json").exists()
+        finally:
+            if old is None:
+                member.unlink()
+            else:
+                member.write_bytes(old)
     (tmp_path / "codex.exe").write_bytes(b"substitution")
-    reject()
+    with pytest.raises((ControllerError, ValueError)):
+        reject()
     assert saved == _b14_read(slot) and not calls
     assert not previous.with_name("continue.json").exists()
 
