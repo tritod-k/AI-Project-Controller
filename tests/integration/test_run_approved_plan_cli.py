@@ -4088,6 +4088,8 @@ def test_b14_clean_successor_only(tmp_path, monkeypatch):
             member.write_bytes(old)
     (tmp_path / "codex.exe").write_bytes(b"substitution")
     reject()
+    assert saved == _b14_read(slot) and not calls
+    assert not previous.with_name("continue.json").exists()
 
 
 def test_b14_engine_identity(tmp_path, monkeypatch):
@@ -4811,18 +4813,28 @@ def test_b21_execution_local_guard(tmp_path):
         calls.append("guard")
         raise ControllerError("denied")
 
-    with pytest.raises(asyncio.CancelledError), json_store.guard_replacement(path, reject):
-        inherited = copy_context()
-        write(other, {})
-        Context().run(write, path, {"old": True})
-        with pytest.raises(ControllerError, match="denied"):
-            write(path, {}, before_replace=lambda: calls.append("explicit"))
-        assert calls == ["explicit", "guard"]
-        assert json_store.load_json(path) == {"old": True}
-        raise asyncio.CancelledError
+    contexts = []
+    guard_errors = []
+
+    def cancel_inside_guard():
+        with json_store.guard_replacement(path, reject):
+            contexts.append(copy_context())
+            write(other, {})
+            Context().run(write, path, {"old": True})
+            try:
+                write(path, {}, before_replace=lambda: calls.append("explicit"))
+            except ControllerError as exc:
+                guard_errors.append(exc)
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        cancel_inside_guard()
+    assert len(guard_errors) == 1 and "denied" in str(guard_errors[0])
+    assert calls == ["explicit", "guard"]
+    assert json_store.load_json(path) == {"old": True}
     assert not json_store._replacement_checks.get()
     with pytest.raises(StateError):
-        inherited.run(write, path, {})
+        contexts[0].run(write, path, {})
     write(path, {"new": True})
     assert json_store.load_json(path) == {"new": True}
     assert not list(tmp_path.rglob("*.tmp"))

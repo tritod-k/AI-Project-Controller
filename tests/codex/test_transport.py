@@ -39,13 +39,13 @@ def test_sdk_options_never_inherit_auto_review(tmp_path, monkeypatch):
                 Sandbox=SimpleNamespace(workspace_write=SimpleNamespace(value="workspace-write")),
             ),
         )
-        options = transport.thread_options(tmp_path)
-        assert options["approval_mode"].value == "deny_all"
-        assert options["sandbox"].value == "workspace-write"
-        assert options["config"]["sandbox_workspace_write"]["network_access"] is False
-        assert options["config"]["sandbox_workspace_write"]["writable_roots"] == []
+        return transport.thread_options(tmp_path)
 
-    asyncio.run(exercise())
+    options = asyncio.run(exercise())
+    assert options["approval_mode"].value == "deny_all"
+    assert options["sandbox"].value == "workspace-write"
+    assert options["config"]["sandbox_workspace_write"]["network_access"] is False
+    assert options["config"]["sandbox_workspace_write"]["writable_roots"] == []
 
 
 @pytest.mark.parametrize(
