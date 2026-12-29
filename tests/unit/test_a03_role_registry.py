@@ -519,3 +519,89 @@ def test_a03_checks_observation_family_and_auth_mode_for_registered_and_dynamic(
     else:
         assert dyn_dec.selected_binding is not None
         assert dyn_dec.selected_binding.model_id == "gpt-5.4-codex"
+
+
+@pytest.mark.parametrize(
+    ("worker_family", "expected_outcome"),
+    [
+        (None, "NO_ELIGIBLE_BINDING"),
+        ("unknown", "NO_ELIGIBLE_BINDING"),
+        ("anthropic", "NO_ELIGIBLE_BINDING"),
+        ("custom-provider-v1", "NO_ELIGIBLE_BINDING"),
+        ("openai_codex", "NO_ELIGIBLE_BINDING"),
+        ("codex", "NO_ELIGIBLE_BINDING"),
+        ("openai", "NO_ELIGIBLE_BINDING"),
+        ("codex-subscription", "NO_ELIGIBLE_BINDING"),
+        ("google_antigravity", "SELECTED"),
+        ("antigravity", "SELECTED"),
+        ("gemini-antigravity", "SELECTED"),
+        ("google", "SELECTED"),
+    ],
+)
+@pytest.mark.parametrize("explicit_model_id", [None, "gpt-5.4-codex"])
+def test_a03_strict_reviewer_normalizes_aliases_and_rejects_unknown_worker_families(
+    worker_family: str | None,
+    expected_outcome: str,
+    explicit_model_id: str | None,
+) -> None:
+    """Strict cross-provider review normalizes aliases and rejects unknown/same families."""
+    reviewer_only_obs = (
+        ProviderRuntimeObservation(
+            provider_id="codex",
+            provider_family="openai_codex",
+            auth_mode="codex_subscription",
+            runtime_state="QUALIFIED",
+            supported_models=("gpt-5.3-codex", "gpt-5.4-codex"),
+            supported_modes=("reviewer",),
+            capabilities={"readonly_review": CapabilityStatus.AVAILABLE},
+        ),
+    )
+    reg = build_default_subscription_role_registry(reviewer_only_obs)
+    dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            explicit_model_id=explicit_model_id,
+            worker_provider_family=worker_family,
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert dec.outcome == expected_outcome
+    if expected_outcome == "SELECTED":
+        assert dec.selected_binding is not None
+        assert dec.independence_level == "cross_provider"
+        expected_model = explicit_model_id or "gpt-5.3-codex"
+        assert dec.selected_binding.model_id == expected_model
+    else:
+        assert dec.selected_binding is None
+        if explicit_model_id is None:
+            assert "SAME_PROVIDER_REJECTED" in {r.code for r in dec.rejected_bindings}
+
+
+@pytest.mark.parametrize("explicit_model_id", [None, "gpt-5.4-codex"])
+def test_a03_prefer_cross_provider_allows_isolated_same_family_alias_fallback(
+    explicit_model_id: str | None,
+) -> None:
+    """Preferred cross-provider policy still allows isolated same-family alias fallback."""
+    reviewer_only_obs = (
+        ProviderRuntimeObservation(
+            provider_id="codex",
+            provider_family="openai_codex",
+            auth_mode="codex_subscription",
+            runtime_state="QUALIFIED",
+            supported_models=("gpt-5.3-codex", "gpt-5.4-codex"),
+            supported_modes=("reviewer",),
+            capabilities={"readonly_review": CapabilityStatus.AVAILABLE},
+        ),
+    )
+    reg = build_default_subscription_role_registry(reviewer_only_obs)
+    dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            explicit_model_id=explicit_model_id,
+            worker_provider_family="codex",
+            reviewer_independence_policy="prefer_cross_provider",
+        )
+    )
+    assert dec.outcome == "SELECTED"
+    assert dec.selected_binding is not None
+    assert dec.independence_level == "same_provider_isolated_session"

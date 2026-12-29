@@ -9,10 +9,11 @@ fallback ordering. Unavailable or unverified models can never be selected.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, get_args
 
 from pydantic import Field, StrictInt, model_validator
 
+from aipc.adapters.subscription_qualification import ProviderFamily
 from aipc.agents.routing_models import Capability, CapabilityStatus, Digest, digest
 from aipc.domain.errors import AgentError, DuplicateAgentError
 from aipc.domain.models import CanonicalRecord, NonBlank
@@ -189,14 +190,39 @@ def _matches_observation_identity(
     )
 
 
+_CANONICAL_PROVIDER_FAMILIES: frozenset[str] = frozenset(get_args(ProviderFamily))
+_FAMILY_ALIASES: dict[str, ProviderFamily] = {
+    "openai": "openai_codex",
+    "openai_codex": "openai_codex",
+    "openai-codex": "openai_codex",
+    "codex": "openai_codex",
+    "codex_subscription": "openai_codex",
+    "codex-subscription": "openai_codex",
+    "google": "google_antigravity",
+    "google_antigravity": "google_antigravity",
+    "google-antigravity": "google_antigravity",
+    "gemini": "google_antigravity",
+    "gemini-antigravity": "google_antigravity",
+    "antigravity": "google_antigravity",
+    "antigravity_subscription": "google_antigravity",
+    "antigravity-subscription": "google_antigravity",
+}
+
+
+def _normalize_family(provider_or_family: str) -> str:
+    lowered = provider_or_family.strip().lower()
+    return _FAMILY_ALIASES.get(lowered, lowered)
+
+
 def _check_reviewer_independence(
     request: RoleSelectionRequest,
     binding: RoleModelBinding,
 ) -> tuple[IndependenceClassification, int, RejectedBindingReason | None]:
     if request.role != "reviewer":
         return "not_applicable", 0, None
+    strict = request.reviewer_independence_policy == "cross_provider_required"
     if request.worker_provider_family is None:
-        if request.reviewer_independence_policy == "cross_provider_required":
+        if strict:
             return (
                 "not_applicable",
                 0,
@@ -211,10 +237,41 @@ def _check_reviewer_independence(
                 ),
             )
         return "not_applicable", 0, None
-    is_cross = (
-        binding.provider_family.strip().lower() != request.worker_provider_family.strip().lower()
-    )
-    if not is_cross and request.reviewer_independence_policy == "cross_provider_required":
+    reviewer_family = _normalize_family(binding.provider_family)
+    worker_family = _normalize_family(request.worker_provider_family)
+    if strict:
+        if worker_family not in _CANONICAL_PROVIDER_FAMILIES:
+            return (
+                "not_applicable",
+                0,
+                RejectedBindingReason(
+                    binding_id=binding.binding_id,
+                    provider_id=binding.provider_id,
+                    model_id=binding.model_id,
+                    code="SAME_PROVIDER_REJECTED",
+                    detail=(
+                        f"Unrecognized worker_provider_family '{request.worker_provider_family}' "
+                        "under cross_provider_required policy."
+                    ),
+                ),
+            )
+        if reviewer_family not in _CANONICAL_PROVIDER_FAMILIES:
+            return (
+                "not_applicable",
+                0,
+                RejectedBindingReason(
+                    binding_id=binding.binding_id,
+                    provider_id=binding.provider_id,
+                    model_id=binding.model_id,
+                    code="SAME_PROVIDER_REJECTED",
+                    detail=(
+                        f"Unrecognized reviewer provider_family '{binding.provider_family}' "
+                        "under cross_provider_required policy."
+                    ),
+                ),
+            )
+    is_cross = reviewer_family != worker_family
+    if not is_cross and strict:
         return (
             "not_applicable",
             0,
