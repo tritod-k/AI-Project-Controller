@@ -276,7 +276,7 @@ class SdkCodexTransport:
             version = raw_ver.split()[0] if isinstance(raw_ver, str) and raw_ver.strip() else ""
             if not version:
                 raise CodexUnsupportedVersionError()
-            account = await client.account(refresh_token=False)
+            account = await client.account()
             if account.account is None:
                 raise CodexAuthenticationError()
             effective = await self._effective(client, workspace)
