@@ -263,9 +263,9 @@ def test_resume_rejects_unowned_active_turn(tmp_path, monkeypatch):
 
     async def exercise():
         nonlocal reached_attach
-        await t.start_thread(tmp_path)
-        monkeypatch.setattr(type(t.threads["thread"]), "read", read)
         try:
+            await t.start_thread(tmp_path)
+            monkeypatch.setattr(type(t.threads["thread"]), "read", read)
             reached_attach = True
             with pytest.raises(CodexProtocolError) as captured:
                 await t.attach("thread", "turn", tmp_path)
@@ -288,10 +288,10 @@ def test_sdk_never_rebinds_duplicate_provider_identity(operation, tmp_path, monk
 
     async def exercise():
         nonlocal reached_duplicate
-        await t.start_thread(tmp_path)
-        if operation == "turn":
-            await t.start_turn("thread", "fixture", tmp_path)
         try:
+            await t.start_thread(tmp_path)
+            if operation == "turn":
+                await t.start_turn("thread", "fixture", tmp_path)
             reached_duplicate = True
             with pytest.raises(CodexProtocolError) as captured:
                 if operation == "turn":
