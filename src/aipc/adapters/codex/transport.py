@@ -160,6 +160,14 @@ def mcp_disables(servers):
     return tuple(f"mcp_servers.{name}.enabled=false" for name in servers)
 
 
+def _validate_chatgpt_account(response) -> None:
+    account = getattr(response, "account", None)
+    if hasattr(account, "root"):
+        account = account.root
+    if getattr(account, "type", None) != "chatgpt":
+        raise CodexAuthenticationError()
+
+
 class SdkCodexTransport:
     def __init__(self, config, *, env=None):
         self.config = config
@@ -276,9 +284,7 @@ class SdkCodexTransport:
             version = raw_ver.split()[0] if isinstance(raw_ver, str) and raw_ver.strip() else ""
             if not version:
                 raise CodexUnsupportedVersionError()
-            account = await client.account()
-            if account.account is None:
-                raise CodexAuthenticationError()
+            _validate_chatgpt_account(await client.account())
             effective = await self._effective(client, workspace)
             servers = effective.get("mcp_servers") or {}
             if any(server.get("enabled", True) for server in servers.values()):
@@ -296,6 +302,7 @@ class SdkCodexTransport:
                 )
                 install_denial_guard(client, env=self.env)
                 await client.__aenter__()
+                _validate_chatgpt_account(await client.account())
                 effective = await self._effective(client, workspace)
             validate_effective_config(effective, self.config.sandbox)
         except BaseException as exc:

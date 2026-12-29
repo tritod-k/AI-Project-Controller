@@ -180,6 +180,65 @@ def _capability_available(obs: ProviderRuntimeObservation, cap: Capability) -> b
     return False
 
 
+def _matches_observation_identity(
+    binding: RoleModelBinding, obs: ProviderRuntimeObservation
+) -> bool:
+    return (
+        binding.provider_family.strip().lower() == obs.provider_family.strip().lower()
+        and binding.auth_mode.strip().lower() == obs.auth_mode.strip().lower()
+    )
+
+
+def _check_reviewer_independence(
+    request: RoleSelectionRequest,
+    binding: RoleModelBinding,
+) -> tuple[IndependenceClassification, int, RejectedBindingReason | None]:
+    if request.role != "reviewer":
+        return "not_applicable", 0, None
+    if request.worker_provider_family is None:
+        if request.reviewer_independence_policy == "cross_provider_required":
+            return (
+                "not_applicable",
+                0,
+                RejectedBindingReason(
+                    binding_id=binding.binding_id,
+                    provider_id=binding.provider_id,
+                    model_id=binding.model_id,
+                    code="SAME_PROVIDER_REJECTED",
+                    detail=(
+                        "worker_provider_family is required under cross_provider_required policy."
+                    ),
+                ),
+            )
+        return "not_applicable", 0, None
+    is_cross = (
+        binding.provider_family.strip().lower() != request.worker_provider_family.strip().lower()
+    )
+    if not is_cross and request.reviewer_independence_policy == "cross_provider_required":
+        return (
+            "not_applicable",
+            0,
+            RejectedBindingReason(
+                binding_id=binding.binding_id,
+                provider_id=binding.provider_id,
+                model_id=binding.model_id,
+                code="SAME_PROVIDER_REJECTED",
+                detail=(
+                    f"Reviewer provider_family '{binding.provider_family}' matches "
+                    f"worker_provider_family '{request.worker_provider_family}' under "
+                    "cross_provider_required policy."
+                ),
+            ),
+        )
+    independence: IndependenceClassification = (
+        "cross_provider" if is_cross else "same_provider_isolated_session"
+    )
+    cross_provider_rank = (
+        0 if is_cross or request.reviewer_independence_policy != "prefer_cross_provider" else 1
+    )
+    return independence, cross_provider_rank, None
+
+
 class RoleBasedModelRegistry:
     """Deterministic Role-Based Provider/Model Registry for AIPC 2.0 Milestone A."""
 
@@ -320,6 +379,22 @@ class RoleBasedModelRegistry:
                 )
                 continue
 
+            if not _matches_observation_identity(binding, obs):
+                rejected.append(
+                    RejectedBindingReason(
+                        binding_id=binding.binding_id,
+                        provider_id=binding.provider_id,
+                        model_id=binding.model_id,
+                        code="RUNTIME_NOT_QUALIFIED",
+                        detail=(
+                            f"Provider '{binding.provider_id}' observation family/auth "
+                            f"('{obs.provider_family}'/'{obs.auth_mode}') does not match "
+                            f"binding ('{binding.provider_family}'/'{binding.auth_mode}')."
+                        ),
+                    )
+                )
+                continue
+
             if binding.model_id in obs.unverified_models:
                 rejected.append(
                     RejectedBindingReason(
@@ -409,34 +484,12 @@ class RoleBasedModelRegistry:
                 )
                 continue
 
-            independence: IndependenceClassification = "not_applicable"
-            cross_provider_rank = 0
-            if request.role == "reviewer" and request.worker_provider_family is not None:
-                is_cross = (
-                    binding.provider_family.strip().lower()
-                    != request.worker_provider_family.strip().lower()
-                )
-                if (
-                    not is_cross
-                    and request.reviewer_independence_policy == "cross_provider_required"
-                ):
-                    rejected.append(
-                        RejectedBindingReason(
-                            binding_id=binding.binding_id,
-                            provider_id=binding.provider_id,
-                            model_id=binding.model_id,
-                            code="SAME_PROVIDER_REJECTED",
-                            detail=(
-                                f"Reviewer provider_family '{binding.provider_family}' matches "
-                                f"worker_provider_family '{request.worker_provider_family}' under "
-                                "cross_provider_required policy."
-                            ),
-                        )
-                    )
-                    continue
-                independence = "cross_provider" if is_cross else "same_provider_isolated_session"
-                if request.reviewer_independence_policy == "prefer_cross_provider":
-                    cross_provider_rank = 0 if is_cross else 1
+            independence, cross_provider_rank, indep_rejection = _check_reviewer_independence(
+                request, binding
+            )
+            if indep_rejection is not None:
+                rejected.append(indep_rejection)
+                continue
 
             tier_rank = (
                 request.preferred_tiers.index(binding.model_tier)
@@ -475,6 +528,7 @@ class RoleBasedModelRegistry:
                     if (
                         obs is None
                         or obs.runtime_state != "QUALIFIED"
+                        or not _matches_observation_identity(template, obs)
                         or exp_model in obs.unverified_models
                         or exp_model not in obs.supported_models
                         or obs.model_states.get(exp_model, "QUALIFIED") != "QUALIFIED"
@@ -488,23 +542,11 @@ class RoleBasedModelRegistry:
                     )
                     if any(not _capability_available(obs, cap) for cap in all_req_caps):
                         continue
-                    independence: IndependenceClassification = "not_applicable"
-                    cross_provider_rank = 0
-                    if request.role == "reviewer" and request.worker_provider_family is not None:
-                        is_cross = (
-                            template.provider_family.strip().lower()
-                            != request.worker_provider_family.strip().lower()
-                        )
-                        if (
-                            not is_cross
-                            and request.reviewer_independence_policy == "cross_provider_required"
-                        ):
-                            continue
-                        independence = (
-                            "cross_provider" if is_cross else "same_provider_isolated_session"
-                        )
-                        if request.reviewer_independence_policy == "prefer_cross_provider":
-                            cross_provider_rank = 0 if is_cross else 1
+                    independence, cross_provider_rank, indep_rejection = (
+                        _check_reviewer_independence(request, template)
+                    )
+                    if indep_rejection is not None:
+                        continue
                     dynamic_binding = template.model_copy(
                         update={
                             "binding_id": f"{template.binding_id}:{exp_model}",

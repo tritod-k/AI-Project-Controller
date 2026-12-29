@@ -417,3 +417,105 @@ def test_a03_independent_explicit_discovered_model_and_implicit_rejection() -> N
     alias_dec = custom_reg.resolve(RoleSelectionRequest(role="worker", explicit_model_id="flash"))
     assert alias_dec.outcome == "NO_ELIGIBLE_BINDING"
     assert alias_dec.selected_binding is None
+
+
+def test_a03_strict_cross_provider_reviewer_requires_worker_family() -> None:
+    """Strict cross_provider_required reviewer fails when worker_provider_family is absent."""
+    base_obs = _default_observations()
+    with_new_models = tuple(
+        obs.model_copy(update={"supported_models": (*obs.supported_models, "gpt-5.4-codex")})
+        if obs.provider_id == "codex"
+        else obs
+        for obs in base_obs
+    )
+    reg = build_default_subscription_role_registry(with_new_models)
+
+    reg_dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert reg_dec.outcome == "NO_ELIGIBLE_BINDING"
+    assert reg_dec.selected_binding is None
+    assert reg_dec.rejected_bindings
+    assert all(r.code == "SAME_PROVIDER_REJECTED" for r in reg_dec.rejected_bindings)
+
+    dyn_dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            explicit_model_id="gpt-5.4-codex",
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert dyn_dec.outcome == "NO_ELIGIBLE_BINDING"
+    assert dyn_dec.selected_binding is None
+
+
+@pytest.mark.parametrize(
+    ("obs_family", "obs_auth", "expected_outcome"),
+    [
+        ("openai_codex", "codex_subscription", "SELECTED"),
+        ("google_antigravity", "codex_subscription", "NO_ELIGIBLE_BINDING"),
+        ("openai_codex", "antigravity_subscription", "NO_ELIGIBLE_BINDING"),
+    ],
+)
+def test_a03_checks_observation_family_and_auth_mode_for_registered_and_dynamic(
+    obs_family: str, obs_auth: str, expected_outcome: str
+) -> None:
+    """Registered and dynamic bindings require matching observation family and auth."""
+    obs = (
+        ProviderRuntimeObservation(
+            provider_id="codex",
+            provider_family=obs_family,
+            auth_mode=obs_auth,
+            runtime_state="QUALIFIED",
+            supported_models=("gpt-5.3-codex", "gpt-5.4-codex"),
+            supported_modes=("reviewer",),
+            capabilities={"readonly_review": CapabilityStatus.AVAILABLE},
+        ),
+    )
+    reg = RoleBasedModelRegistry(observations=lambda: obs)
+    reg.register(
+        RoleModelBinding(
+            binding_id="reviewer-codex-strict",
+            role="reviewer",
+            provider_id="codex",
+            provider_family="openai_codex",
+            model_id="gpt-5.3-codex",
+            model_tier="review_strict",
+            execution_mode="reviewer",
+            auth_mode="codex_subscription",
+            required_capabilities=("readonly_review",),
+        )
+    )
+
+    reg_dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            worker_provider_family="google_antigravity",
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert reg_dec.outcome == expected_outcome
+    if expected_outcome == "NO_ELIGIBLE_BINDING":
+        assert reg_dec.selected_binding is None
+        assert [r.code for r in reg_dec.rejected_bindings] == ["RUNTIME_NOT_QUALIFIED"]
+    else:
+        assert reg_dec.selected_binding is not None
+        assert reg_dec.selected_binding.binding_id == "reviewer-codex-strict"
+
+    dyn_dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            explicit_model_id="gpt-5.4-codex",
+            worker_provider_family="google_antigravity",
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert dyn_dec.outcome == expected_outcome
+    if expected_outcome == "NO_ELIGIBLE_BINDING":
+        assert dyn_dec.selected_binding is None
+    else:
+        assert dyn_dec.selected_binding is not None
+        assert dyn_dec.selected_binding.model_id == "gpt-5.4-codex"

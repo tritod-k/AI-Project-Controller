@@ -54,7 +54,7 @@ def sdk_transport(tmp_path, monkeypatch, failure=None, version="0.160.0", authen
             return self
 
         async def account(self, **kwargs):
-            return NS(account=NS() if authenticated else None)
+            return NS(account=NS(root=NS(type="chatgpt")) if authenticated else None)
 
         async def thread_start(self, **kwargs):
             calls.append(("thread", kwargs))
@@ -250,5 +250,113 @@ def test_sdk_never_rebinds_duplicate_provider_identity(operation, tmp_path, monk
             else:
                 await t.start_thread(tmp_path)
         await t.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "account_response",
+    [
+        NS(account=NS(root=NS(type="chatgpt"))),
+        NS(account=NS(type="chatgpt")),
+    ],
+)
+def test_chatgpt_account_shapes_admit_readiness(account_response, tmp_path, monkeypatch):
+    async def exercise():
+        t, calls = sdk_transport(tmp_path, monkeypatch)
+
+        async def account(self, **kwargs):
+            return account_response
+
+        monkeypatch.setattr(t._sdk().AsyncCodex, "account", account)
+        info = await t.readiness(tmp_path)
+        assert info["runtime_version"] == "0.160.0"
+        assert not any(name in ("thread", "turn") for name, _ in calls)
+        await t.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "account_response",
+    [
+        None,
+        NS(),
+        NS(account=None),
+        NS(account=NS()),
+        NS(account=NS(root=None)),
+        NS(account=NS(root=NS())),
+        NS(account=NS(root=NS(type="apiKey"))),
+        NS(account=NS(type="apiKey")),
+        NS(account=NS(root=NS(type="bedrock"))),
+        NS(account=NS(root=NS(type="unknown"))),
+    ],
+)
+def test_non_chatgpt_or_malformed_account_rejects_and_cleans_up(
+    account_response, tmp_path, monkeypatch
+):
+    async def exercise():
+        t, calls = sdk_transport(tmp_path, monkeypatch)
+
+        async def account(self, **kwargs):
+            return account_response
+
+        monkeypatch.setattr(t._sdk().AsyncCodex, "account", account)
+        with pytest.raises(CodexAuthenticationError):
+            await t.readiness(tmp_path)
+        assert t.client is None
+        assert sum(name == "close" for name, _ in calls) == 1
+        assert not any(name in ("thread", "turn") for name, _ in calls)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("replacement_account", "should_succeed"),
+    [
+        (NS(account=NS(root=NS(type="chatgpt"))), True),
+        (NS(account=NS(root=NS(type="apiKey"))), False),
+        (NS(account=None), False),
+    ],
+)
+def test_mcp_disable_replacement_revalidates_chatgpt_account(
+    replacement_account, should_succeed, tmp_path, monkeypatch
+):
+    async def exercise():
+        t, calls = sdk_transport(tmp_path, monkeypatch)
+        account_calls = 0
+        effective_calls = 0
+
+        async def account(self, **kwargs):
+            nonlocal account_calls
+            account_calls += 1
+            if account_calls == 1:
+                return NS(account=NS(root=NS(type="chatgpt")))
+            return replacement_account
+
+        async def effective(*args):
+            nonlocal effective_calls
+            effective_calls += 1
+            cfg = t.safe_config()
+            if effective_calls == 1:
+                cfg["mcp_servers"] = {"host_srv": {"enabled": True}}
+            return cfg
+
+        monkeypatch.setattr(t._sdk().AsyncCodex, "account", account)
+        monkeypatch.setattr(t, "_effective", effective)
+
+        if should_succeed:
+            info = await t.readiness(tmp_path)
+            assert info["runtime_version"] == "0.160.0"
+            assert sum(name == "init" for name, _ in calls) == 2
+            assert sum(name == "close" for name, _ in calls) == 1
+            await t.close()
+        else:
+            with pytest.raises(CodexAuthenticationError):
+                await t.readiness(tmp_path)
+            assert t.client is None
+            assert sum(name == "init" for name, _ in calls) == 2
+            assert sum(name == "close" for name, _ in calls) == 2
+        assert not any(name in ("thread", "turn") for name, _ in calls)
 
     asyncio.run(exercise())
