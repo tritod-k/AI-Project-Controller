@@ -186,7 +186,7 @@ def test_sdk_transport_readiness_accepts_unseen_runtime_version_separately(tmp_p
         async def __aenter__(self):
             return self
 
-        async def account(self, refresh_token=False):
+        async def account(self):
             return SimpleNamespace(account=SimpleNamespace(type="chatgpt"))
 
         async def close(self):
