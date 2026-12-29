@@ -118,10 +118,22 @@ def test_sdk_failures_are_typed_not_task_failure(failure, tmp_path, monkeypatch)
     async def exercise():
         t, _ = sdk_transport(tmp_path, monkeypatch, failure=failure)
         try:
+            if failure == "launch":
+                with pytest.raises((CodexUnavailableError, CodexTransportError)) as captured:
+                    await t.readiness(tmp_path)
+                return captured.value
+            await t.readiness(tmp_path)
+            if failure == "thread":
+                with pytest.raises((CodexUnavailableError, CodexTransportError)) as captured:
+                    await t.start_thread(tmp_path)
+                return captured.value
+            thread = await t.start_thread(tmp_path)
+            if failure == "turn":
+                with pytest.raises((CodexUnavailableError, CodexTransportError)) as captured:
+                    await t.start_turn(thread, "fixture", tmp_path)
+                return captured.value
+            await t.start_turn(thread, "fixture", tmp_path)
             with pytest.raises((CodexUnavailableError, CodexTransportError)) as captured:
-                await t.readiness(tmp_path)
-                thread = await t.start_thread(tmp_path)
-                await t.start_turn(thread, "fixture", tmp_path)
                 await t.attach(thread, "turn", tmp_path)
             return captured.value
         finally:
