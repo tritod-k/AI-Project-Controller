@@ -5346,7 +5346,7 @@ _PTM3_TEST_SUITE_CHECK_IDS: frozenset[str] = frozenset(
 _PTM3_CMD_CHECK_IDS: frozenset[str] = frozenset(
     {
         "exact_sha_github_ci",
-        "active_root_final04",
+        "engine_release_isolation",
         "isolated_backup_and_restore",
     }
 )
@@ -5446,6 +5446,15 @@ def _validate_ptm3_check_artifact(
         return None if ok and doc["passed"] > 0 else f"FAILED_MANDATORY_CHECK:{cid}"
     if cid in _PTM3_CMD_CHECK_IDS and type(doc.get("exit_code")) is not int:
         return f"FAILED_MANDATORY_CHECK:{cid}"
+    if cid == "engine_release_isolation":
+        ok = (
+            doc.get("verified") is True
+            and doc.get("pinned_stable_sha") == contract.pinned_stable_sha
+            and doc.get("development_state_settled") is True
+            and doc.get("runtime_compatibility_verified") is True
+            and doc.get("no_active_runtime_conflict") is True
+        )
+        return None if ok else f"INVALID_CHECK_ARTIFACT:{cid}"
     if cid == "changed_file_inventory":
         files_val = doc.get("changed_files")
         ok = doc.get("verified") is True and isinstance(files_val, list)

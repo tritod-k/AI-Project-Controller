@@ -44,10 +44,17 @@ K.TRITOD approved a narrower assurance scope for the existing v1.4.1 PTM-3 relea
 
 Deferred work is an explicit residual assurance limitation and does not count as an implemented correction. Qualification still requires actual exact-source execution evidence, native verification, the single remaining scoped advisory review, and authenticated Commander acceptance.
 
+### Commander amendment — Engine release vs. Workspace FINAL-04 separation, 2026-12-29
+
+- `FINAL-04` remains mandatory on the actual active root under `controller.lock` before whole Workspace backup/publication.
+- Engine release qualification replaces `active_root_final04` with `engine_release_isolation`, requiring exact-SHA evidence bound to `pinned_stable_sha` for settled development accounting (`development_state_settled`), compatible persisted state (`runtime_compatibility_verified`), and safe installation (`no_active_runtime_conflict`).
+- Immediately before switching or promoting Stable, actual active runtime use must be rechecked under `controller.lock` and deferred on any conflict or uncertainty; no active work may be displaced.
+- Explicit Commander acceptance, rollback capability, and independent protected gates (`Runtime Task Review`, `PhaseGate`, `CISL`) remain strictly preserved; historical checks and signed records are retained with their original versions.
+
 ## 3. Separation of Three Review & Qualification Functions
 
 1. **Development Review (Advisory):** Scoped to approved development changes, defect fixes, regressions, and operational risks. Uses fresh isolated read-only sessions (preferring cross-provider Codex when available; `reduced_independence` recorded if same-provider). Advisory only — reviewers have zero authority to edit files, dispatch Workers, mutate Queue/Ledger/ProjectState, advance phases, accept the release, merge, or promote Stable.
-2. **Engine Release Qualification (Deterministic):** Verifies frozen Candidate SHA, clean checkout, changed-file inventory, full regression, Docker Python 3.12/3.13, exact-SHA GitHub CI, Windows regressions, controller-authenticated criteria, D03 applicability + delta demonstration, Queue/Ledger/ProjectState integrity, credential/signing protection, process cleanup ownership, active-root FINAL-04, isolated restore, finding dispositions, and authenticated Commander acceptance (`QUALIFICATION_FAILED` → `READY_FOR_COMMANDER_ACCEPTANCE` → `RELEASE_ACCEPTED` → manual Stable promotion).
+2. **Engine Release Qualification (Deterministic):** Verifies frozen Candidate SHA, clean checkout, changed-file inventory, full regression, Docker Python 3.12/3.13, exact-SHA GitHub CI, Windows regressions, controller-authenticated criteria, D03 applicability + delta demonstration, Queue/Ledger/ProjectState integrity, credential/signing protection, process cleanup ownership, engine release isolation, isolated restore, finding dispositions, and authenticated Commander acceptance (`QUALIFICATION_FAILED` → `READY_FOR_COMMANDER_ACCEPTANCE` → `RELEASE_ACCEPTED` → manual Stable promotion).
 3. **Runtime Task Review (Mandatory):** Downstream project execution via `--run-approved-plan` and `IndependentSubscriptionReviewerGate` + `PhaseGate` remains strictly enforced and unchanged. PTM-3 does **not** relax runtime task review or bounded correction controls.
 
 ---
@@ -57,7 +64,7 @@ Deferred work is an explicit residual assurance limitation and does not count as
 - **Level 1 (Targeted):** Run modified modules, defect regressions, normal/failure paths, lint, and format checks after every substantive change.
 - **Level 2 (Impact):** Inspect Git diff, imports, shared utilities, and callers; run affected tests before Development Review and every Re-review.
 - **Level 3 (Native Integration):** Exercise actual native entry points (`plan_runner`, `trusted_acceptance_harness`, `antigravity_transport`, `subscription_worker`, `PhaseGate`) on isolated test repos.
-- **Level 4 (Final Full Regression):** After freezing the Candidate SHA, run the complete suite, native integration, exact-SHA GitHub CI, Docker Python 3.12 & 3.13, Windows regressions, controller-authenticated criteria, AST inspection, Ruff, secret scan, `git diff --check`, active-root FINAL-04, and isolated restore.
+- **Level 4 (Final Full Regression):** After freezing the Candidate SHA, run the complete suite, native integration, exact-SHA GitHub CI, Docker Python 3.12 & 3.13, Windows regressions, controller-authenticated criteria, AST inspection, Ruff, secret scan, `git diff --check`, engine release isolation, and isolated restore.
 
 ---
 

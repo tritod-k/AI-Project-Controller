@@ -831,8 +831,15 @@ def _build_ptm3_fixture(tmp_path: Path) -> SimpleNamespace:
     hd = {"historical_d03_verified": True, "delta_verified": True, "d03_manifest_path": str(d03_m)}
     hd.update(d03_manifest_sha256=d03_sha, delta_candidate_sha=cs, delta_receipt_path=str(del_m))
     hd["delta_receipt_sha256"] = del_sha
-    z_k = ("exact_sha_github_ci", "active_root_final04", "isolated_backup_and_restore")
+    z_k = ("exact_sha_github_ci", "engine_release_isolation", "isolated_backup_and_restore")
     extra = {**dict.fromkeys(suites, s_ok), **dict.fromkeys(z_k, {"exit_code": 0})}
+    extra["engine_release_isolation"] = {
+        "exit_code": 0,
+        "pinned_stable_sha": stable_sha,
+        "development_state_settled": True,
+        "runtime_compatibility_verified": True,
+        "no_active_runtime_conflict": True,
+    }
     extra["changed_file_inventory"] = {"changed_files": ["src/aipc/sample.py"]}
     extra["controller_authenticated_criteria"] = {"verified_criterion_ids": ["AC-ptm3"]}
     extra["historical_d03_and_delta_verification"] = hd
@@ -897,6 +904,8 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
     assert ready.next_authorized_action == "COMMANDER_RELEASE_ACCEPTANCE"
     assert not ready.mandatory_whole_engine_ai_pass_required
     assert not ready.auto_promote_stable_performed and ready.blockers == ()
+    assert "engine_release_isolation" in ready.verified_check_ids
+    assert "active_root_final04" not in ready.verified_check_ids
 
     bm = {"project_id": "v141-ptm3-test", "milestone_id": tah.PTM3_RELEASE_MILESTONE}
     bm.update(workspace=cand, protected_rel_paths=("tests/trusted/test_c03.py",))
@@ -987,22 +996,57 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
     )
     _jw(fx.l11_f, fx.l11)
 
-    no_fin = tuple(c for c in contract.mandatory_checks if c.check_id != "active_root_final04")
-    assert "MISSING_MANDATORY_CHECK:active_root_final04" in _blk(_redigest(mandatory_checks=no_fin))
+    no_fin = tuple(c for c in contract.mandatory_checks if c.check_id != "engine_release_isolation")
+    assert "MISSING_MANDATORY_CHECK:engine_release_isolation" in _blk(
+        _redigest(mandatory_checks=no_fin)
+    )
+    old_ws_art = _jw(
+        priv / "active_root_final04.json",
+        {
+            "check_id": "active_root_final04",
+            "candidate_sha": cs,
+            "status": "PASS",
+            "verified": True,
+            "exit_code": 0,
+        },
+    )
+    old_ws_rec = rmod.PTM3DeterministicCheckRecord(
+        check_id="active_root_final04",
+        status="PASS",
+        exact_sha_bound=True,
+        candidate_sha=cs,
+        artifact_path=str(priv / "active_root_final04.json"),
+        artifact_sha256=old_ws_art,
+        summary="old workspace check",
+    )
+    assert "MISSING_MANDATORY_CHECK:engine_release_isolation" in _blk(
+        _redigest(mandatory_checks=(*no_fin, old_ws_rec))
+    )
     stale = [
         _up(c, exact_sha_bound=False, candidate_sha=None)
-        if c.check_id == "active_root_final04"
+        if c.check_id == "engine_release_isolation"
         else c
         for c in contract.mandatory_checks
     ]
-    assert "STALE_MANDATORY_CHECK:active_root_final04" in _blk(
+    assert "STALE_MANDATORY_CHECK:engine_release_isolation" in _blk(
         _redigest(mandatory_checks=tuple(stale))
     )
     h_id, c_fn, c_ci = (
         "historical_d03_and_delta_verification",
-        "active_root_final04",
+        "engine_release_isolation",
         "exact_sha_github_ci",
     )
+    iso_ok = {
+        "check_id": c_fn,
+        "candidate_sha": cs,
+        "status": "PASS",
+        "verified": True,
+        "exit_code": 0,
+        "pinned_stable_sha": fx.stable_sha,
+        "development_state_settled": True,
+        "runtime_compatibility_verified": True,
+        "no_active_runtime_conflict": True,
+    }
     d03_b = {
         "check_id": h_id,
         "candidate_sha": cs,
@@ -1019,6 +1063,29 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
     assert f"FAILED_MANDATORY_CHECK:{c_fn}" in _blk(
         _art_c(c_fn, {"check_id": c_fn, "candidate_sha": cs})
     )
+    for bad_cmd in (
+        {k: v for k, v in iso_ok.items() if k != "exit_code"},
+        {**iso_ok, "exit_code": 1},
+        {**iso_ok, "exit_code": False},
+    ):
+        assert f"FAILED_MANDATORY_CHECK:{c_fn}" in _blk(_art_c(c_fn, bad_cmd))
+    for bad_iso in (
+        {**iso_ok, "pinned_stable_sha": "0" * 40},
+        {k: v for k, v in iso_ok.items() if k != "pinned_stable_sha"},
+        {k: v for k, v in iso_ok.items() if k != "verified"},
+        {**iso_ok, "verified": False},
+        {**iso_ok, "verified": 1},
+        {k: v for k, v in iso_ok.items() if k != "development_state_settled"},
+        {**iso_ok, "development_state_settled": False},
+        {**iso_ok, "development_state_settled": 1},
+        {k: v for k, v in iso_ok.items() if k != "runtime_compatibility_verified"},
+        {**iso_ok, "runtime_compatibility_verified": False},
+        {**iso_ok, "runtime_compatibility_verified": 1},
+        {k: v for k, v in iso_ok.items() if k != "no_active_runtime_conflict"},
+        {**iso_ok, "no_active_runtime_conflict": False},
+        {**iso_ok, "no_active_runtime_conflict": 1},
+    ):
+        assert f"INVALID_CHECK_ARTIFACT:{c_fn}" in _blk(_art_c(c_fn, bad_iso))
     c_ci_p = {"check_id": c_ci, "candidate_sha": cs, "status": "PASS", "verified": True}
     assert f"FAILED_MANDATORY_CHECK:{c_ci}" in _blk(_art_c(c_ci, c_ci_p))
     for upd in [
@@ -1030,10 +1097,10 @@ def test_ptm3_deterministic_release_contract_and_commander_acceptance(tmp_path: 
         {"delta_receipt_path": str(priv / "del2.json"), "delta_receipt_sha256": b_dl},
     ]:
         assert bad_d03 in _blk(_art_c(h_id, {**d03_b, **upd}))
-    saved_art = (priv / "active_root_final04.json").read_bytes()
-    (priv / "active_root_final04.json").write_bytes(b"tampered\n")
-    assert "CHECK_ARTIFACT_DIGEST_MISMATCH:active_root_final04" in _blk(contract)
-    (priv / "active_root_final04.json").write_bytes(saved_art)
+    saved_art = (priv / "engine_release_isolation.json").read_bytes()
+    (priv / "engine_release_isolation.json").write_bytes(b"tampered\n")
+    assert "CHECK_ARTIFACT_DIGEST_MISMATCH:engine_release_isolation" in _blk(contract)
+    (priv / "engine_release_isolation.json").write_bytes(saved_art)
 
     now = datetime.now(UTC)
     ac = {

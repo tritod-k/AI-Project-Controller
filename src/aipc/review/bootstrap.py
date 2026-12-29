@@ -937,7 +937,7 @@ PTM3_MANDATORY_CHECK_IDS: tuple[str, ...] = (
     "persistent_queue_ledger_state_and_accounting",
     "credential_and_signing_protection",
     "process_cleanup_ownership",
-    "active_root_final04",
+    "engine_release_isolation",
     "isolated_backup_and_restore",
 )
 
