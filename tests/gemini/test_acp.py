@@ -168,12 +168,14 @@ def test_malformed_or_wrong_session_fails_closed(scenario):
             await client.start_session("/fixture")
             await client.prompt("s", "t", "fixture")
             reached_wait = True
-            await client.wait("s", "t")
+            with pytest.raises(GeminiProtocolError) as captured:
+                await client.wait("s", "t")
+            return captured.value
         finally:
             await client.close()
 
-    with pytest.raises(GeminiProtocolError):
-        asyncio.run(exercise())
+    exc = asyncio.run(exercise())
+    assert isinstance(exc, GeminiProtocolError)
     assert reached_wait
 
 
@@ -205,7 +207,7 @@ def test_exact_cancel_notification_is_not_terminal_acknowledgement():
 
 
 def test_acp_accepts_unseen_version_and_rejects_missing_load_session_capability():
-    async def run_case(unseen_version, load_cap):
+    async def run_case(unseen_version, load_cap, should_pass):
         wire = Wire("success")
 
         def custom_write(data, ver=unseen_version, cap=load_cap, w=wire):
@@ -231,7 +233,11 @@ def test_acp_accepts_unseen_version_and_rejects_missing_load_session_capability(
 
         client = ACPGeminiTransport(connect, max_event_bytes=2048)
         try:
-            return await client.readiness("/fixture")
+            if should_pass:
+                return await client.readiness("/fixture")
+            with pytest.raises(GeminiProtocolError) as captured:
+                await client.readiness("/fixture")
+            return captured.value
         finally:
             await client.close()
 
@@ -241,9 +247,8 @@ def test_acp_accepts_unseen_version_and_rejects_missing_load_session_capability(
         ("0.62.0", False, False),
         ("", True, False),
     ):
+        res = asyncio.run(run_case(unseen_version, load_cap, should_pass))
         if should_pass:
-            res = asyncio.run(run_case(unseen_version, load_cap))
             assert res["runtime_version"] == unseen_version
         else:
-            with pytest.raises(GeminiProtocolError):
-                asyncio.run(run_case(unseen_version, load_cap))
+            assert isinstance(res, GeminiProtocolError)

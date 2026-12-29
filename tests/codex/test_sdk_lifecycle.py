@@ -118,16 +118,18 @@ def test_sdk_failures_are_typed_not_task_failure(failure, tmp_path, monkeypatch)
     async def exercise():
         t, _ = sdk_transport(tmp_path, monkeypatch, failure=failure)
         try:
-            await t.readiness(tmp_path)
-            thread = await t.start_thread(tmp_path)
-            await t.start_turn(thread, "fixture", tmp_path)
-            await t.attach(thread, "turn", tmp_path)
+            with pytest.raises((CodexUnavailableError, CodexTransportError)) as captured:
+                await t.readiness(tmp_path)
+                thread = await t.start_thread(tmp_path)
+                await t.start_turn(thread, "fixture", tmp_path)
+                await t.attach(thread, "turn", tmp_path)
+            return captured.value
         finally:
             await t.close()
 
-    with pytest.raises((CodexUnavailableError, CodexTransportError)) as captured:
-        asyncio.run(exercise())
-    assert "FAKE_ONLY" not in str(captured.value)
+    exc = asyncio.run(exercise())
+    assert isinstance(exc, (CodexUnavailableError, CodexTransportError))
+    assert "FAKE_ONLY" not in str(exc)
 
 
 @pytest.mark.parametrize("version", ["0.158.0", "9.0.0"])
@@ -163,13 +165,15 @@ def test_unsupported_runtime_never_creates_thread(
         t, calls = sdk_transport(Path(task.workspace), monkeypatch, version=version)
         worker.transport = t
         try:
-            await worker.start(task)
+            with pytest.raises(CodexUnsupportedVersionError) as captured:
+                await worker.start(task)
+            return captured.value
         finally:
             observed_calls.extend(calls)
             await t.close()
 
-    with pytest.raises(CodexUnsupportedVersionError):
-        asyncio.run(exercise())
+    exc = asyncio.run(exercise())
+    assert isinstance(exc, CodexUnsupportedVersionError)
     assert not any(name in ("thread", "turn") for name, _ in observed_calls)
 
 
@@ -189,12 +193,14 @@ def test_wrong_stored_turn_not_replaced(tmp_path, monkeypatch):
 
     async def exercise():
         try:
-            await t.attach("thread", "other", tmp_path)
+            with pytest.raises(CodexSessionLostError) as captured:
+                await t.attach("thread", "other", tmp_path)
+            return captured.value
         finally:
             await t.close()
 
-    with pytest.raises(CodexSessionLostError):
-        asyncio.run(exercise())
+    exc = asyncio.run(exercise())
+    assert isinstance(exc, CodexSessionLostError)
     assert not any(name == "turn" for name, _ in calls)
 
 
@@ -214,12 +220,14 @@ def test_readiness_timeout_closes_owned_client(stage, tmp_path, monkeypatch):
 
     async def exercise():
         try:
-            await asyncio.wait_for(t.readiness(tmp_path), 0.02)
+            with pytest.raises(TimeoutError) as captured:
+                await asyncio.wait_for(t.readiness(tmp_path), 0.02)
+            return captured.value
         finally:
             await t.close()
 
-    with pytest.raises(TimeoutError):
-        asyncio.run(exercise())
+    exc = asyncio.run(exercise())
+    assert isinstance(exc, TimeoutError)
     assert sum(name == "close" for name, _ in calls) == 1
 
 
@@ -247,12 +255,14 @@ def test_resume_rejects_unowned_active_turn(tmp_path, monkeypatch):
         monkeypatch.setattr(type(t.threads["thread"]), "read", read)
         try:
             reached_attach = True
-            await t.attach("thread", "turn", tmp_path)
+            with pytest.raises(CodexProtocolError) as captured:
+                await t.attach("thread", "turn", tmp_path)
+            return captured.value
         finally:
             await t.close()
 
-    with pytest.raises(CodexProtocolError):
-        asyncio.run(exercise())
+    exc = asyncio.run(exercise())
+    assert isinstance(exc, CodexProtocolError)
     assert reached_attach
     assert not any(name == "turn" for name, _ in calls)
 
@@ -271,15 +281,17 @@ def test_sdk_never_rebinds_duplicate_provider_identity(operation, tmp_path, monk
             await t.start_turn("thread", "fixture", tmp_path)
         try:
             reached_duplicate = True
-            if operation == "turn":
-                await t.start_turn("thread", "other fixture", tmp_path)
-            else:
-                await t.start_thread(tmp_path)
+            with pytest.raises(CodexProtocolError) as captured:
+                if operation == "turn":
+                    await t.start_turn("thread", "other fixture", tmp_path)
+                else:
+                    await t.start_thread(tmp_path)
+            return captured.value
         finally:
             await t.close()
 
-    with pytest.raises(CodexProtocolError):
-        asyncio.run(exercise())
+    exc = asyncio.run(exercise())
+    assert isinstance(exc, CodexProtocolError)
     assert reached_duplicate
 
 
