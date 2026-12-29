@@ -360,3 +360,80 @@ def test_mcp_disable_replacement_revalidates_chatgpt_account(
         assert not any(name in ("thread", "turn") for name, _ in calls)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("version", ["0.158.0", "0.169.0", "9.0.0"])
+def test_mcp_disable_replacement_accepts_matching_unseen_version(version, tmp_path, monkeypatch):
+    async def exercise():
+        t, calls = sdk_transport(tmp_path, monkeypatch, version=version)
+        effective_calls = 0
+
+        async def effective(*args):
+            nonlocal effective_calls
+            effective_calls += 1
+            cfg = t.safe_config()
+            if effective_calls == 1:
+                cfg["mcp_servers"] = {"host_srv": {"enabled": True}}
+            return cfg
+
+        monkeypatch.setattr(t, "_effective", effective)
+        info = await t.readiness(tmp_path)
+        assert info["runtime_version"] == version
+        assert sum(name == "init" for name, _ in calls) == 2
+        assert sum(name == "close" for name, _ in calls) == 1
+        assert not any(name in ("thread", "turn") for name, _ in calls)
+        assert t.client._client._sync._approval_handler(
+            "item/commandExecution/requestApproval", {}
+        ) == {"decision": "decline"}
+        await t.close()
+        assert sum(name == "close" for name, _ in calls) == 2
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("initial_version", "replacement_version"),
+    [
+        ("0.160.0", "0.169.0"),
+        ("0.160.0", None),
+        ("0.160.0", ""),
+        ("0.160.0", "   "),
+        ("0.160.0", "unknown"),
+        ("0.160.0", "not-a-version"),
+        ("0.160.0", "1.2.x"),
+    ],
+)
+def test_mcp_disable_replacement_rejects_changed_missing_or_malformed_version(
+    initial_version, replacement_version, tmp_path, monkeypatch
+):
+    async def exercise():
+        t, calls = sdk_transport(tmp_path, monkeypatch, version=initial_version)
+        client_cls = t._sdk().AsyncCodex
+        orig_init = client_cls.__init__
+        versions = iter((initial_version, replacement_version))
+        effective_calls = 0
+
+        def init_with_version(self, config):
+            orig_init(self, config)
+            self.metadata = NS(serverInfo=NS(version=next(versions)))
+
+        async def effective(*args):
+            nonlocal effective_calls
+            effective_calls += 1
+            cfg = t.safe_config()
+            if effective_calls == 1:
+                cfg["mcp_servers"] = {"host_srv": {"enabled": True}}
+            return cfg
+
+        monkeypatch.setattr(client_cls, "__init__", init_with_version)
+        monkeypatch.setattr(t, "_effective", effective)
+
+        with pytest.raises(CodexUnsupportedVersionError):
+            await t.readiness(tmp_path)
+        assert t.client is None
+        assert t.info is None
+        assert sum(name == "init" for name, _ in calls) == 2
+        assert sum(name == "close" for name, _ in calls) == 2
+        assert not any(name in ("thread", "turn") for name, _ in calls)
+
+    asyncio.run(exercise())

@@ -605,3 +605,78 @@ def test_a03_prefer_cross_provider_allows_isolated_same_family_alias_fallback(
     assert dec.outcome == "SELECTED"
     assert dec.selected_binding is not None
     assert dec.independence_level == "same_provider_isolated_session"
+
+
+@pytest.mark.parametrize(
+    ("binding_family", "obs_family", "obs_auth", "expected_outcome"),
+    [
+        ("codex", "openai_codex", "codex_subscription", "SELECTED"),
+        ("openai_codex", "codex", "codex_subscription", "SELECTED"),
+        ("codex", "google_antigravity", "codex_subscription", "NO_ELIGIBLE_BINDING"),
+        ("codex", "openai_codex", "antigravity_subscription", "NO_ELIGIBLE_BINDING"),
+    ],
+)
+def test_a03_normalizes_observation_family_aliases_for_registered_and_dynamic(
+    binding_family: str,
+    obs_family: str,
+    obs_auth: str,
+    expected_outcome: str,
+) -> None:
+    """Registered and discovered reviewers accept canonical family aliases and reject mismatches."""
+    obs = (
+        ProviderRuntimeObservation(
+            provider_id="codex",
+            provider_family=obs_family,
+            auth_mode=obs_auth,
+            runtime_state="QUALIFIED",
+            supported_models=("gpt-5.3-codex", "gpt-5.4-codex"),
+            supported_modes=("reviewer",),
+            capabilities={"readonly_review": CapabilityStatus.AVAILABLE},
+        ),
+    )
+    reg = RoleBasedModelRegistry(observations=lambda: obs)
+    reg.register(
+        RoleModelBinding(
+            binding_id="reviewer-codex-strict",
+            role="reviewer",
+            provider_id="codex",
+            provider_family=binding_family,
+            model_id="gpt-5.3-codex",
+            model_tier="review_strict",
+            execution_mode="reviewer",
+            auth_mode="codex_subscription",
+            required_capabilities=("readonly_review",),
+        )
+    )
+
+    reg_dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            worker_provider_family="google_antigravity",
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert reg_dec.outcome == expected_outcome
+    if expected_outcome == "SELECTED":
+        assert reg_dec.selected_binding is not None
+        assert reg_dec.selected_binding.binding_id == "reviewer-codex-strict"
+        assert reg_dec.independence_level == "cross_provider"
+    else:
+        assert reg_dec.selected_binding is None
+        assert [r.code for r in reg_dec.rejected_bindings] == ["RUNTIME_NOT_QUALIFIED"]
+
+    dyn_dec = reg.resolve(
+        RoleSelectionRequest(
+            role="reviewer",
+            explicit_model_id="gpt-5.4-codex",
+            worker_provider_family="google_antigravity",
+            reviewer_independence_policy="cross_provider_required",
+        )
+    )
+    assert dyn_dec.outcome == expected_outcome
+    if expected_outcome == "SELECTED":
+        assert dyn_dec.selected_binding is not None
+        assert dyn_dec.selected_binding.model_id == "gpt-5.4-codex"
+        assert dyn_dec.independence_level == "cross_provider"
+    else:
+        assert dyn_dec.selected_binding is None

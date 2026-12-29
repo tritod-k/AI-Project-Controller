@@ -185,7 +185,7 @@ def _matches_observation_identity(
     binding: RoleModelBinding, obs: ProviderRuntimeObservation
 ) -> bool:
     return (
-        binding.provider_family.strip().lower() == obs.provider_family.strip().lower()
+        _normalize_family(binding.provider_family) == _normalize_family(obs.provider_family)
         and binding.auth_mode.strip().lower() == obs.auth_mode.strip().lower()
     )
 

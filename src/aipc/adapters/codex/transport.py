@@ -22,6 +22,18 @@ from .events import redact
 
 SDK_VERSION = "0.160.0"
 RUNTIME_VERSIONS = {"0.159.2", "0.160.0"}
+_SERVER_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)*(?:[-+][A-Za-z0-9._-]+)?$")
+
+
+def _server_version(client) -> str:
+    server_info = getattr(getattr(client, "metadata", None), "serverInfo", None)
+    raw_ver = getattr(server_info, "version", None)
+    if not isinstance(raw_ver, str) or not raw_ver.strip():
+        raise CodexUnsupportedVersionError()
+    version = raw_ver.split()[0]
+    if version.lower() == "unknown" or _SERVER_VERSION_RE.fullmatch(version) is None:
+        raise CodexUnsupportedVersionError()
+    return version
 
 
 def _verify_codex_sdk_surface(sdk) -> None:
@@ -279,11 +291,7 @@ class SdkCodexTransport:
         install_denial_guard(client, env=self.env)
         try:
             await client.__aenter__()
-            server_info = getattr(getattr(client, "metadata", None), "serverInfo", None)
-            raw_ver = getattr(server_info, "version", None)
-            version = raw_ver.split()[0] if isinstance(raw_ver, str) and raw_ver.strip() else ""
-            if not version:
-                raise CodexUnsupportedVersionError()
+            version = _server_version(client)
             _validate_chatgpt_account(await client.account())
             effective = await self._effective(client, workspace)
             servers = effective.get("mcp_servers") or {}
@@ -302,6 +310,8 @@ class SdkCodexTransport:
                 )
                 install_denial_guard(client, env=self.env)
                 await client.__aenter__()
+                if _server_version(client) != version:
+                    raise CodexUnsupportedVersionError()
                 _validate_chatgpt_account(await client.account())
                 effective = await self._effective(client, workspace)
             validate_effective_config(effective, self.config.sandbox)
